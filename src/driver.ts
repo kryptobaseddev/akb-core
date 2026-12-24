@@ -61,8 +61,9 @@ export function sqlite(path: string, opts: { shipped?: boolean } = {}): Driver {
 }
 type BetterSqlite3 = { readonly name: string; readonly readonly: boolean; exec(q: string): unknown; close(): unknown; readonly inTransaction: boolean; prepare(q: string): { reader: boolean; all(...p: any[]): unknown[]; run(...p: any[]): unknown } };
 /**
- * A better-sqlite3 connection. The file may hold your own tables too; ours all start with akb_.
- * Give AKB a connection of its own: its transactions span awaits, so other queries on it would land inside them.
+ * A better-sqlite3 connection. Give AKB one of its own: its transactions span awaits, so other queries on it would land inside them.
+ * Give it its own file as well if this process writes to SQLite elsewhere. Such a write blocks the thread while it waits for the lock,
+ * and the AKB transaction that holds the lock then cannot finish.
  */
 export function betterSqlite3(db: BetterSqlite3): Driver {
   return onSqlite({ path: db.name, readonly: db.readonly,

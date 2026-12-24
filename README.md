@@ -16,7 +16,7 @@ It never calls a model or the network.
 Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
 
 ```bash
-npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.0/akb-core-0.2.0.tgz
+npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.1/akb-core-0.2.1.tgz
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
 
@@ -58,18 +58,18 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
 });
 ```
 
-### Use a database you already have
+### Bring your own driver
 
 ```ts
 import Database from "better-sqlite3";
 import pg from "pg";
 import { betterSqlite3, openAkb, postgres } from "akb-core";
 
-await openAkb({ db: betterSqlite3(new Database("app.db")) });   // our tables all start with akb_
-await openAkb({ db: postgres(new pg.Pool({ connectionString })) });
+await openAkb({ db: betterSqlite3(new Database("akb.db")) });
+await openAkb({ db: postgres(new pg.Pool({ connectionString })) });   // our tables all start with akb_
 ```
 
-Give AKB a SQLite connection of its own, even when the file is shared.
+Give AKB a SQLite connection of its own. If your app also writes to SQLite in the same process, give AKB its own file too: a better-sqlite3 write waits without letting anything else run, so it would block the very AKB write it is waiting for, and end in `SQLITE_BUSY`. Other processes can share the file safely.
 
 ## Your own kinds and rules
 
@@ -89,7 +89,15 @@ kinds:
       sku: { type: string }
 ```
 
-`npx akb types` turns it into TypeScript types. An agent may propose a schema change; only owners can put it in force.
+`npx akb types` turns it into TypeScript types. To let agents publish everything on their own, add this rule:
+
+```yaml
+policy:
+  - when: { actor: [agent] }
+    then: { auto: true }
+```
+
+Showing an existing entry to a wider audience still needs a person. An agent may propose a schema change; only owners can put it in force.
 
 ## Knowledge sets
 

@@ -1,6 +1,6 @@
 {
   "name": "akb-core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
   "keywords": [
     "ai",

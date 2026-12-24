@@ -110,6 +110,16 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("a host may let agents publish everything, and only widening an audience still needs a person", async () => {
+    const kb = await open(project({ policy: [{ when: { actor: ["agent"] }, then: { auto: true } }] })), go = async (...ops: Op[]) => (await as(kb, bot)(...ops)).status;
+    assert.equal(await go({ op: "create", key: "refund.rule", kind: "policy", title: "R", data: { statement: "s" } }, { op: "create", key: "use.sqlite", kind: "decision", title: "D", data: { decision: "d", rationale: "r" } }, fact("ship.fee", 5, { audience: "public" })), "published");
+    assert.equal(await go({ op: "update", key: "refund.rule", base: 1, set: { data: { statement: "t" } } }, { op: "verify", key: "use.sqlite", base: 1 }), "published");
+    assert.equal(await go({ op: "supersede", key: "money.rule", kind: "policy", title: "M", data: { statement: "u" }, replaces: [{ key: "refund.rule", base: 2 }] }, { op: "retire", key: "use.sqlite", base: 1 }), "published");
+    await go(fact("ups.cutoff", "3pm"));
+    assert.equal(await go({ op: "update", key: "ups.cutoff", base: 1, set: { audience: "public" } }), "pending");
+    await kb.close();
+  });
+
   test("team: policies and the rules themselves need several owners, and nobody can switch that off alone", async () => {
     const d = await make(), team = project({ approval: "team" }), kb = await Akb.open<any>(d, { schema: team });
     const p = await as(kb, olivia)({ op: "create", key: "refund.rule", kind: "policy", title: "Refunds", data: { statement: "Full refund" } });
