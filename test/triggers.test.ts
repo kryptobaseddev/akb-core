@@ -93,6 +93,19 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("an unrelated situation never beats an exact answer", async () => {
+    const kb = await Akb.open(await make());
+    await kb.submit(olivia, { reason: "r", ops: [
+      { op: "create", key: "flaky.tests", kind: "article", title: "Flaky tests are quarantined", data: { body: "The same day" } },
+      steps("deploy.pipeline", [{ files: ["ci/**"], commands: ["npm publish"], errors: ["E403"] }], { title: "Deploy pipeline publish tests registry token workflow release" }),
+      ...["alpha", "bravo", "delta"].map((w) => ({ op: "create" as const, key: `note.${w}`, kind: "article" as const, title: `Tests note ${w}`, data: { body: "Are tests flaky" } })),
+    ] });
+    const stale = { task: "Deploy the pipeline and publish the release workflow with a registry token", files: ["ci/build.yml"], commands: ["npm publish"], errors: ["E403"] };
+    assert.equal((await seen(kb, bot, stale, "Flaky tests are quarantined"))[0], "flaky.tests");
+    assert.equal((await seen(kb, bot, stale))[0], "deploy.pipeline");
+    await kb.close();
+  });
+
   test("a lesson comes back when the agent does the same thing again", async () => {
     const kb = await Akb.open(await make()), use = async (tool: string, args: unknown) => await akbTools(kb, bot).find((t) => t.name === tool)!.execute(args) as any;
     assert.equal((await use("akb_remember", { memory: { when: "force pushing", do: "ask first", triggers: [{ commands: ["git push --force"] }] } })).ok, true);

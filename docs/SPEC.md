@@ -118,7 +118,7 @@ triggers:
 
 `search`, `context` and `recall` take a `situation` with `task`, `files`, `commands`, `errors` and `labels`, with or without a question.
 
-- The question leads. Words of the situation count half as much, and a trigger that fits adds up to half the best answer's score for each of files, commands and errors.
+- The question leads. The words of a situation add at most 0.35 of the best answer's score and a trigger that fits at most 0.5, so a stale or unrelated situation never beats an exact answer. Without a question, the situation alone decides.
 - A trigger that fires for one entry counts for more than one that fires for many.
 - `matched` on a result says which patterns fitted. Prompt text leaves the patterns out.
 - Audience, space and dates apply as in any search. A trigger the caller may not read never fires for them, and does not change how others count.

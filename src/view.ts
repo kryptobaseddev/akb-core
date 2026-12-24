@@ -181,6 +181,8 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
 
 /** How much the words of a situation count beside those of the question, and what a fitting trigger is worth beside the best answer. */
 const AROUND = 0.5, FITS = 0.5;
+/** The most a situation's words may add to an entry, as a part of the best answer. With FITS this stays below 1, so what someone is doing never beats an exact answer to what they asked. */
+const MOST_AROUND = 0.35;
 /** How much another wording of the question counts beside the question itself, and how deep each is searched so that weak agreement still adds up. */
 const ALSO = 0.4, DEEP = 200;
 type Slot = { entry: string; rev: string; audience: string; /** Set while its name still has to be given to the kernel. */ of?: Rev };
@@ -338,10 +340,10 @@ export class Snapshot extends View {
   }
   #weigh(asked: { doc: number; score: number }[], around: { doc: number; score: number }[], fitting: Map<string, { weight: number }>) {
     const score = new Map(asked.map((h) => [h.doc, h.score])), add = (doc: number, s: number) => score.set(doc, (score.get(doc) ?? 0) + s);
-    for (const h of around) add(h.doc, h.score * AROUND);
-    // Measured against the best answer to the question, so a trigger joins the good answers and does not replace them.
-    const unit = asked[0]?.score || around[0]?.score || 1;
-    for (const [rev, m] of fitting) add(this.#docs.get(rev)![0]!, m.weight * unit * FITS);
+    // Measured against the best answer to the question, so a situation joins the good answers and does not replace them.
+    const best = asked[0]?.score, unit = best || around[0]?.score || 1, most = best ? best * MOST_AROUND / (around[0]?.score || 1) : Infinity;
+    for (const h of around) add(h.doc, h.score * Math.min(AROUND, most));
+    for (const [rev, m] of fitting) add(this.#docs.get(rev)![0]!, (best ? Math.min(m.weight, 1) : m.weight) * unit * FITS);
     return [...score].map(([doc, s]) => ({ doc, score: s })).sort((a, b) => b.score - a.score);
   }
   /** Existing entries of this kind that read like the same thing. */
