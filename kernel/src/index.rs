@@ -4,6 +4,7 @@
 use crate::text::{distance, is_filler, is_question, is_stop, stem, words};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const HEAD_WEIGHT: f32 = 4.0;
 const K1: f32 = 1.2;
@@ -65,12 +66,45 @@ pub struct Hit {
     pub score: f32,
 }
 
+/// Words are short and looked up by the hundred thousand, so the standard hash would cost more than all the rest.
+#[derive(Default)]
+struct Quick(u64);
+impl Quick {
+    fn mix(&mut self, x: u64) {
+        let m = u128::from(self.0 ^ x ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93;
+        self.0 = (m as u64) ^ ((m >> 64) as u64);
+    }
+}
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut b = [0; 8];
+            b[..part.len()].copy_from_slice(part);
+            self.mix(u64::from_le_bytes(b) ^ (part.len() as u64) << 59);
+        }
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.mix(u64::from(x));
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.mix(u64::from(x));
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
 #[derive(Default)]
 pub struct Index {
-    ids: HashMap<String, u32>,
+    ids: Map<String, u32>,
+    /// The term behind each word as written, so a word is reduced to its stem once.
+    forms: Map<String, u32>,
     terms: Vec<Term>,
     /// Trigrams of every term, for finding likely misspellings.
-    grams: HashMap<[char; 3], Vec<u32>>,
+    grams: Map<[char; 3], Vec<u32>>,
+    /// How many terms `grams` covers. The rest are added when a misspelling is first looked for.
+    spelled: usize,
     docs: Vec<Option<Doc>>,
     gists: Vec<Gist>,
     /// How many documents each audience and space holds, and their length.
@@ -142,16 +176,29 @@ impl Index {
             return id;
         }
         let id = self.terms.len() as u32;
-        let chars: Vec<char> = w.chars().collect();
-        for g in grams(&chars) {
-            let list = self.grams.entry(g).or_default();
-            if list.last() != Some(&id) {
-                list.push(id);
-            }
-        }
-        self.terms.push(Term { chars, postings: Vec::new(), dead: 0, named: 0, claims: Vec::new() });
+        self.terms.push(Term { chars: w.chars().collect(), postings: Vec::new(), dead: 0, named: 0, claims: Vec::new() });
         self.ids.insert(w.to_string(), id);
         id
+    }
+
+    fn term(&mut self, word: &str) -> u32 {
+        if let Some(&id) = self.forms.get(word) {
+            return id;
+        }
+        let id = self.intern(&stem(word));
+        self.forms.insert(word.to_string(), id);
+        id
+    }
+    fn spell(&mut self) {
+        for id in self.spelled..self.terms.len() {
+            for g in grams(&self.terms[id].chars) {
+                let list = self.grams.entry(g).or_default();
+                if list.last() != Some(&(id as u32)) {
+                    list.push(id as u32);
+                }
+            }
+        }
+        self.spelled = self.terms.len();
     }
 
     /// Adds a document and returns its number. Numbers only go up, so postings stay in order.
@@ -159,7 +206,7 @@ impl Index {
         let doc = self.docs.len() as u32;
         let mut found: Vec<(u32, f32)> = Vec::new();
         for (text, weight) in [(head, HEAD_WEIGHT), (body, 1.0)] {
-            words(text, |w| found.push((self.intern(&stem(w)), weight)));
+            words(text, |w| found.push((self.term(w), weight)));
         }
         let length = found.len() as f32;
         found.sort_unstable_by_key(|x| x.0);
@@ -174,7 +221,7 @@ impl Index {
             self.terms[t as usize].postings.push(Posting { doc, weight });
         }
         if let Some((kind, text)) = claim {
-            self.waiting.push((doc, kind, text.to_string()));
+            self.name(doc, kind, text);
         }
         self.gists.push(Gist::default());
         self.docs.push(Some(Doc { audience, space, length, terms: found.into_iter().map(|x| x.0).collect(), claim: None, vector: None }));
@@ -184,10 +231,14 @@ impl Index {
         size.1 += f64::from(length);
         doc
     }
+    /// Says what a document is about, so it can be compared with others of its kind.
+    pub fn name(&mut self, doc: u32, kind: u32, text: &str) {
+        self.waiting.push((doc, kind, text.to_string()));
+    }
     /// Only comparing names needs them split and listed, so a program that just reads never pays for it.
     fn settle(&mut self) {
         for (doc, kind, text) in std::mem::take(&mut self.waiting) {
-            if self.docs[doc as usize].is_none() {
+            if self.docs.get(doc as usize).is_none_or(Option::is_none) {
                 continue;
             }
             let terms = self.claim_terms(&text);
@@ -208,7 +259,7 @@ impl Index {
         let mut terms = Vec::new();
         words(text, |w| {
             if !is_filler(w) {
-                terms.push(self.intern(&stem(w)));
+                terms.push(self.term(w));
             }
         });
         terms.sort_unstable();
@@ -255,12 +306,13 @@ impl Index {
     }
 
     /// Known words within a slip or two of `w`, closest first.
-    fn respell(&self, w: &[char], scope: &Scope) -> Vec<(u32, f32)> {
+    fn respell(&mut self, w: &[char], scope: &Scope) -> Vec<(u32, f32)> {
         if w.len() < 4 {
             return Vec::new();
         }
+        self.spell();
         let limit = if w.len() < 6 { 1 } else { 2 };
-        let mut shared: HashMap<u32, u32> = HashMap::new();
+        let mut shared: Map<u32, u32> = Map::default();
         for g in grams(w) {
             for &t in self.grams.get(&g).map(Vec::as_slice).unwrap_or_default() {
                 *shared.entry(t).or_default() += 1;

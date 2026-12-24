@@ -102,7 +102,8 @@ const contentHash = (s: string, sub: { ops: unknown; reason: string; evidence: u
 /** Fields given replace those held; null removes one. */
 const patch = (held: Json, set: Json = {}): Json => Object.fromEntries(Object.entries({ ...held, ...set }).filter(([, v]) => v !== null));
 const stateHash = (e: Row, successor: string | null, secret: string, pubs: Row[]) =>
-  sha256(secret + canonical([e.space, e.key, e.kind, e.managed_by, successor, pubs.map((p) => `${p.layer} ${p.valid_from} ${p.valid_to} ${p.revision_id}`).sort()]));
+  // A list of plain text is its own canonical form.
+  sha256(secret + JSON.stringify([e.space, e.key, e.kind, e.managed_by, successor, pubs.map((p) => `${p.layer} ${p.valid_from} ${p.valid_to} ${p.revision_id}`).sort()]));
 /** Is something published for the whole of this stretch? */
 const holds = (live: Row[], [from, to]: [string, string]) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
 const hidden = () => new AkbError("DENIED", "this change clashes with something outside your access; ask someone who can see it");

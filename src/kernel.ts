@@ -1,7 +1,7 @@
 import { WASM } from "./kernel-wasm.ts";
 
 /** Operation numbers; they match `call` in kernel/src/lib.rs. */
-const OP = { add: 1, remove: 2, vector: 3, search: 4, nearest: 5, lookalikes: 6, competing: 7, versioned: 8, topic: 9 } as const;
+const OP = { add: 1, remove: 2, vector: 3, search: 4, nearest: 5, lookalikes: 6, competing: 7, versioned: 8, topic: 9, name: 10 } as const;
 type Exports = { memory: WebAssembly.Memory; reserve(n: number): number; call(op: number): number; reply_len(): number };
 export type Doc = { audience: number; space: number; kind: number; head: string; body: string; claim?: string };
 export type Scope = { audiences: number[]; spaces: number[] };
@@ -17,10 +17,10 @@ const fold = (s: string) => /^[\x00-\x7f]*$/.test(s) ? s : s.normalize("NFKD").r
 
 /** A request being written: little-endian numbers and length-prefixed text. */
 class Request {
-  buf = new Uint8Array(1024); at = 0;
-  #room(n: number) { if (this.at + n > this.buf.length) { const b = new Uint8Array(Math.max(this.buf.length * 2, this.at + n)); b.set(this.buf); this.buf = b; } }
-  num(n: number) { this.#room(4); new DataView(this.buf.buffer).setUint32(this.at, n, true); this.at += 4; return this; }
-  float(n: number) { this.#room(4); new DataView(this.buf.buffer).setFloat32(this.at, n, true); this.at += 4; return this; }
+  buf = new Uint8Array(1024); at = 0; #view = new DataView(this.buf.buffer);
+  #room(n: number) { if (this.at + n > this.buf.length) { const b = new Uint8Array(Math.max(this.buf.length * 2, this.at + n)); b.set(this.buf); this.buf = b; this.#view = new DataView(b.buffer); } }
+  num(n: number) { this.#room(4); this.#view.setUint32(this.at, n, true); this.at += 4; return this; }
+  float(n: number) { this.#room(4); this.#view.setFloat32(this.at, n, true); this.at += 4; return this; }
   text(s: string) { this.#room(4 + s.length * 3); const { written } = utf8.encodeInto(s, this.buf.subarray(this.at + 4)); this.num(written); this.at += written; return this; }
   nums(v: ArrayLike<number>) { this.num(v.length); for (let i = 0; i < v.length; i++) this.num(v[i]!); return this; }
   floats(v: Float32Array) { this.num(v.length); this.#room(v.length * 4); this.buf.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength), this.at); this.at += v.byteLength; return this; }
@@ -52,6 +52,12 @@ export class Kernel {
     for (const d of docs) r.num(d.audience).num(d.space).num(d.kind).text(fold(d.head)).text(fold(d.body)).text(fold(d.claim ?? ""));
     const v = this.#call(OP.add, r);
     return docs.map((_, i) => v.getUint32(i * 4, true));
+  }
+  /** What documents are about, for `lookalikes` and `competing`. May come any time after they were added. */
+  name(docs: { doc: number; kind: number; claim: string }[]) {
+    const r = new Request().num(docs.length);
+    for (const d of docs) r.num(d.doc).num(d.kind).text(fold(d.claim));
+    this.#call(OP.name, r);
   }
   remove(docs: number[]) { this.#call(OP.remove, new Request().nums(docs)); }
   setVector(doc: number, v: Float32Array) { this.#call(OP.vector, new Request().num(doc).floats(v)); }

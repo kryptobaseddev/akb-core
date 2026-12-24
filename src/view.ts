@@ -17,9 +17,10 @@ export const count = (n: number | undefined, normal: number, most: number) => Ma
 export const addDays = (iso: string, days: number) => new Date(Date.parse(iso) + days * 864e5).toISOString();
 /** Where an embedded fact is looked for: the entry's own space, then main. */
 export const around = (space: string) => space === "main" ? ["main"] : [space, "main"];
+const slices = <T>(list: T[], n: number) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
 /** Parts for an IN list. Filled up to a power of two by repeating the last, so few different statements are ever compiled. */
-export const chunks = <T>(list: T[], n = 256) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => {
-  const part = list.slice(i * n, i * n + n), size = 2 ** Math.ceil(Math.log2(part.length));
+export const chunks = <T>(list: T[], n = 256) => slices(list, n).map((part) => {
+  const size = 2 ** Math.ceil(Math.log2(part.length));
   while (part.length < size) part.push(part.at(-1)!);
   return part;
 });
@@ -41,7 +42,7 @@ export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } 
   if (pick !== "all" && !args.length) return [];
   const only = pick === "all" ? "" : `AND e.${"ids" in pick ? "id" : "space"} IN (${marks(args.length)})`;
   const held = new Map<string, Held>(), revs = new Map<string, Rev>();
-  for (const e of await db.all(`SELECT e.*, (SELECT MAX(r.rev) FROM akb_revision r WHERE r.entry_id=e.id) AS last_rev, (SELECT s.successor_id FROM akb_successor s WHERE s.entry_id=e.id AND s.published_seq<=? AND (s.retired_seq IS NULL OR s.retired_seq>?)) AS successor FROM akb_entry e WHERE 1=1 ${only}`, [seq, seq, ...args])) {
+  for (const e of await db.all(`SELECT e.id, e.space, e.key, e.kind, e.managed_by, (SELECT MAX(r.rev) FROM akb_revision r WHERE r.entry_id=e.id) AS last_rev, (SELECT s.successor_id FROM akb_successor s WHERE s.entry_id=e.id AND s.published_seq<=? AND (s.retired_seq IS NULL OR s.retired_seq>?)) AS successor FROM akb_entry e WHERE 1=1 ${only}`, [seq, seq, ...args])) {
     held.set(e.id, { id: e.id, space: e.space, key: e.key, kind: e.kind, managed_by: e.managed_by, last_rev: e.last_rev, periods: [], successor: e.successor });
   }
   const theirs = pick === "all" ? "" : "ids" in pick ? `AND p.entry_id IN (${marks(args.length)})` : `AND p.entry_id IN (SELECT id FROM akb_entry WHERE space IN (${marks(args.length)}))`;
@@ -49,7 +50,7 @@ export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } 
     let rev = revs.get(p.id);
     if (!rev) {
       const data = JSON.parse(p.data) as Json;
-      revs.set(p.id, rev = { id: p.id, rev: p.rev, title: p.title, audience: p.audience, tags: JSON.parse(p.tags), pinned: p.pinned === 1, data, refs: p.data.includes("{{") ? refsIn(data) : [], human: p.trust === "human", verified_at: p.recorded_at, recorded_at: p.recorded_at, author: p.author_id });
+      revs.set(p.id, rev = { id: p.id, rev: p.rev, title: p.title, audience: p.audience, tags: p.tags === "[]" ? [] : JSON.parse(p.tags), pinned: p.pinned === 1, data, refs: p.data.includes("{{") ? refsIn(data) : [], human: p.trust === "human", verified_at: p.recorded_at, recorded_at: p.recorded_at, author: p.author_id });
     }
     held.get(p.entry_id)!.periods.push({ rev, layer: p.layer, from: p.valid_from, to: p.valid_to });
   }
@@ -172,7 +173,7 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
   return [...by].map(([audience, t]) => ({ audience, head: t.head.join(" | "), body: t.body.join("\n") }));
 }
 
-type Slot = { entry: string; rev: string; audience: string };
+type Slot = { entry: string; rev: string; audience: string; /** Set while its name still has to be given to the kernel. */ of?: Rev };
 /**
  * Everything in force or scheduled, in memory with its search index. The event log says which entries each change
  * touched, so keeping up costs as much as the change and not as much as the knowledge base.
@@ -181,7 +182,7 @@ export class Snapshot extends View {
   seq = 0; hash = ""; head = 0; version = NaN; checked = 0;
   kernel = new Kernel();
   #slots: (Slot | undefined)[] = [];
-  #docs = new Map<string, number[]>();
+  #docs = new Map<string, number[]>(); #unnamed: number[] = [];
   #spaceIds = new Map<string, number>(); #kindIds: Map<string, number>; #audienceIds: Map<string, number>;
   #model: string | undefined;
   #edges: [string, Held, Rev][] | null = null; #pairs: { a: Held; b: Held; score: number }[] | null = null;
@@ -237,8 +238,8 @@ export class Snapshot extends View {
         if (this.#docs.has(r.id)) continue;
         this.#docs.set(r.id, []);
         for (const d of docsOf(this, kind, e.key, r)) {
-          docs.push({ audience: this.#audienceIds.get(d.audience)!, space: this.#spaceId(e.space), kind: this.#kindIds.get(e.kind)!, head: d.head, body: d.body, ...(d.audience === r.audience && kind.expiresDays === null ? { claim: claimOf(kind, e.key, r.title, r.data) } : {}) });
-          slots.push({ entry: e.id, rev: r.id, audience: d.audience });
+          docs.push({ audience: this.#audienceIds.get(d.audience)!, space: this.#spaceId(e.space), kind: this.#kindIds.get(e.kind)!, head: d.head, body: d.body });
+          slots.push({ entry: e.id, rev: r.id, audience: d.audience, ...(d.audience === r.audience && kind.expiresDays === null ? { of: r } : {}) });
         }
       }
       this.put(e);
@@ -249,11 +250,22 @@ export class Snapshot extends View {
     for (let i = 0; i < docs.length;) {
       let end = i, size = 0;
       while (end < docs.length && end - i < 2000 && (end === i || size < 4_000_000)) { size += docs[end]!.head.length + docs[end]!.body.length; end++; }
-      this.kernel.add(docs.slice(i, end)).forEach((n, j) => { this.#slots[n] = slots[i + j]; this.#docs.get(slots[i + j]!.rev)!.push(n); });
+      this.kernel.add(docs.slice(i, end)).forEach((n, j) => { const s = slots[i + j]!; this.#slots[n] = s; this.#docs.get(s.rev)!.push(n); if (s.of) this.#unnamed.push(n); });
       i = end;
     }
     for (const v of vectors) for (const n of this.#docs.get(v.revision_id) ?? []) if (this.#slots[n]!.audience === v.audience) this.kernel.setVector(n, unpack(v.vector));
     this.#edges = this.#pairs = null;
+  }
+  /** Names are only needed to compare entries, which a program that just reads never does. */
+  #name() {
+    const docs = this.#unnamed.flatMap((doc) => {
+      const s = this.#slots[doc], e = s && this.byId.get(s.entry), r = s?.of;
+      if (!e || !r) return [];
+      s.of = undefined;
+      return [{ doc, kind: this.#kindIds.get(e.kind)!, claim: claimOf(this.schema.kind(e.kind), e.key, r.title, r.data) }];
+    });
+    this.#unnamed = [];
+    for (const part of slices(docs, 2000)) this.kernel.name(part);
   }
   /** The next moment something this caller may read starts or stops applying. */
   nextEdge(actor: Actor, spaces: string[], now: string): string | null {
@@ -298,6 +310,7 @@ export class Snapshot extends View {
   lookalikes(space: string, kind: CompiledKind, claim: string, value: unknown): { entry: Held; rev: Rev; score: number }[] {
     const id = this.#spaceIds.get(space);
     if (id === undefined) return [];
+    this.#name();
     return this.kernel.lookalikes(id, this.#kindIds.get(kind.name)!, claim, kind.inline && value !== undefined ? SAME_VALUE : ALIKE).flatMap((h) => {
       const slot = this.#slots[h.doc]!, entry = this.byId.get(slot.entry)!, rev = entry.periods.find((p) => p.rev.id === slot.rev)!.rev;
       return h.score >= ALIKE || (kind.inline && value !== undefined && rev.data.value === value) ? [{ entry, rev, score: h.score }] : [];
@@ -306,6 +319,7 @@ export class Snapshot extends View {
   /** Pairs of existing entries that may compete, closest first. */
   competing(): { a: Held; b: Held; score: number }[] {
     if (this.#pairs) return this.#pairs;
+    this.#name();
     const at = (n: number) => this.byId.get(this.#slots[n]!.entry)!, best = new Map<string, { a: Held; b: Held; score: number }>();
     for (const [x, y, score] of this.kernel.competing(ALIKE, 200)) {
       let a = at(x), b = at(y);

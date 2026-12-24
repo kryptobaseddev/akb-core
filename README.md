@@ -16,7 +16,7 @@ It never calls a model or the network.
 Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
 
 ```bash
-npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.3.0/akb-core-0.3.0.tgz
+npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.3.1/akb-core-0.3.1.tgz
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
 
@@ -115,21 +115,21 @@ Sets install once and update when their content changes. Entries your project ed
 
 20,000 entries on SQLite, Apple silicon, Node 26. Both versions ran the same jobs in turn, five times each, on a busy machine; these are the medians.
 
-| Job | 0.1.0 | 0.3.0 | Times faster |
+| Job | 0.1.0 | 0.3.1 | Times faster |
 | --- | --- | --- | --- |
-| List by prefix | 204 ms | 0.089 ms | 2,290 |
-| Prove history is intact after a change | 128 ms | 0.17 ms | 780 |
-| Build a prompt block | 190 ms | 0.25 ms | 760 |
-| Worklist after a change | 384 ms | 0.88 ms | 440 |
-| Search, misspelled | 55 ms | 0.13 ms | 430 |
-| Search, common words | 100 ms | 0.56 ms | 180 |
-| Read one entry | 0.083 ms | 0.004 ms | 21 |
-| Check a citation and record it | 2.2 ms | 0.14 ms | 16 |
-| Update an entry, 64 at once (each) | 3.4 ms | 0.40 ms | 8.5 |
-| Update an entry, one by one | 2.5 ms | 0.41 ms | 6.1 |
-| Load all 20,000 | 6.7 s | 2.0 s | 3.3 |
-| Start a new process and answer | 207 ms | 318 ms | 0.7 |
-| Recheck all of history | 127 ms | 208 ms | 0.6 |
+| List by prefix | 184 ms | 0.12 ms | 1,520 |
+| Build a prompt block | 201 ms | 0.31 ms | 640 |
+| Prove history is intact after a change | 124 ms | 0.21 ms | 580 |
+| Search, misspelled | 67 ms | 0.17 ms | 390 |
+| Worklist after a change | 348 ms | 0.96 ms | 360 |
+| Search, common words | 113 ms | 0.64 ms | 180 |
+| Read one entry | 0.091 ms | 0.005 ms | 18 |
+| Check a citation and record it | 1.9 ms | 0.16 ms | 12 |
+| Update an entry, 64 at once (each) | 3.6 ms | 0.51 ms | 7.1 |
+| Update an entry, one by one | 2.6 ms | 0.59 ms | 4.3 |
+| Load all 20,000 | 8.1 s | 2.1 s | 3.9 |
+| Start a new process and answer | 224 ms | 288 ms | 0.8 |
+| Recheck all of history | 120 ms | 223 ms | 0.5 |
 
 Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres. It cannot see damage on disk that SQLite has not read again; `akb verify` can.
 

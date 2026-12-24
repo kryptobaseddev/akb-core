@@ -137,6 +137,12 @@ pub extern "C" fn call(op: u32) -> *const u8 {
                 });
                 put_text(out, &topic);
             }
+            10 => {
+                for _ in 0..r.num() {
+                    let (doc, kind) = (r.num(), r.num());
+                    index.name(doc, kind, r.text());
+                }
+            }
             _ => {}
         }
         out.as_ptr()
