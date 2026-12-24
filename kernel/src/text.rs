@@ -127,7 +127,7 @@ impl Stem {
             && self.consonant(n - 1)
             && !self.consonant(n - 2)
             && self.consonant(n - 3)
-            && !matches!(self.b[n - 1], b'w' | b'x' | b'y')
+            && !matches!(self.b[n - 1], b'w'..=b'y')
     }
     fn set(&mut self, at: usize, with: &str) {
         self.b.truncate(at);
