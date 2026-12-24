@@ -1,0 +1,132 @@
+# akb-core
+
+Knowledge and memory for AI agents, as one TypeScript package. Agents read, correct and add to it on their own. The library keeps every fact in one place, dated, sourced, reviewed where you ask for it, and possible to undo.
+
+- **Drops in.** One `npm install`, no service to run, no native binary, no install script. One SQLite file by default, Postgres when several servers write.
+- **Agent first.** Ready-made tools for any model API or MCP. Every refusal says how to fix it.
+- **One topic, one home.** Duplicates are refused. A new entry that reads like an old one must say what sets it apart.
+- **Names never carry a version.** `returns.window.v2` is refused. Revisions are counted for you, and dates belong in `valid`.
+- **Approval is a setting.** `solo` lets one owner act alone; `team` needs two more owners to agree on any policy or rule change.
+- **Fast.** Search runs in a Rust kernel compiled to WebAssembly: well under a millisecond over 20,000 entries.
+
+It never calls a model or the network.
+
+## Install
+
+Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
+
+```bash
+npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.0/akb-core-0.2.0.tgz
+npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
+```
+
+## Use
+
+```ts
+import { openAkb, type Actor } from "akb-core";
+
+const kb = await openAkb({ db: "akb.db" });   // or a postgres:// address
+
+// Your app decides who is calling. Never build an Actor from anything a model wrote.
+const support: Actor = { id: "support-chat", kind: "agent", audience: "internal", spaces: ["user:42", "main"] };
+const agent = kb.as(support);
+
+await agent.learn({ key: "returns.window", value: 30, unit: "days", source: "returns memo, 2 Jan" });
+await agent.remember({ topic: "contact", value: "text, not email" });      // private to user 42
+
+const { text, citations } = await agent.context("can I return this?");     // goes in the prompt
+const { ok, replaced } = await agent.check(citations, "message-1");        // before the reply is sent
+```
+
+`learn` creates the entry, updates it, or confirms it if it already says this. Internal facts publish at once. Anything public waits for a person:
+
+```ts
+const boss: Actor = { id: "olivia", kind: "human", roles: ["owner"], audience: "restricted" };
+for (const change of await kb.pending(boss)) await kb.review(boss, change.id, "approve");
+```
+
+### Give the tools to an agent
+
+```ts
+import { akbTools } from "akb-core";
+const tools = akbTools(kb, support);          // [{ name, description, input_schema, execute }]
+
+import { akbHttp, akbMcpServer } from "akb-core/mcp";
+const server = akbMcpServer(kb, support);     // any MCP transport
+const handler = akbHttp(kb, {                 // (Request) => Response, for any fetch-style server
+  authenticate: async (request) => actorFor(request.headers.get("authorization")),   // null means 401
+});
+```
+
+### Use a database you already have
+
+```ts
+import Database from "better-sqlite3";
+import pg from "pg";
+import { betterSqlite3, openAkb, postgres } from "akb-core";
+
+await openAkb({ db: betterSqlite3(new Database("app.db")) });   // our tables all start with akb_
+await openAkb({ db: postgres(new pg.Pool({ connectionString })) });
+```
+
+Give AKB a SQLite connection of its own, even when the file is shared.
+
+## Your own kinds and rules
+
+```yaml
+# akb.schema.yaml
+akb: "1.0"
+name: shop
+version: 1.0.0
+extends: akb-core
+approval: team              # or solo, or numbers per part
+kinds:
+  product:
+    description: One thing we sell
+    identity: [sku]         # two entries for one sku are refused
+    required: [sku]
+    fields:
+      sku: { type: string }
+```
+
+`npx akb types` turns it into TypeScript types. An agent may propose a schema change; only owners can put it in force.
+
+## Knowledge sets
+
+A set is a folder, a file or an npm package that holds an `akb.yaml` and entries. A project lists the ones it wants:
+
+```ts
+await openAkb({ db: "akb.db", sets: ["./knowledge", "@acme/returns-kb"] });
+```
+
+Sets install once and update when their content changes. Entries your project edited stay as you left them. A set can add kinds but never loosen your rules. Make one with `npx akb export ./my-set --name my-set --version 1.0.0`.
+
+## Speed
+
+20,000 entries on SQLite, Apple silicon, Node 26. Median times from three runs of each version, taken in turn on a busy machine. `npm run bench` repeats it.
+
+| Action | 0.1.0 | 0.2.0 |
+| --- | --- | --- |
+| Read one entry | 0.1 ms | 0.005 ms |
+| Search, common words | 121 ms | 0.62 ms |
+| Search, misspelled | 65 ms | 0.16 ms |
+| Build a prompt block | 232 ms | 0.3 ms |
+| Check a citation | 2.3 ms | 0.12 ms |
+| Update an entry | 3.7 ms | 0.89 ms |
+| Load all 20,000 | 8.8 s | 5.1 s |
+| First worklist after a change | 431 ms | 515 ms |
+| Recheck every hash | 145 ms | 350 ms |
+
+The last two got slower because they do more. The worklist also compares entries with each other to find competing ones, and the recheck also covers names, dates and successors.
+
+## Security
+
+The library enforces identity, audience, spaces and policy. The database does not: anyone who can open the SQLite file or holds the Postgres password can read everything. Give agents the library, the tools or the MCP server, never the database. Whoever runs the `akb` command is trusted to say who they are.
+
+## More
+
+- [docs/SPEC.md](docs/SPEC.md): the design and the reasons for it
+- [AGENTS.md](AGENTS.md): how to work on this code
+- [schema/core.yaml](schema/core.yaml): every core kind, audience, space and rule
+
+MIT licensed.

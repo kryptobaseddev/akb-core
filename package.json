@@ -1,0 +1,84 @@
+{
+  "name": "akb-core",
+  "version": "0.2.0",
+  "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
+  "keywords": [
+    "ai",
+    "agents",
+    "knowledge-base",
+    "memory",
+    "mcp",
+    "rag",
+    "sqlite",
+    "postgres",
+    "typescript",
+    "wasm"
+  ],
+  "license": "MIT",
+  "author": "akb-core contributors",
+  "homepage": "https://github.com/kryptobaseddev/akb-core#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kryptobaseddev/akb-core.git"
+  },
+  "bugs": "https://github.com/kryptobaseddev/akb-core/issues",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "akb": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "default": "./dist/mcp.js"
+    },
+    "./schema/core.yaml": "./schema/core.yaml"
+  },
+  "files": [
+    "dist",
+    "schema",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:kernel": "node --no-warnings scripts/kernel.ts",
+    "generate": "node --no-warnings scripts/generate.ts",
+    "build": "npm run build:kernel && npm run generate && node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "check": "tsc --noEmit && tsc -p test",
+    "test": "node --no-warnings --test test/*.test.ts",
+    "test:kernel": "cargo test --locked --manifest-path kernel/Cargo.toml",
+    "bench": "node --no-warnings scripts/bench.ts",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "ajv": "^8.20.0",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "pg": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "better-sqlite3": "^13.2.0",
+    "pg": "^8.23.1",
+    "typescript": "^7.1.2"
+  }
+}

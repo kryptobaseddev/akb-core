@@ -1,0 +1,9 @@
+node_modules/
+dist/
+kernel/target/
+src/kernel-wasm.ts
+*.tgz
+*.db
+*.db-*
+.DS_Store
+.env*

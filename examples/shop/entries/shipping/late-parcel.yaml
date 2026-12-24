@@ -1,0 +1,6 @@
+kind: procedure
+title: Late parcel
+data:
+  goal: Find the parcel or replace it
+  steps: [Check tracking, Ask the carrier, Offer a replacement after 5 working days]
+  escalate_when: [The order is over $500]

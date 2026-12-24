@@ -1,0 +1,22 @@
+# Pushing a tag such as v0.2.0 tests, packs and attaches the package to a GitHub release.
+# It also publishes to npm once the repository variable NPM_PUBLISH is "true" and npm trusts this workflow.
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write, id-token: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "24", registry-url: "https://registry.npmjs.org" }
+      - run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add wasm32-unknown-unknown
+      - run: npm ci
+      - run: npm run build && npm run check && npm test
+      - run: npm pack
+      - run: gh release create "$GITHUB_REF_NAME" akb-core-*.tgz --verify-tag --generate-notes
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - if: vars.NPM_PUBLISH == 'true'
+        run: npm publish akb-core-*.tgz --provenance --access public

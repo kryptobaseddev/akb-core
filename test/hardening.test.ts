@@ -1,0 +1,453 @@
+// Ways around the rules that a review of 0.2.0 found, each kept shut by a test. Every one runs on every database.
+import assert from "node:assert/strict";
+import { chmodSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { Akb, AkbError, Schema, akbTools, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
+import { DRIVERS, tmp } from "./drivers.ts";
+
+const all = ["main", "user:*", "agent:*", "project:*", "market:*"];
+const person = (id: string, ...roles: string[]): Actor => ({ id, kind: "human", roles, audience: "restricted", spaces: all });
+const olivia = person("olivia", "owner"), omar = person("omar", "owner"), ona = person("ona", "owner"), ed = person("ed", "editor");
+const bot: Actor = { id: "bot", kind: "agent", audience: "internal", spaces: ["agent:bot", "main"] }, visitor: Actor = { id: "web", kind: "agent", audience: "public" };
+const fact = (key: string, value: unknown, more: object = {}) => ({ op: "create", key, kind: "fact", title: key.replace(/[._-]/g, " "), data: { value }, ...more }) as Op;
+const change = (key: string, base: number, set: object, more: object = {}) => ({ op: "update", key, base, set, ...more }) as Op;
+const project = (more: object = {}): SchemaFile => ({ akb: "1.0", name: "shop", version: "1.0.0", extends: "akb-core", ...more });
+const refusal = async (p: Promise<unknown>): Promise<AkbError> => { try { await p; } catch (e) { assert.ok(e instanceof AkbError, String((e as Error).stack)); return e; } throw new assert.AssertionError({ message: "expected a refusal" }); };
+const fails = async (code: string, p: Promise<unknown>) => { const e = await refusal(p); assert.equal(e.code, code, e.message); return e; };
+const value = async (kb: Akb<any>, who: Actor, key: string, opts = {}) => (await kb.get(who, key, opts))?.data.value;
+const later = "2099-06-01", end = "2099-07-01";
+
+for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
+  const open = async (schema?: SchemaFile, clock?: () => Date) => Akb.open<any>(await make(), { ...(schema ? { schema } : {}), ...(clock ? { clock } : {}) });
+  const as = (kb: Akb<any>, who: Actor) => (...ops: Op[]) => kb.submit(who, { ops, reason: "test", evidence: [{ type: "document", ref: "memo" }] });
+
+  test("only setSchema can carry a schema, and malformed changes are refused before anything runs", async () => {
+    const kb = await open(project({ approval: "team" })), digest = kb.schema.digest;
+    await as(kb, olivia)(fact("returns.window", 30));
+    for (const who of [bot, ed, olivia]) await fails("INVALID", as(kb, who)({ op: "schema", key: "returns.window", base: digest, schema: project({ version: "6.6.6" }) } as any));
+    assert.equal(kb.schema.digest, digest);
+    const bad: any[] = [{ op: "update", key: "returns.window", base: 1 }, { ...fact("a.b", 1), title: 5 }, { ...fact("a.b", 1), tags: [null] }, { op: "drop", key: "a.b" }, { ...fact("a.b", "x\0y") }, { ...fact("a.b", 1), title: "t".repeat(501) }, { ...fact("a.b", "x".repeat(1_000_001)) }, { op: "retire", key: "returns.window", base: 99999999999 }, null];
+    for (const op of bad) await fails("INVALID", as(kb, olivia)(op));
+    await fails("INVALID", kb.submit(olivia, { reason: "r", ops: [JSON.parse('{"op":"create","key":"a.b","kind":"fact","title":"x","data":{"value":1,"__proto__":{"value":2}}}')] }));
+    for (const kind of ["constructor", "__proto__", "toString"]) await fails("INVALID", as(kb, olivia)({ ...fact("a.b", 1), kind } as any));
+    for (const t of akbTools(kb, bot).filter((t) => ["akb_get", "akb_history", "akb_check", "akb_signal"].includes(t.name))) for (const key of ["a\0b", "a.b@99999999999"]) await t.execute({ key, note: key, kind: "gap", citations: [key], reference: "r" });
+    await kb.close();
+  });
+
+  test("a temporary version cannot be used to slip past the rules for the standing one", async () => {
+    const kb = await open(), put = as(kb, olivia), agent = as(kb, bot);
+    await put(fact("returns.window", 30, { audience: "public" }), fact("deal.price", "SECRET", { audience: "restricted" }));
+    await put(change("returns.window", 1, { audience: "internal", data: { value: 99 } }, { override: true, valid: { from: later, to: end } }), change("deal.price", 1, { audience: "internal", data: { value: "hidden" } }, { override: true, valid: { from: later, to: end } }));
+    for (const base of [1, 2]) assert.equal((await agent(change("returns.window", base, { data: { value: 7 } }))).status, "pending");
+    assert.equal((await agent({ op: "retire", key: "returns.window", base: 2 })).status, "pending");
+    // Hiding a public answer behind an internal one needs a person too.
+    assert.equal((await agent(change("returns.window", 2, { audience: "internal" }, { override: true, valid: { from: "2099-08-01", to: "2099-09-01" } }))).status, "pending");
+    assert.equal(await value(kb, visitor, "returns.window"), 30);
+    for (const base of [1, 2]) await fails("NOT_FOUND", agent(change("deal.price", base, { audience: "internal" })));
+    await kb.close();
+  });
+
+  test("an edit without dates changes what applies now and leaves what is scheduled", async () => {
+    let now = new Date("2030-01-01T00:00:00Z");
+    const kb = await open(undefined, () => now), put = as(kb, olivia), at = (d: string) => value(kb, olivia, "returns.window", { at: d });
+    await put(fact("returns.window", 30));
+    await put(change("returns.window", 1, { data: { value: 45 } }, { valid: { from: "2030-06-01", to: "2030-07-01" } }));
+    assert.equal((await kb.as(bot).learn({ key: "returns.window", value: 31, source: "memo" })).status, "published");
+    assert.deepEqual([await at("2029-12-31"), await at("2030-01-02"), await at("2030-06-15"), await at("2030-08-01")], [30, 31, 45, 31]);
+    // The revision `get` returns is always good enough to edit it. Replacing something unseen is not.
+    const e = (await kb.get(bot, "returns.window"))!;
+    await fails("STALE_BASE", as(kb, bot)(change("returns.window", 1, { data: { value: 5 } })));
+    await as(kb, bot)(change("returns.window", e.rev, { data: { value: 32 } }));
+    const stale = await fails("STALE_BASE", as(kb, bot)({ op: "retire", key: "returns.window", base: 2 }));
+    assert.equal((stale.detail as any).current, 4);
+    // `correct` fixes every stretch the version covered.
+    await put(change("returns.window", 4, { data: { value: 33 } }, { correct: true }));
+    assert.deepEqual([await at("2030-01-02"), await at("2030-06-15"), await at("2030-08-01")], [33, 45, 33]);
+    // Something that has already ended can be learned again.
+    await put(fact("promo.code", "SNOW", { valid: { to: "2030-02-01" } }));
+    now = new Date("2030-03-01T00:00:00Z");
+    assert.equal((await kb.as(bot).learn({ key: "promo.code", value: "SPRING", source: "memo" })).status, "published");
+    assert.equal(await value(kb, bot, "promo.code"), "SPRING");
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
+  test("undone text stays undone", async () => {
+    const kb = await open(), put = as(kb, olivia);
+    await put(fact("returns.window", 30, { audience: "public" }));
+    const wrong = await put(change("returns.window", 1, { audience: "internal", data: { value: 45, display: "45 days, no receipt needed" } }));
+    await kb.undo(olivia, wrong.id, "wrong");
+    assert.equal((await as(kb, bot)(change("returns.window", 1, { data: { value: 31 } }))).status, "pending", "it is public again");
+    await put(change("returns.window", 1, { data: { value: 31 } }));
+    assert.deepEqual((await kb.get(olivia, "returns.window"))!.data, { value: 31 });
+    const made = await put(fact("ups.cutoff", "3pm", { data: { value: "3pm", display: "before three" } }));
+    await kb.undo(olivia, made.id, "wrong");
+    await kb.as(olivia).learn({ key: "ups.cutoff", value: "4pm" });
+    assert.deepEqual((await kb.get(olivia, "ups.cutoff"))!.data, { value: "4pm" });
+    // A person's confirmation goes with its undo.
+    const noted = await as(kb, bot)(fact("dhl.cutoff", "5pm")); assert.equal(noted.status, "published");
+    const ok = await put({ op: "verify", key: "dhl.cutoff", base: 1 });
+    assert.equal((await kb.get(olivia, "dhl.cutoff"))!.trust, "human");
+    await kb.undo(olivia, ok.id, "not checked after all");
+    assert.equal((await kb.get(olivia, "dhl.cutoff"))!.trust, "machine");
+    await kb.close();
+  });
+
+  test("undo needs the approval the change itself needs, and says nothing about hidden entries", async () => {
+    const kb = await open(project({ approval: "team" })), approve = async (id: string) => { await kb.review(omar, id, "approve"); await kb.review(ona, id, "approve"); };
+    const one = await as(kb, olivia)({ op: "create", key: "refund.rule", kind: "policy", title: "Refunds", data: { statement: "Within {{refund.days}}" } }, fact("refund.days", 30)); await approve(one.id);
+    const two = await as(kb, olivia)(change("refund.rule", 1, { data: { statement: "Never" } })); await approve(two.id);
+    for (const who of [ed, olivia]) await fails("DENIED", kb.undo(who, two.id, "mine"));
+    assert.equal((await kb.get(olivia, "refund.rule"))!.data.statement, "Never");
+    const three = await as(kb, olivia)(change("refund.rule", 2, { data: { statement: "Within {{refund.days}}" } })); await approve(three.id);
+    // A fact inside a policy is part of what was approved.
+    assert.equal((await kb.as(bot).learn({ key: "refund.days", value: 9999, source: "memo" })).status, "pending");
+    const secret = await as(kb, olivia)(fact("secret.plan", 1, { audience: "restricted" }));
+    await as(kb, olivia)(change("secret.plan", 1, { data: { value: 2 } }));
+    const e = await fails("NOT_FOUND", kb.undo({ ...ed, audience: "public" }, secret.id, "x")); assert.doesNotMatch(e.message, /secret/);
+    await kb.close();
+  });
+
+  test("refusals name nothing the caller cannot read", async () => {
+    const kb = await open(), put = as(kb, olivia), agent = as(kb, bot), hush = { audience: "restricted" };
+    const quiet = async (p: Promise<unknown>) => { const e = await refusal(p), said = JSON.stringify([e.message, e.detail]); assert.doesNotMatch(said, /initech|merger|lawsuit|restricted|vault/i, said); return e.code; };
+    await put(fact("initech.price", 5, { ...hush, data: { value: 5, subject: "acquisition", attribute: "price" } }), fact("plan.a", 1), fact("tax.rate", 0.2), fact("vault.code", 1, hush));
+    assert.equal(await quiet(agent(fact("acquisition.price", 6))), "DENIED");
+    assert.equal(await quiet(agent(fact("vault.code", 6))), "DENIED");
+    await put({ op: "supersede", key: "secret.merger", kind: "fact", title: "Merger", ...hush, data: { value: 1 }, replaces: [{ key: "plan.a", base: 1 }] } as Op);
+    assert.equal(await quiet(agent(change("plan.a", 1, { data: { value: 2 } }))), "NOT_FOUND");
+    await put({ op: "create", key: "secret.lawsuit", kind: "article", title: "Case", ...hush, data: { body: "Uses {{tax.rate}}" } } as Op);
+    assert.equal(await quiet(agent({ op: "retire", key: "tax.rate", base: 1 })), "DENIED");
+    const uses = (key: string) => agent({ op: "create", key: "note.x", kind: "article", title: "x", data: { body: `{{${key}}}` } } as Op);
+    const [there, absent] = [await refusal(uses("vault.code")), await refusal(uses("no.such"))];
+    assert.deepEqual([there.code, there.message.replace("vault.code", "K")], [absent.code, absent.message.replace("no.such", "K")]);
+    await importBundle(kb, olivia, { akb: "1.0", package: { name: "initech-pack", version: "1.0.0", locked: true }, entries: [{ key: "deal.size", kind: "fact", title: "Size", ...hush, data: { value: 1 } }] });
+    assert.equal(await quiet(agent(change("deal.size", 1, { data: { value: 2 } }))), "NOT_FOUND");
+    // What the author may not see stays out of the reason a proposal went stale, too.
+    const p = await agent(fact("quarter.goal", 1, { audience: "public" }));
+    await put(fact("initech.goal", 2, { ...hush, data: { value: 2, subject: "quarter", attribute: "goal" } }));
+    assert.equal((await kb.review(omar, p.id, "approve")).status, "stale");
+    assert.doesNotMatch(JSON.stringify(await kb.worklist(bot)), /initech/);
+    await kb.close();
+  });
+
+  test("lists, notes and scores show only what the caller may read", async () => {
+    const kb = await open(), put = as(kb, olivia);
+    await put({ op: "create", key: "ship.abroad", kind: "qa", title: "Abroad", audience: "public", data: { question: "Do you ship abroad?", answer: "Yes", notes: "margin is thin" } } as Op, fact("secret.launch", 1, { audience: "restricted", valid: { from: later } }));
+    await kb.signal(olivia, { kind: "wrong", note: "the merger price is off", key: "secret.launch" });
+    assert.deepEqual([(await kb.worklist(visitor)).signals, (await kb.worklist(bot)).signals], [[], []]);
+    assert.equal((await kb.worklist(omar)).signals.length, 1);
+    const p = await as(kb, bot)({ op: "create", key: "ship.islands", kind: "qa", title: "Islands", audience: "public", data: { question: "And to islands?", answer: "Yes", notes: "costly" } } as Op);
+    const s = await kb.setSchema(bot, project({ version: "1.1.0" }));
+    const editor: Actor = { ...ed, audience: "public" };
+    assert.deepEqual(await kb.pending(editor), []);
+    assert.deepEqual((await kb.pending(omar)).map((x) => x.id), [p.id, s.id]);
+    const [h] = await kb.history(visitor, "ship.abroad"), [full] = await kb.history(bot, "ship.abroad");
+    assert.deepEqual([h!.reason, h!.author, full!.reason, full!.author], [null, null, "test", "olivia"]);
+    assert.equal((await kb.context(bot)).expires_at, null); assert.ok((await kb.context(olivia)).expires_at);
+    // A nearer version the caller may not read hides the key in lists as it does in `get`.
+    await put(fact("ship.fee", 5, { audience: "public" }), fact("ship.fee", 1, { space: "market:eu", audience: "restricted" }));
+    const eu = { ...visitor, spaces: ["market:eu", "main"] };
+    assert.equal(await kb.get(eu, "ship.fee"), null); assert.ok(!(await kb.list(eu)).some((x) => x.key === "ship.fee"));
+    // Scores say nothing about words in someone else's memory.
+    const patient = (n: number): Actor => ({ id: `u${n}`, kind: "agent", audience: "internal", spaces: [`user:${n}`] }), score = async () => (await kb.as(patient(1)).kb.search(patient(1), "pregnant"))[0]!.score;
+    await kb.as(patient(1)).remember("pregnant"); await kb.as(patient(1)).remember("likes tea");
+    const before = await score();
+    await kb.as(patient(2)).remember("pregnant"); await kb.as(patient(2)).remember("pregnant again");
+    assert.equal(await score(), before);
+    await kb.close();
+  });
+
+  test("odd limits and huge entries cannot stop the server", async () => {
+    const kb = await open(), search = akbTools(kb, bot).find((t) => t.name === "akb_search")!;
+    await as(kb, olivia)(fact("ups.cutoff", "3pm"));
+    for (const limit of [-5, 0, NaN, Infinity, 0.5]) { await kb.search(bot, "zzzz", { limit }); assert.equal((await kb.search(bot, "cutoff", { limit })).length, 1); await kb.list(bot, { limit }); }
+    assert.equal((await search.execute({ query: "x", limit: -5 }) as any).error.code, "INVALID");
+    let seed = 1; const cjk = () => String.fromCodePoint(0x4e00 + (seed = (seed * 48271) % 2147483647) % 20000);
+    await as(kb, olivia)({ op: "create", key: "big.doc", kind: "article", title: "Big", data: { body: Array.from({ length: 200_000 }, cjk).join("") } } as Op);
+    assert.equal((await kb.search(bot, "cutoff")).length, 1);
+    await kb.close();
+  });
+
+  test("text that is not whole characters is stored as it is hashed", async () => {
+    const kb = await open(), a = kb.as(bot);
+    await a.remember("x".repeat(79) + "😀 tail"); await a.remember("half \ud83d of one");
+    await kb.submit(olivia, { reason: "half \ud83d", ops: [fact("a.b", "\ud83d")] });
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    const copy = await Akb.restore(await make(), JSON.parse(JSON.stringify(await kb.dump())));
+    assert.equal(await copy.head(), await kb.head());
+    await copy.close(); await kb.close();
+  });
+
+  test("a fact keeps its users after it has replaced another", async () => {
+    const kb = await open(), put = as(kb, olivia);
+    await put(fact("ship.fee", 5), { op: "create", key: "fee.note", kind: "article", title: "Fee", data: { body: "Fee {{ship.fee}}" } } as Op);
+    const s = await put({ op: "supersede", key: "delivery.cost", kind: "fact", title: "Cost", data: { value: 6 }, replaces: [{ key: "ship.fee", base: 1 }] } as Op);
+    await fails("BROKEN_REFERENCE", as(kb, bot)({ op: "retire", key: "delivery.cost", base: 1 }));
+    // Undoing it leaves the past as it was told.
+    const known = await kb.head();
+    await kb.undo(olivia, s.id, "no");
+    assert.equal((await kb.get(olivia, "ship.fee"))!.citation, "ship.fee@1");
+    assert.equal((await kb.get(olivia, "ship.fee", { known }))!.citation, "delivery.cost@1");
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
+  test("a copy that was tampered with is refused, and leaves nothing behind", async () => {
+    const kb = await open();
+    await as(kb, olivia)(fact("returns.window", 30), fact("ups.cutoff", "3pm")); await as(kb, olivia)(change("returns.window", 1, { data: { value: 45 } }));
+    await as(kb, bot)(fact("fedex.cutoff", "5pm", { audience: "public" })); await kb.as(bot).remember("x");
+    const good = JSON.stringify(await kb.dump()), tampers: [string, (t: any) => void][] = [
+      ["value marked erased", (t) => { Object.assign(t.akb_revision[0], { data: '{"value":1}', erased_at: "2026-01-01T00:00:00.000Z" }); }], ["value", (t) => { t.akb_revision[0].data = '{"value":1}'; }],
+      ["key", (t) => { t.akb_entry[0].key = "other.name"; }], ["audience rules", (t) => { t.akb_schema[0].body = t.akb_schema[0].body.replace("Who ", "").replace('"solo"', '"team"').replace("180", "181"); }],
+      ["period", (t) => { t.akb_publication.find((p: any) => p.retired_seq === null).valid_from = "2020-01-01T00:00:00.000Z"; }], ["proposal", (t) => { const c = t.akb_changeset.find((c: any) => c.status === "pending"); c.ops = c.ops.replace("5pm", "9pm"); }],
+      ["log", (t) => { t.akb_event[0].details = t.akb_event[0].details.replace("a", "b"); }], ["confirmation", (t) => { t.akb_verification.push({ seq: 1, revision_id: t.akb_revision[0].id, by_id: "olivia", by_kind: "human", at: "2026-01-01T00:00:00.000Z" }); }]];
+    for (const [what, tamper] of tampers) {
+      const dump = JSON.parse(good), d = await make(); tamper(dump.tables);
+      if (JSON.stringify(dump) === good) { assert.equal(what, "audience rules"); await d.close(); continue; }
+      const e = await fails("BAD_DIGEST", Akb.restore(d, dump)); assert.ok((e.detail as string[]).length, what);
+      const fresh = await Akb.open(d); assert.equal(await fresh.head(), 0, what); await d.close();
+    }
+    await kb.close();
+  });
+
+  test("no side door around the lookalike check", async () => {
+    const kb = await open(project({ competing: "refuse" })), agent = as(kb, bot), near = fact("ups.cutoff-pickup-time", "4pm", { title: "UPS pickup cutoff time" });
+    await as(kb, olivia)(fact("ups.pickup-cutoff", "3pm", { title: "UPS pickup cutoff" }));
+    await fails("COMPETING", agent(near, { op: "verify", key: "ups.pickup-cutoff", base: 1 }));
+    await fails("COMPETING", agent(near, { op: "retire", key: "ups.pickup-cutoff", base: 1, from: later }));
+    await agent(fact("ups.cutoff-x", "9am", { title: "zebra giraffe lion" }));
+    await fails("COMPETING", agent(change("ups.cutoff-x", 1, { title: "UPS pickup cutoff" })));
+    assert.equal((await agent(change("ups.cutoff-x", 1, { title: "zebra giraffe tiger" }))).status, "published");
+    await kb.close();
+  });
+
+  test("names are compared as people see them", async () => {
+    const kb = await open(), put = as(kb, olivia), qa = (key: string, question: string): Op => ({ op: "create", key, kind: "qa", title: "Q", data: { question, answer: "a" } });
+    await put(qa("ship.abroad", "Do you ship abroad?"));
+    for (const [i, q] of ["Do you\u200b ship abroad?", "Do you sh\u00adip abroad?", "Ｄｏ ｙｏｕ ship abroad?"].entries()) await fails("DUPLICATE", put(qa(`q.${"abc"[i]}`, q)));
+    for (const title of ["Window ｖ２", "Window v²", "Window v٢", "Window ２０２６", "Window v\u200b2"]) await fails("VERSIONED_NAME", put(fact("a.b", 1, { title })));
+    // Words that only share a stem are different topics.
+    await put(fact("university.hours", 1), fact("universe.hour", 2), fact("general.rate", 1), fact("generic.rate", 2), fact("organ.donation", 1), fact("organization.donation", 2));
+    await fails("DUPLICATE", put(fact("universities.hour", 1)));
+    await kb.close();
+  });
+
+  test("rules that ask for different reviewers never cancel each other out", async () => {
+    const kb = await open(project({ policy: [{ when: { kind: ["term"] }, then: { review: 1, by: ["legal"] } }, { when: { kind: ["fact"] }, then: { review: 1, by: ["editor"] } }] }));
+    const p = await as(kb, bot)({ op: "create", key: "r.x", kind: "policy", title: "R", data: { statement: "s" } }, { op: "create", key: "t.x", kind: "term", title: "T", data: { term: "t", definition: "d" } }, fact("f.x", 1));
+    assert.deepEqual(p.review_by, ["owner"]);
+    await kb.close();
+  });
+
+  test("a new schema finds the duplicates it creates, and proposals are not filed twice", async () => {
+    const lot = (identity: string[]) => project({ version: identity.length ? "1.1.0" : "1.0.0", kinds: { lot: { identity, fields: { code: { type: "string" } } } } });
+    const kb = await open(lot([])), add = (key: string, code: string) => as(kb, olivia)({ op: "create", key, kind: "lot", title: key, data: { code } } as any);
+    await add("lot.a", "L-seven"); const twin = await add("lot.b", "L-seven");
+    await fails("INVALID_SCHEMA", kb.setSchema(olivia, lot(["code"])));
+    await kb.undo(olivia, twin.id, "x");
+    await kb.setSchema(olivia, lot(["code"]));
+    await fails("DUPLICATE", add("lot.c", "L-seven"));
+    const next = project({ version: "2.0.0", kinds: lot(["code"]).kinds });
+    const p = await kb.setSchema(bot, next); await kb.review(olivia, p.id, "reject");
+    const q = await kb.setSchema(bot, next); assert.equal((await kb.setSchema(bot, next)).id, q.id); assert.equal((await kb.pending(olivia)).length, 1);
+    assert.throws(() => new Schema(project({ kinds: { cost: { fields: { cost: { type: "object", properties: { margin: { type: "number", "x-akb-audience": "restricted" } } } } } } })), /whole fields/);
+    for (const kinds of [{ a: { extends: "constructor" } }, { a: { spaces: ["constructor"], fields: {} } }, { a: { fields: { f: { type: "string", "x-akb-audience": "constructor" } } } }, { a: { review_days: 200000000 } }]) assert.throws(() => new Schema(project({ kinds })), AkbError);
+    await kb.close();
+  });
+
+  test("erased text cannot be brought back or guessed", async () => {
+    const kb = await open(project({ approval: { memory: { approvers: 1 } } })), space = "user:42", note = (text: string): Op => ({ op: "create", space, key: "n.a", kind: "observation", title: "n", data: { text } });
+    const one = await as(kb, olivia)(note("diabetes")); await kb.review(omar, one.id, "approve");
+    await kb.forget(olivia, space);
+    assert.match((await fails("UNDO_CONFLICT", kb.undo(olivia, one.id, "x"))).message, /was erased/);
+    const dump = JSON.stringify(await kb.dump()); assert.ok(!dump.includes("diabetes") && !/"salt\\?":\\?"[0-9a-f]{32}[^]*user:42/.test(JSON.stringify((await kb.dump()).tables.akb_changeset)));
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+    const k = await open(); await as(k, olivia)(note("x"));
+    const gone = await as(k, olivia)({ op: "retire", space, key: "n.a", base: 1 }); await k.forget(olivia, space);
+    await fails("UNDO_CONFLICT", k.undo(olivia, gone.id, "x"));
+    assert.equal((await k.setSchema(olivia, project())).status, "published");
+    await k.close();
+  });
+
+  test("packages update the period they mean, and an agent cannot speak for a locked one", async () => {
+    const kb = await open(), pack = (version: string, standing: number, locked = false) => ({ akb: "1.0" as const, package: { name: "fees", version, locked }, entries: [{ key: "ship.fee", kind: "fact", title: "Fee", data: { value: standing } }, { key: "ship.fee", kind: "fact", title: "Fee", valid: { from: later }, data: { value: 50 } }] });
+    await importBundle(kb, olivia, pack("1.0.0", 1));
+    const { plan } = await importBundle(kb, olivia, pack("1.1.0", 2));
+    assert.deepEqual([plan.update.length, plan.conflicts.length, plan.unchanged.length], [1, 0, 1]);
+    assert.deepEqual([await value(kb, olivia, "ship.fee"), await value(kb, olivia, "ship.fee", { at: end })], [2, 50]);
+    await fails("DENIED", importBundle(kb, bot, { ...pack("9.0.0", 0, true) }));
+    await kb.close();
+  });
+
+  test("a package can be updated again and again, whatever happened here in between", async () => {
+    let now = new Date("2030-01-01T00:00:00Z");
+    const E = (key: string, v: unknown, valid?: object, more: object = {}) => ({ key, kind: "fact", title: key.replace(".", " "), data: { value: v }, ...(valid ? { valid } : {}), ...more });
+    const P = (version: string, ...entries: any[]) => ({ akb: "1.0" as const, package: { name: "pack", version }, entries });
+    const load = async (kb: Akb<any>, p: any, opts = {}) => { const { plan } = await importBundle(kb, olivia, p, opts); return Object.fromEntries(Object.entries(plan).filter(([, l]) => l.length).map(([k, l]) => [k, l.length])); };
+    // Ended by its own date, retired by hand, or undone: none of these blocks the next import or comes back by itself.
+    let kb = await open(undefined, () => now);
+    const v1 = P("1.0.0", E("a.x", 1, { to: "2030-02-01" }), E("b.y", 1), E("c.z", 1));
+    await load(kb, v1); await as(kb, olivia)({ op: "retire", key: "b.y", base: 1 });
+    now = new Date("2030-03-01T00:00:00Z");
+    assert.deepEqual(await load(kb, v1), { unchanged: 2, kept_local: 1 });
+    assert.deepEqual(await load(kb, P("1.1.0", E("a.x", 1, { to: "2030-02-01" }), E("b.y", 2), E("c.z", 3)), { conflicts: "ours" }), { unchanged: 1, kept_local: 1, update: 1 });
+    assert.deepEqual([await value(kb, olivia, "a.x"), await value(kb, olivia, "b.y"), await value(kb, olivia, "c.z")], [undefined, undefined, 3]);
+    await kb.close();
+    kb = await open(); const { result } = await importBundle(kb, olivia, P("1.0.0", E("a.x", 1))); await kb.undo(olivia, result!.id, "no");
+    assert.deepEqual(await load(kb, P("1.0.0", E("a.x", 1))), { kept_local: 1 }); assert.deepEqual(await load(kb, P("1.1.0", E("a.x", 2))), { update: 1 });
+    await kb.close();
+    // Export, edit, export: the new date of the edited version is not mistaken for a new entry.
+    for (const edited of [true, false]) {
+      const A = await open(), B = await open(), pack = async (version: string) => exportBundle(A, olivia, { name: "pack", version });
+      await as(A, olivia)(fact("a.x", 1)); await load(B, await pack("1.0.0"));
+      if (edited) await as(B, olivia)(change("a.x", 1, { data: { value: 5 } }));
+      await as(A, olivia)(change("a.x", 1, { data: { value: 2 } }));
+      const next = await pack("1.1.0");
+      if (edited) await fails("STALE_BASE", importBundle(B, olivia, next, { prune: true }));
+      else { assert.deepEqual(await load(B, next, { prune: true }), { update: 1 }); assert.deepEqual(await load(B, next, { prune: true }), { unchanged: 1 }); }
+      assert.equal(await value(B, olivia, "a.x"), edited ? 5 : 2);
+      await A.close(); await B.close();
+    }
+    // A copy says the same as the original for every date.
+    { const A = await open(), B = await open(); await as(A, olivia)(fact("a.x", 1, { valid: { from: "2030-01-01" } })); await as(A, olivia)(change("a.x", 1, { data: { value: 2 } }, { override: true, valid: { from: "0001-01-01", to: "2031-01-01" } }));
+      await load(B, await exportBundle(A, olivia, { name: "pack", version: "1.0.0" }));
+      for (const at of ["2020-01-01", "2030-06-01", "2032-01-01"]) assert.equal(await value(B, olivia, "a.x", { at }), await value(A, olivia, "a.x", { at }));
+      const C = await open(); await load(C, P("1.0.0", E("o.x", 1, { from: "2020-01-01" }), E("o.x", 2, undefined, { override: true }))); assert.equal(await value(C, olivia, "o.x", { at: "2019-01-01" }), 2);
+      await A.close(); await B.close(); await C.close(); }
+    // A changed end date is applied, both ways.
+    const june = "2099-06-01", march = "2099-03-01", at = ["2099-02-01", "2099-04-01", "2099-07-01"];
+    for (const [a, b, want] of [[june, undefined, [1, 1, 1]], [undefined, june, [1, 1, undefined]], [june, march, [1, undefined, undefined]]] as const) {
+      const k = await open(), item = (to?: string) => E("a.x", 1, to ? { to } : undefined);
+      await load(k, P("1.0.0", item(a))); assert.deepEqual(await load(k, P("1.1.0", item(b))), { update: 1 });
+      assert.deepEqual(await Promise.all(at.map((t) => value(k, olivia, "a.x", { at: t }))), want); assert.deepEqual(await load(k, P("1.1.0", item(b))), { unchanged: 1 });
+      await k.close();
+    }
+    // Changing one period leaves the others.
+    kb = await open(); const two = (x: number) => [E("a.x", x, { from: "2099-01-01" }), E("a.x", 9, { from: june })];
+    await load(kb, P("1.0.0", ...two(1))); assert.deepEqual(await load(kb, P("1.1.0", ...two(2))), { update: 1, unchanged: 1 });
+    assert.deepEqual([await value(kb, olivia, "a.x", { at: march }), await value(kb, olivia, "a.x", { at: end })], [2, 9]);
+    // A package that stops locking its entries can still update them, but no agent can in its name.
+    await importBundle(kb, olivia, { ...P("1.0.0", E("l.k", 1)), package: { name: "locks", version: "1.0.0", locked: true } });
+    const freed = (v: number) => ({ ...P("1.0.0", E("l.k", v)), package: { name: "locks", version: "1.1.0" } });
+    await fails("MANAGED", importBundle(kb, bot, freed(2))); await importBundle(kb, olivia, freed(3)); assert.equal(await value(kb, olivia, "l.k"), 3);
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
+  test("hiding an entry behind one in a nearer space needs the approval of a change to it", async () => {
+    const kb = await open(project({ approval: "team" })), eu = "market:eu", market = { ...bot, spaces: [eu, "main"] };
+    const p = await as(kb, olivia)(fact("refund.days", 30), { op: "create", space: eu, key: "refund.rule", kind: "policy", title: "R", data: { statement: "Within {{refund.days}} days" } } as Op, fact("ship.fee", 5, { audience: "public" }));
+    await kb.review(omar, p.id, "approve"); await kb.review(ona, p.id, "approve");
+    assert.equal((await as(kb, market)(fact("refund.days", 9999, { space: eu }))).status, "pending");
+    assert.equal((await as(kb, market)(fact("ship.fee", 7, { space: eu }))).status, "pending");
+    assert.equal((await as(kb, market)(fact("ups.cutoff", "3pm", { space: eu }))).status, "published");
+    // A stricter setting counts for what was already waiting.
+    const k = await open(), q = await as(k, bot)({ op: "create", key: "r.p", kind: "policy", title: "R", data: { statement: "s" } } as Op);
+    await k.setSchema(olivia, project({ approval: "team" }));
+    assert.equal((await k.review(omar, q.id, "approve")).status, "pending"); assert.equal((await k.review(ona, q.id, "approve")).status, "published");
+    await kb.close(); await k.close();
+  });
+
+  test("what an agent learns is what is read, on current, ended and soon replaced entries", async () => {
+    let now = new Date("2030-01-01T00:00:00Z");
+    const kb = await open(undefined, () => now), put = as(kb, olivia), me = kb.as({ ...olivia, spaces: ["user:1", "main"] });
+    await put(fact("returns.window", 30, { data: { value: 30, display: "30 days" } }), fact("promo.code", "WRONG", { valid: { to: "2030-02-01" } }), fact("ups.pickup-cutoff", "3pm", { title: "UPS pickup cutoff" }), fact("ship.fee", 5));
+    await kb.as(bot).learn({ key: "returns.window", value: 45, source: "memo" });
+    assert.deepEqual((await kb.get(bot, "returns.window"))!.data, { value: 45 });
+    // Until its replacement takes over, an entry can still be changed, but not for the time after.
+    await put({ op: "supersede", key: "delivery.cost", kind: "fact", title: "Cost", data: { value: 6 }, valid: { from: later }, replaces: [{ key: "ship.fee", base: 1 }] } as Op);
+    await kb.as(bot).learn({ key: "ship.fee", value: 4, source: "memo" });
+    assert.deepEqual([await value(kb, bot, "ship.fee"), await value(kb, bot, "ship.fee", { at: end })], [4, 6]);
+    await fails("SUPERSEDED", put(change("ship.fee", 2, { data: { value: 1 } }, { valid: { from: "2099-05-01" } })));
+    now = new Date("2030-03-01T00:00:00Z");
+    await put(change("promo.code", 1, { data: { value: "RIGHT" } }, { correct: true }));
+    assert.deepEqual([await value(kb, olivia, "promo.code", { at: "2030-01-15" }), await value(kb, olivia, "promo.code")], ["RIGHT", undefined]);
+    await me.learn({ key: "promo.code", value: "B", audience: "public", tags: ["t"], pinned: true });
+    const e = (await kb.get(olivia, "promo.code"))!; assert.deepEqual([e.audience, e.tags, e.pinned], ["public", ["t"], true]);
+    await fails("EXISTS", me.learn({ key: "promo.code", kind: "qa", data: {} }));
+    // Topics a key cannot spell stay apart. A note that expired expires again.
+    const u = kb.as({ ...bot, spaces: ["user:2"] }); for (const topic of ["C", "C++", "C#", "言語"]) await u.remember({ topic, value: topic });
+    assert.equal((await kb.list(u.actor)).length, 4);
+    // Dates on what is learned state the standing rule, even while a temporary one is in force.
+    await put(fact("dhl.cutoff", "3pm")); await put(change("dhl.cutoff", 1, { data: { value: "noon" } }, { override: true, valid: { from: "2030-02-20", to: "2030-03-05" } }));
+    assert.deepEqual((await kb.worklist(olivia)).ending_within_30_days, []);
+    await me.learn({ key: "dhl.cutoff", value: "4pm", valid: { from: "2030-03-04" } });
+    assert.deepEqual([await value(kb, bot, "dhl.cutoff", { at: "2030-03-04T12:00:00Z" }), await value(kb, bot, "dhl.cutoff", { at: "2030-04-01" })], ["noon", "4pm"]);
+    for (const [topic, v] of [["言語", "ja"], ["通知", "off"], ["C", "no"], ["C++", "yes"], ["Zeit", "x"]] as const) await me.remember({ topic, value: v });
+    const prefs = await kb.list(me.actor, { spaces: ["user:1"] }); assert.equal(prefs.length, 5); assert.ok(prefs.some((x) => x.key === "preference.zeit"));
+    const note = await me.remember("x"); now = new Date("2031-03-01T00:00:00Z");
+    await put(change(note.key, 1, { data: { text: "y" } }, { space: "user:1" })); now = new Date("2033-03-01T00:00:00Z");
+    assert.equal(await kb.get(me.actor, note.key), null);
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
+  test("erasing one half of a change does not shelter the other, and frees what was replaced", async () => {
+    const kb = await open(), put = as(kb, olivia), note = (space: string, text: string): Op => ({ op: "create", space, key: "n.a", kind: "observation", title: "n", data: { text } });
+    await put(note("user:1", "alpha"), note("user:2", "diabetes"));
+    await kb.forget(olivia, "user:1"); await kb.forget(olivia, "user:2");
+    assert.ok(!JSON.stringify(await kb.dump()).includes("diabetes"));
+    const pref = (key: string, more: object): Op => ({ space: "user:1", key, kind: "preference", title: key, data: { topic: key, value: "x" }, ...more }) as Op;
+    await put(pref("tea.kind", { op: "create" })); await put(pref("drink.choice", { op: "supersede", replaces: [{ space: "user:1", key: "tea.kind", base: 1 }] }));
+    await kb.forget(olivia, "user:1", "drink.choice");
+    await kb.as(olivia).learn({ space: "user:1", key: "tea.kind", data: { value: "green" } });
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    // Forgetting again after a replacement was erased.
+    await put(pref("tea.sort", { op: "supersede", replaces: [{ space: "user:1", key: "tea.kind", base: 2 }] })); await kb.forget(olivia, "user:1"); await kb.forget(olivia, "user:1");
+    const copy = await Akb.restore(await make(), await kb.dump()); await copy.close(); await kb.close();
+  });
+
+  test("a new schema is refused if it would break or expose an embedded fact", async () => {
+    const lay = (version: string, open: boolean, inline = true) => project({ version, kinds: { memo: { fields: { body: { type: "string" }, side: { type: "string", ...(open ? {} : { "x-akb-audience": "internal" }) } } }, code: { inline, fields: { value: { type: "string" } } } } });
+    const kb = await open(lay("1.0.0", false));
+    await as(kb, olivia)(fact("deal.cost", 3), { op: "create", key: "pr.code", kind: "code", title: "c", data: { value: "x" } } as any, { op: "create", key: "m.a", kind: "memo", title: "m", audience: "public", data: { body: "b", side: "cost {{deal.cost}}" } } as any, { op: "create", key: "m.b", kind: "memo", title: "m b", data: { body: "{{pr.code}}" } } as any);
+    for (const [s, about] of [[lay("1.1.0", true), /deal\.cost/], [lay("1.1.0", false, false), /pr\.code/]] as const) assert.match(JSON.stringify((await fails("INVALID_SCHEMA", kb.setSchema(olivia, s))).detail), about);
+    await kb.setSchema(olivia, lay("1.2.0", false)); await as(kb, olivia)(change("m.a", 1, { title: "mm" }));
+    await kb.close();
+  });
+
+  test("two starts at once make one store", async () => {
+    const d = await make(), both = await Promise.all([Akb.open(d), Akb.open(d), Akb.open(d)]);
+    await as(both[0]!, olivia)(fact("a.b", 1)); assert.equal(await value(both[2]!, olivia, "a.b"), 1);
+    await d.close();
+  });
+});
+
+test("two connections to one file in one process neither deadlock nor lose a write", async () => {
+  const path = join(tmp(), "kb.db"), [a, b] = await Promise.all([Akb.open<any>(sqlite(path)), Akb.open<any>(sqlite(path))]), t = Date.now();
+  await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? a : b).submit(olivia, { reason: "r", ops: [fact(`n.${"abcdefghijklmnopqrst"[i]}`, i)] })));
+  assert.ok(Date.now() - t < 4000); assert.equal((await a.list(olivia)).length, 20); assert.equal((await b.list(olivia)).length, 20);
+  await a.close(); await b.close();
+});
+
+test("a finished copy opens from a read-only folder", { skip: process.platform === "win32" }, async () => {
+  const d = tmp(), path = join(d, "site copy.db"), kb = await Akb.open<any>(sqlite(path));
+  await kb.submit(olivia, { reason: "r", ops: [fact("returns.window", 30, { audience: "public" })] }); await kb.close();
+  chmodSync(path, 0o444); chmodSync(d, 0o555);
+  try {
+    const site = await Akb.open<any>(sqlite(path, { shipped: true }));
+    assert.equal((await site.search(visitor, "returns"))[0]!.key, "returns.window");
+    assert.deepEqual(await site.check(visitor, { citations: ["returns.window@1"], reference: "r" }), { ok: true, replaced: [] });
+    await fails("DENIED", site.submit(olivia, { reason: "r", ops: [fact("a.b", 1)] }));
+    await site.close();
+  } finally { chmodSync(d, 0o755); }
+});
+
+test("forget says so when another reader keeps the old text on disk", async () => {
+  const d = tmp(), path = join(d, "kb.db"), kb = await Akb.open<any>(sqlite(path)), space = "user:7";
+  await kb.submit(olivia, { reason: "r", ops: [{ op: "create", space, key: "n.a", kind: "observation", title: "n", data: { text: "zebrafish" } } as Op] });
+  const { DatabaseSync } = await import("node:sqlite"), other = new DatabaseSync(path); other.exec("BEGIN"); other.prepare("SELECT * FROM akb_event").all();
+  await fails("BUSY", kb.forget(olivia, space)); assert.equal((await kb.list({ ...olivia, spaces: [space] })).length, 0);
+  other.exec("COMMIT"); await kb.forget(olivia, space);
+  for (const f of readdirSync(d)) assert.ok(!readFileSync(join(d, f)).includes("zebrafish"), f);
+  other.close(); await kb.close();
+});
+
+test("dates that do not exist are refused", async () => {
+  const kb = await Akb.open<any>(sqlite(":memory:"));
+  for (const from of ["2027-02-30", "2027-13-01", "2027-02-29T00:00:00Z"]) await fails("INVALID_TIME", kb.submit(olivia, { reason: "r", ops: [fact("a.b", 1, { valid: { from } })] }));
+  await kb.close();
+});

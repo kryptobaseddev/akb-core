@@ -1,0 +1,17 @@
+# Copy to your project root as akb.schema.yaml, then run akb init.
+akb: "1.0"
+name: my-project
+version: 1.0.0
+extends: akb-core
+kinds:
+  product:
+    description: One thing we sell
+    identity: [sku]
+    required: [sku]
+    fields:
+      sku: { type: string }
+      care: { type: string }
+policy:
+  # Two people for anything the business commits to.
+  - when: { kind: [policy], actor: [agent] }
+    then: { review: 2, by: [owner, editor], evidence: [document, human, system] }

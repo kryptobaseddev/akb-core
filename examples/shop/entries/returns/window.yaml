@@ -1,0 +1,4 @@
+kind: fact
+title: Return window
+audience: public
+data: { value: 30, unit: days, subject: returns, attribute: window }

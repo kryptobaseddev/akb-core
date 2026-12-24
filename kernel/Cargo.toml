@@ -1,0 +1,20 @@
+[package]
+name = "akb-kernel"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Search, name checks and lookalike detection for akb-core"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# No dependencies on purpose: the whole kernel is one small WebAssembly file.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

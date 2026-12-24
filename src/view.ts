@@ -1,0 +1,315 @@
+import type { Row, Sql } from "./driver.ts";
+import type { Actor, Entry, SearchHit } from "./engine.ts";
+import { Kernel, topicOf, type Doc } from "./kernel.ts";
+import type { CompiledKind, Json, Schema } from "./schema.ts";
+import { MAX_TIME, MIN_TIME } from "./util.ts";
+
+/** Later than any change: "as the knowledge base stands now". */
+export const LATEST = 2147483647;
+export const REF = /\{\{\s*([a-z0-9]+(?:[._-][a-z0-9]+)*)\s*\}\}/g;
+export const strings = (v: unknown): string[] => typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === "object" ? Object.values(v).flatMap(strings) : [];
+export const mapStrings = (v: unknown, f: (s: string) => string): unknown => typeof v === "string" ? f(v) : Array.isArray(v) ? v.map((x) => mapStrings(x, f)) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mapStrings(x, f)])) : v;
+export const refsIn = (v: unknown): string[] => [...new Set(strings(v).flatMap((s) => s.includes("{{") ? [...s.matchAll(REF)].map((m) => m[1]!) : []))];
+export const cite = (space: string, key: string, rev: number) => `${space === "main" ? "" : `${space}/`}${key}@${rev}`;
+export const marks = (n: number) => Array(n).fill("?").join(",");
+/** A number of results a caller may ask for, whatever it sent. */
+export const count = (n: number | undefined, normal: number, most: number) => Math.min(Math.max(Math.trunc(n ?? normal) || normal, 1), most);
+export const addDays = (iso: string, days: number) => new Date(Date.parse(iso) + days * 864e5).toISOString();
+/** Where an embedded fact is looked for: the entry's own space, then main. */
+export const around = (space: string) => space === "main" ? ["main"] : [space, "main"];
+const chunks = <T>(list: T[], n = 200) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
+
+export type Rev = {
+  id: string; rev: number; title: string; audience: string; tags: string[]; pinned: boolean; data: Json; refs: string[];
+  human: boolean; verified_at: string; recorded_at: string; author: string;
+};
+export type Period = { rev: Rev; layer: number; from: string; to: string };
+/** An entry and every version of it in force or scheduled. */
+export type Held = { id: string; space: string; key: string; kind: string; managed_by: string | null; successor: string | null; last_rev: number; periods: Period[] };
+export type Found = { entry: Held; period: Period };
+
+/** Reads entries as they stood after change `seq`. */
+export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } | { spaces: string[] } | "all"): Promise<Held[]> {
+  if (typeof pick === "object" && "ids" in pick && pick.ids.length > 200) { const out = []; for (const ids of chunks(pick.ids)) out.push(...await loadEntries(db, seq, { ids })); return out; }
+  const args = pick === "all" ? [] : "ids" in pick ? pick.ids : pick.spaces;
+  if (pick !== "all" && !args.length) return [];
+  const only = pick === "all" ? "" : `AND e.${"ids" in pick ? "id" : "space"} IN (${marks(args.length)})`;
+  const held = new Map<string, Held>(), revs = new Map<string, Rev>();
+  for (const e of await db.all(`SELECT e.*, (SELECT MAX(r.rev) FROM akb_revision r WHERE r.entry_id=e.id) AS last_rev, (SELECT s.successor_id FROM akb_successor s WHERE s.entry_id=e.id AND s.published_seq<=? AND (s.retired_seq IS NULL OR s.retired_seq>?)) AS successor FROM akb_entry e WHERE 1=1 ${only}`, [seq, seq, ...args])) {
+    held.set(e.id, { id: e.id, space: e.space, key: e.key, kind: e.kind, managed_by: e.managed_by, last_rev: e.last_rev, periods: [], successor: e.successor });
+  }
+  const live = `FROM akb_publication p JOIN akb_entry e ON e.id=p.entry_id JOIN akb_revision r ON r.id=p.revision_id`, now = "p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?)";
+  for (const p of await db.all(`SELECT p.entry_id, p.layer, p.valid_from, p.valid_to, r.id, r.rev, r.title, r.audience, r.tags, r.pinned, r.data, r.trust, r.recorded_at, r.author_id ${live} WHERE ${now} ${only} ORDER BY p.layer DESC, p.valid_from`, [seq, seq, ...args])) {
+    let rev = revs.get(p.id);
+    if (!rev) {
+      const data = JSON.parse(p.data) as Json;
+      revs.set(p.id, rev = { id: p.id, rev: p.rev, title: p.title, audience: p.audience, tags: JSON.parse(p.tags), pinned: p.pinned === 1, data, refs: p.data.includes("{{") ? refsIn(data) : [], human: p.trust === "human", verified_at: p.recorded_at, recorded_at: p.recorded_at, author: p.author_id });
+    }
+    held.get(p.entry_id)!.periods.push({ rev, layer: p.layer, from: p.valid_from, to: p.valid_to });
+  }
+  for (const v of await db.all(`SELECT DISTINCT v.seq, v.revision_id, v.by_kind, v.at FROM akb_verification v JOIN akb_publication p ON p.revision_id=v.revision_id JOIN akb_entry e ON e.id=p.entry_id WHERE v.seq<=? AND NOT EXISTS (SELECT 1 FROM akb_changeset c WHERE c.published_seq=v.seq AND c.undone_seq<=?) ${only} ORDER BY v.seq`, [seq, seq, ...args])) {
+    const r = revs.get(v.revision_id);
+    if (r) { r.verified_at = v.at; r.human ||= v.by_kind === "human"; }
+  }
+  return [...held.values()];
+}
+
+/** A set of entries at one moment, with the reading rules: spaces in order, dates, overrides, successors, audiences. */
+export class View {
+  schema: Schema;
+  byId = new Map<string, Held>();
+  spaces = new Map<string, { held: Map<string, Held>; order: string[] | null }>();
+  constructor(schema: Schema, entries: Held[] = []) { this.schema = schema; for (const e of entries) this.put(e); }
+
+  put(e: Held) {
+    this.byId.set(e.id, e);
+    let s = this.spaces.get(e.space);
+    if (!s) this.spaces.set(e.space, s = { held: new Map(), order: null });
+    if (s.order && !s.held.has(e.key)) s.order.splice(lowerBound(s.order, e.key), 0, e.key);
+    s.held.set(e.key, e);
+  }
+  find(space: string, key: string) { return this.spaces.get(space)?.held.get(key); }
+  keys(space: string): string[] { const s = this.spaces.get(space); return s ? s.order ??= [...s.held.keys()].sort() : []; }
+  inForce(e: Held, at: string): Period | undefined { for (const p of e.periods) if (p.from <= at && at < p.to) return p; return undefined; }
+  /** The version in force, following supersession when the old key has nothing. */
+  resolve(spaces: string[], key: string, at: string): Found | undefined {
+    for (const space of spaces) for (let e = this.find(space, key); e; e = e.successor ? this.byId.get(e.successor) : undefined) {
+      const period = this.inForce(e, at);
+      if (period) return { entry: e, period };
+    }
+    return undefined;
+  }
+  /** Every readable version in force, most specific space first. A key hidden by a nearer space is left out. */
+  *each(actor: Actor, spaces: string[], at: string, prefix?: string): Generator<Found> {
+    const can = this.schema.readable(actor.audience), seen = new Set<string>();
+    for (const space of spaces) {
+      const keys = this.keys(space), inside = `${prefix}.`;
+      for (let i = prefix ? lowerBound(keys, prefix) : 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        // "a-b" sorts between "a" and "a.b", so skip past what only shares letters.
+        if (prefix && key !== prefix && !key.startsWith(inside)) { if (key > inside) break; i = lowerBound(keys, inside) - 1; continue; }
+        const entry = this.find(space, key)!, period = this.inForce(entry, at);
+        if (!period || seen.has(key)) continue;
+        // A nearer version the caller may not read still hides the key, as it does for `get`.
+        if (spaces.length > 1) seen.add(key);
+        if (!can.has(period.rev.audience)) continue;
+        yield { entry, period };
+      }
+    }
+  }
+
+  fieldAudience(kind: CompiledKind, field: string, entryAudience: string): string {
+    const own = kind.fields[field]?.["x-akb-audience"] as string | undefined;
+    return own && !this.schema.canRead(entryAudience, own) ? own : entryAudience;
+  }
+  visible(kind: CompiledKind, data: Json, audience: string, reader: string): Json {
+    const out: Json = {};
+    // Nested values are copied, so a caller can change its answer without changing ours.
+    for (const f in data) if (this.schema.canRead(reader, this.fieldAudience(kind, f, audience))) { const v = data[f]; out[f] = v && typeof v === "object" ? structuredClone(v) : v; }
+    return out;
+  }
+  isStale(kind: CompiledKind, r: Rev, now: string) { return kind.reviewDays !== null && addDays(r.verified_at, kind.reviewDays) < now; }
+
+  present(actor: Actor, found: Found, asked: string, o: { at: string; now: string; raw?: boolean }): Entry {
+    const { entry, period: { rev, layer, from, to } } = found, kind = this.schema.kind(entry.kind);
+    const own = cite(entry.space, entry.key, rev.rev), citations = [own], unresolved: string[] = [];
+    let data = this.visible(kind, rev.data, rev.audience, actor.audience);
+    if (rev.refs.length && !o.raw) {
+      const values = new Map<string, string>(), spaces = around(entry.space);
+      for (const key of refsIn(data)) {
+        const f = this.resolve(spaces, key, o.at), d = f && this.schema.canRead(actor.audience, f.period.rev.audience) ? f.period.rev.data : undefined;
+        if (!f || !d || d.value === undefined) { unresolved.push(key); continue; }
+        values.set(key, String(d.display ?? (d.unit ? `${d.value} ${d.unit}` : d.value)));
+        citations.push(cite(f.entry.space, f.entry.key, f.period.rev.rev));
+      }
+      data = mapStrings(data, (s) => s.replace(REF, (_, k) => values.get(k) ?? `[unavailable: ${k}]`)) as Json;
+    }
+    return {
+      citation: own, space: entry.space, key: entry.key, kind: entry.kind, rev: rev.rev, title: rev.title, audience: rev.audience,
+      tags: [...rev.tags], pinned: rev.pinned, data,
+      valid: { from: from === MIN_TIME ? null : from, to: to === MAX_TIME ? null : to }, override: layer === 1,
+      trust: rev.human ? "human" : "machine", stale: this.isStale(kind, rev, o.now), verified_at: rev.verified_at,
+      ...(entry.key !== asked ? { redirected_from: asked } : {}), citations, ...(unresolved.length ? { unresolved } : {}),
+    };
+  }
+}
+function lowerBound(list: string[], x: string): number { let a = 0, b = list.length; while (a < b) { const m = (a + b) >> 1; if (list[m]! < x) a = m + 1; else b = m; } return a; }
+
+const HEADLINE = new Set(["question", "phrasings", "term", "aliases", "topic", "subject", "attribute", "summary", "when"]);
+const spaced = (key: string) => key.replace(/[._-]/g, " ");
+/** The words that say what an entry is about, for comparing it with others of its kind. */
+export function claimOf(kind: CompiledKind, key: string, title: string, data: Json): string {
+  return [spaced(key), title, ...Object.keys(data).filter((f) => kind.fields[f]?.["x-akb-name"] || kind.identity.includes(f)).flatMap((f) => strings(data[f]))].join(" ");
+}
+/** The searchable text of one version, split by who may read it. */
+export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { audience: string; head: string; body: string }[] {
+  const by = new Map([[r.audience, { head: [r.title, spaced(key), ...r.tags], body: [] as string[] }]]);
+  for (const [f, v] of Object.entries(r.data)) {
+    const a = view.fieldAudience(kind, f, r.audience);
+    if (!by.has(a)) by.set(a, { head: [r.title], body: [] });
+    by.get(a)![HEADLINE.has(f) ? "head" : "body"].push(...strings(v).map((s) => s.replace(REF, " ")));
+  }
+  return [...by].map(([audience, t]) => ({ audience, head: t.head.join(" | "), body: t.body.join("\n") }));
+}
+
+type Slot = { entry: string; rev: string; audience: string };
+/**
+ * Everything in force or scheduled, in memory with its search index. The event log says which entries each change
+ * touched, so keeping up costs as much as the change and not as much as the knowledge base.
+ */
+export class Snapshot extends View {
+  seq = 0; head = 0; version = NaN; checked = 0;
+  kernel = new Kernel();
+  #slots: (Slot | undefined)[] = [];
+  #docs = new Map<string, number[]>();
+  #spaceIds = new Map<string, number>(); #kindIds: Map<string, number>; #audienceIds: Map<string, number>;
+  #model: string | undefined;
+  #edges: [string, Held, Rev][] | null = null; #pairs: { a: Held; b: Held; score: number }[] | null = null;
+  pinned = new Set<string>();
+
+  private constructor(schema: Schema, model?: string) {
+    super(schema);
+    this.#model = model;
+    this.#kindIds = new Map([...schema.kinds.keys()].map((k, i) => [k, i]));
+    this.#audienceIds = new Map(schema.audiences().map((a, i) => [a, i]));
+  }
+  static async load(db: Sql, schema: Schema, model?: string): Promise<Snapshot> {
+    const s = new Snapshot(schema, model);
+    s.seq = (await db.all("SELECT COALESCE(MAX(seq),0) AS n FROM akb_event"))[0]!.n;
+    s.head = (await db.all("SELECT seq FROM akb_event WHERE action IN ('changeset.published','changeset.undone','space.erased') ORDER BY seq DESC LIMIT 1"))[0]?.seq ?? 0;
+    s.#take(await loadEntries(db, LATEST, "all"), model ? await db.all("SELECT * FROM akb_vector WHERE model=?", [model]) : []);
+    return s;
+  }
+  /** Applies changes made since the last look, by this process or another. False means: load again from scratch. */
+  async follow(db: Sql): Promise<boolean> {
+    for (;;) {
+      const from = this.seq, events = await db.all("SELECT seq, action, details FROM akb_event WHERE seq>? ORDER BY seq", [from]);
+      if (!events.length) return true;
+      if (events.some((e) => e.action === "schema.changed" || e.action === "space.erased")) return false;
+      const ids = new Set<string>();
+      let head = 0;
+      for (const e of events) {
+        if (e.action !== "index.embedded" && e.action !== "changeset.published" && e.action !== "changeset.undone") continue;
+        for (const id of JSON.parse(e.details).entries as string[]) ids.add(id);
+        if (e.action !== "index.embedded") head = e.seq;
+      }
+      const held = await loadEntries(db, LATEST, { ids: [...ids] }), vectors: Row[] = [];
+      if (this.#model) for (const part of chunks([...ids])) vectors.push(...await db.all(`SELECT v.* FROM akb_vector v JOIN akb_revision r ON r.id=v.revision_id WHERE v.model=? AND r.entry_id IN (${marks(part.length)})`, [this.#model, ...part]));
+      // Another reader may have moved this copy forward while we waited for the database.
+      if (this.seq !== from) continue;
+      this.#take(held, vectors);
+      this.seq = events.at(-1)!.seq;
+      this.head = Math.max(this.head, head);
+      return true;
+    }
+  }
+  #spaceId(s: string) { let id = this.#spaceIds.get(s); if (id === undefined) this.#spaceIds.set(s, id = this.#spaceIds.size); return id; }
+  #take(entries: Held[], vectors: Row[]) {
+    const docs: Doc[] = [], slots: Slot[] = [], gone: number[] = [];
+    for (const e of entries) {
+      const live = new Map(e.periods.map((p) => [p.rev.id, p.rev])), kind = this.schema.kind(e.kind);
+      for (const p of this.byId.get(e.id)?.periods ?? []) if (!live.has(p.rev.id)) { gone.push(...this.#docs.get(p.rev.id) ?? []); this.#docs.delete(p.rev.id); }
+      for (const r of live.values()) {
+        if (this.#docs.has(r.id)) continue;
+        this.#docs.set(r.id, []);
+        for (const d of docsOf(this, kind, e.key, r)) {
+          docs.push({ audience: this.#audienceIds.get(d.audience)!, space: this.#spaceId(e.space), kind: this.#kindIds.get(e.kind)!, head: d.head, body: d.body, ...(d.audience === r.audience && kind.expiresDays === null ? { claim: claimOf(kind, e.key, r.title, r.data) } : {}) });
+          slots.push({ entry: e.id, rev: r.id, audience: d.audience });
+        }
+      }
+      this.put(e);
+      if (e.periods.some((p) => p.rev.pinned)) this.pinned.add(e.id); else this.pinned.delete(e.id);
+    }
+    if (gone.length) { this.kernel.remove(gone); for (const g of gone) this.#slots[g] = undefined; }
+    // In parts of a few megabytes, however large the entries are.
+    for (let i = 0; i < docs.length;) {
+      let end = i, size = 0;
+      while (end < docs.length && end - i < 2000 && (end === i || size < 4_000_000)) { size += docs[end]!.head.length + docs[end]!.body.length; end++; }
+      this.kernel.add(docs.slice(i, end)).forEach((n, j) => { this.#slots[n] = slots[i + j]; this.#docs.get(slots[i + j]!.rev)!.push(n); });
+      i = end;
+    }
+    for (const v of vectors) for (const n of this.#docs.get(v.revision_id) ?? []) if (this.#slots[n]!.audience === v.audience) this.kernel.setVector(n, unpack(v.vector));
+    this.#edges = this.#pairs = null;
+  }
+  /** The next moment something this caller may read starts or stops applying. */
+  nextEdge(actor: Actor, spaces: string[], now: string): string | null {
+    this.#edges ??= [...this.byId.values()].flatMap((e) => e.periods.flatMap((p) => [p.from, p.to].filter((t) => t !== MIN_TIME && t !== MAX_TIME).map((t): [string, Held, Rev] => [t, e, p.rev]))).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    const can = this.schema.readable(actor.audience);
+    return this.#edges.find(([t, e, r]) => t > now && (spaces.includes(e.space) || e.space === "main") && can.has(r.audience))?.[0] ?? null;
+  }
+  /** Removed text leaves gaps behind. Once they outweigh what is held, loading again is cheaper. */
+  get worn() { return this.#slots.length > 20000 && this.#slots.length > this.#docs.size * 4; }
+
+  /** Words, misspellings and (given a vector) meaning, over what is in force at `at`. */
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; vector?: Float32Array }): SearchHit[] {
+    const can = this.schema.readable(actor.audience), limit = count(o.limit, 8, 1000);
+    const scope = { audiences: [...can].map((a) => this.#audienceIds.get(a)!), spaces: spaces.flatMap((s) => this.#spaceIds.get(s) ?? []) };
+    // Dates and kinds are checked afterwards, so ask for more until enough survive or nothing is left.
+    for (let ask = limit * 4 + 20; ; ask *= 8) {
+      const lists = [this.kernel.search(query, scope, ask), ...(o.vector ? [this.kernel.nearest(o.vector, scope, ask, 0.25)] : [])];
+      const score = new Map<number, number>();
+      // Two methods are merged by rank: agreement beats a high score in one.
+      if (lists.length === 1) for (const h of lists[0]!) score.set(h.doc, h.score);
+      else for (const l of lists) l.forEach((h, i) => score.set(h.doc, (score.get(h.doc) ?? 0) + 1 / (61 + i)));
+      const out: SearchHit[] = [], keys = new Set<string>();
+      const keyOf = (doc: number) => this.byId.get(this.#slots[doc]!.entry)!.key;
+      // Ties go by key, so two copies of one knowledge base always answer alike.
+      for (const [doc, s] of [...score].sort((a, b) => b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
+        const slot = this.#slots[doc]!, entry = this.byId.get(slot.entry)!;
+        if (keys.has(entry.key) || (o.kind && entry.kind !== o.kind)) continue;
+        const period = this.inForce(entry, o.at);
+        if (period?.rev.id !== slot.rev || !can.has(period.rev.audience)) continue;
+        keys.add(entry.key);
+        // A nearer space may override this key even if only the main version matched.
+        const best = this.resolve(spaces, entry.key, o.at);
+        if (!best || !can.has(best.period.rev.audience)) continue;
+        const e = this.present(actor, best, entry.key, o);
+        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(e.data) });
+        if (out.length >= limit) return out;
+      }
+      if (ask > this.#slots.length || lists.every((l) => l.length < ask)) return out;
+    }
+  }
+  /** Existing entries of this kind that read like the same thing. */
+  lookalikes(space: string, kind: CompiledKind, claim: string, value: unknown): { entry: Held; rev: Rev; score: number }[] {
+    const id = this.#spaceIds.get(space);
+    if (id === undefined) return [];
+    return this.kernel.lookalikes(id, this.#kindIds.get(kind.name)!, claim, kind.inline && value !== undefined ? SAME_VALUE : ALIKE).flatMap((h) => {
+      const slot = this.#slots[h.doc]!, entry = this.byId.get(slot.entry)!, rev = entry.periods.find((p) => p.rev.id === slot.rev)!.rev;
+      return h.score >= ALIKE || (kind.inline && value !== undefined && rev.data.value === value) ? [{ entry, rev, score: h.score }] : [];
+    });
+  }
+  /** Pairs of existing entries that may compete, closest first. */
+  competing(): { a: Held; b: Held; score: number }[] { return this.#pairs ??= this.#compare(200); }
+  #compare(limit: number) {
+    const at = (n: number) => this.byId.get(this.#slots[n]!.entry)!, seen = new Set<string>();
+    return this.kernel.competing(ALIKE, limit).map(([a, b, score]) => ({ a: at(a), b: at(b), score }))
+      .filter(({ a, b }) => { const pair = [a.id, b.id].sort().join(); return a !== b && !seen.has(pair) && seen.add(pair); }).sort((x, y) => y.score - x.score);
+  }
+  /** Text still waiting for a vector. */
+  unembedded(have: Set<string>, limit: number): { revision: string; audience: string; entry: string; text: string }[] {
+    const out = [];
+    for (const e of this.byId.values()) for (const r of new Set(e.periods.map((p) => p.rev))) for (const d of docsOf(this, this.schema.kind(e.kind), e.key, r)) {
+      if (have.has(`${r.id} ${d.audience}`)) continue;
+      out.push({ revision: r.id, audience: d.audience, entry: e.id, text: `${d.head}\n${d.body}` });
+      if (out.length >= limit) return out;
+    }
+    return out;
+  }
+}
+/** How close two names must be to count as the same topic, and the lower bar when their values agree as well. */
+export const ALIKE = 0.75, SAME_VALUE = 0.5;
+
+export function snippet(data: Json): string { const s = String(data.answer ?? data.statement ?? data.value ?? data.definition ?? data.decision ?? data.text ?? strings(data).join(" ")); return s.length > 240 ? `${s.slice(0, 239)}…` : s; }
+export const pack = (v: ArrayLike<number>) => Buffer.from(Float32Array.from(v).buffer).toString("base64");
+const unpack = (s: string) => { const b = Buffer.from(s, "base64"); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
+
+/** What makes two entries the same thing, as one comparable text; null when the kind has no identity or a part is missing. */
+export function identityOf(kind: CompiledKind, key: string, data: Json): string | null {
+  if (!kind.identity.length) return null;
+  // Symbols that carry meaning ("C" and "C++") must survive the folding.
+  const norm = (v: unknown) => { const s = (typeof v === "string" ? v : JSON.stringify(v)).replace(/\+/g, " plus ").replace(/#/g, " sharp "); return topicOf(s) || s; };
+  const cut = key.lastIndexOf("."), implied: Json = { subject: spaced(key.slice(0, Math.max(cut, 0))), attribute: spaced(key.slice(cut + 1)) };
+  const parts = kind.identity.map((f) => data[f] ?? (kind.inline ? implied[f] : undefined));
+  return parts.some((p) => p === undefined) ? null : JSON.stringify([kind.name, ...parts.map(norm)]);
+}
