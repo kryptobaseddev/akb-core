@@ -13,10 +13,10 @@ It never calls a model or the network.
 
 ## Install
 
-Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
+Needs Node 22.18 or later.
 
 ```bash
-npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.3.1/akb-core-0.3.1.tgz
+npm install @cleocode/akb-core
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
 
@@ -25,7 +25,7 @@ CI installs the packed file into an empty project on Linux, macOS and Windows an
 ## Use
 
 ```ts
-import { openAkb, type Actor } from "akb-core";
+import { openAkb, type Actor } from "@cleocode/akb-core";
 
 const kb = await openAkb({ db: "akb.db" });   // or a postgres:// address
 
@@ -50,10 +50,10 @@ for (const change of await kb.pending(boss)) await kb.review(boss, change.id, "a
 ### Give the tools to an agent
 
 ```ts
-import { akbTools } from "akb-core";
+import { akbTools } from "@cleocode/akb-core";
 const tools = akbTools(kb, support);          // [{ name, description, input_schema, execute }]
 
-import { akbHttp, akbMcpServer } from "akb-core/mcp";
+import { akbHttp, akbMcpServer } from "@cleocode/akb-core/mcp";
 const server = akbMcpServer(kb, support);     // any MCP transport
 const handler = akbHttp(kb, {                 // (Request) => Response, for any fetch-style server
   authenticate: async (request) => actorFor(request.headers.get("authorization")),   // null means 401
@@ -65,7 +65,7 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
 ```ts
 import Database from "better-sqlite3";
 import pg from "pg";
-import { betterSqlite3, openAkb, postgres } from "akb-core";
+import { betterSqlite3, openAkb, postgres } from "@cleocode/akb-core";
 
 await openAkb({ db: betterSqlite3(new Database("akb.db")) });           // or a connection you already have
 await openAkb({ db: postgres(new pg.Pool({ connectionString })) });   // our tables all start with akb_

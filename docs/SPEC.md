@@ -135,7 +135,7 @@ policy:
 
 ```ts
 import { z } from "zod";
-import { Akb, defineKind, defineSchema, sqlite, type CoreKinds } from "akb-core";
+import { Akb, defineKind, defineSchema, sqlite, type CoreKinds } from "@cleocode/akb-core";
 
 const Assay = z.strictObject({ compound: z.string(), lot: z.string(), purity: z.number().min(0).max(100) });
 const schema = defineSchema({

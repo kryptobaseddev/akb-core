@@ -1,11 +1,11 @@
 // Installs the packed file into an empty project and times it from nothing to a checked answer. Usage: npm pack && npm run try
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join, resolve } from "node:path";
-const found = readdirSync(".").find((f) => /^akb-core-.*\.tgz$/.test(f));
+const found = readdirSync(".").find((f) => /^cleocode-akb-core-.*\.tgz$/.test(f));
 if (!found) throw new Error("run npm pack first");
 const pack = resolve(found), dir = mkdtempSync(join(tmpdir(), "akb-try-"));
 const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: dir, encoding: "utf8", shell: process.platform === "win32" });
-const app = `import { openAkb, type Actor } from "akb-core";
+const app = `import { openAkb, type Actor } from "@cleocode/akb-core";
 const kb = await openAkb();
 const me: Actor = { id: "support", kind: "agent", audience: "internal" };
 await kb.as(me).learn({ key: "returns.window", value: 30, unit: "days", source: "returns memo" });

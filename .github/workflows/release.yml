@@ -16,7 +16,7 @@ jobs:
       - run: npm ci
       - run: npm run build && npm run check && npm test
       - run: npm pack
-      - run: gh release create "$GITHUB_REF_NAME" akb-core-*.tgz --verify-tag --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" cleocode-akb-core-*.tgz --verify-tag --generate-notes
         env: { GH_TOKEN: "${{ github.token }}" }
       - if: vars.NPM_PUBLISH == 'true'
-        run: npm publish akb-core-*.tgz --provenance --access public
+        run: npm publish ./cleocode-akb-core-*.tgz --provenance --access public

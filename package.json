@@ -1,6 +1,6 @@
 {
-  "name": "akb-core",
-  "version": "0.3.1",
+  "name": "@cleocode/akb-core",
+  "version": "0.3.2",
   "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
   "keywords": [
     "ai",
