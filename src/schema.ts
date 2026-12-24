@@ -64,7 +64,7 @@ const TEAM = { policy: { approvers: 2, by: ["owner"] } };
 
 const CORE = CORE_SCHEMA as unknown as SchemaFile;
 /** Digests of the cores earlier releases shipped. Add the old one whenever schema/core.yaml changes. */
-export const PAST_CORES = new Set(["sha256:7e57732d70996c5aa37098ac590b7e6c6f5a6e2b09f65795f9ceaacd0afacd14"]);
+export const PAST_CORES = new Set(["sha256:7e57732d70996c5aa37098ac590b7e6c6f5a6e2b09f65795f9ceaacd0afacd14", "sha256:3a3d64f6e23d338703184577ff69ccbbd9b64cde6f4c8d95ee98272a7045c225"]);
 
 /** Define a kind in code. The Zod object becomes the same JSON Schema a YAML file would hold. */
 export function defineKind<T extends z.ZodObject>(shape: T, options: Omit<KindDef, "fields" | "required"> = {}): KindDef & { __type?: z.output<T> } {

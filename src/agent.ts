@@ -16,6 +16,8 @@ export type Learn = {
   /** The value of a fact. For other kinds, use `data`. */
   value?: string | number | boolean; unit?: string;
   kind?: string; data?: Json; title?: string;
+  /** Other ways people ask for this. Added to the ones the entry already has. */
+  phrasings?: string[];
   /** Where this comes from: a document reference, or full evidence. */
   source?: string | Evidence | Evidence[];
   reason?: string; space?: string; audience?: string; tags?: string[]; pinned?: boolean;
@@ -36,7 +38,7 @@ export class AkbAgent<K extends KindMap> {
   signal(s: Parameters<Akb<K>["signal"]>[1]) { return this.kb.signal(this.actor, s); }
   worklist() { return this.kb.worklist(this.actor); }
   /** Prompt-ready knowledge for a question, for what the caller is doing, or both. */
-  context(query?: string, opts?: { budget?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
+  context(query?: string, opts?: { also?: string[]; budget?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
 
   /**
    * State what is true. Creates the entry, updates it if it says something else, or confirms it if it already says this.
@@ -50,13 +52,16 @@ export class AkbAgent<K extends KindMap> {
     // Ended or scheduled entries still own their key, so they are updated rather than created again.
     const past = await this.kb.history(this.actor, was?.key ?? l.key, { space });
     const newest = past.find((r) => r.live) ?? past[0];
+    const ways = (held?: Json) => { if (l.phrasings?.length) data.phrasings = [...new Set([...(held?.phrasings as string[] | undefined) ?? [], ...l.phrasings])]; };
     if (!was && !past.length) {
+      ways();
       const kind = l.kind ?? "fact", words = l.key.replace(/[._-]+/g, " ");
       const r = await send({ op: "create", key: l.key, kind, title: l.title ?? words[0]!.toUpperCase() + words.slice(1), audience: l.audience, tags: l.tags, pinned: l.pinned, valid: l.valid, distinct_from: l.distinct_from, data }, `Learned ${l.key}`);
       return { ...r, key: l.key, previous: null, unchanged: false };
     }
     const held = was ? { kind: was.kind as string, citation: was.citation, data: was.data as Json } : { kind: newest!.kind, citation: newest!.citation, data: newest!.data }, key = was?.key ?? l.key;
     if (l.kind && l.kind !== held.kind) throw new AkbError("EXISTS", `${key} is already a ${held.kind}; supersede it to change what kind of entry it is`, { existing: held.citation });
+    ways(held.data);
     const differs = (f: string, v: unknown) => canonical(held.data[f]) !== canonical(v);
     const same = was && !l.valid && !Object.entries(data).some(([f, v]) => differs(f, v)) && (l.title ?? was.title) === was.title && (l.audience ?? was.audience) === was.audience
       && (!l.tags || canonical([...new Set(l.tags)].sort()) === canonical(was.tags)) && (l.pinned ?? was.pinned) === was.pinned;
@@ -97,7 +102,7 @@ export class AkbAgent<K extends KindMap> {
     return { ...r, key, space };
   }
   /** What this caller remembers about something, from its private spaces only. */
-  async recall(query: string, opts: { kind?: string; limit?: number; spaces?: string[]; situation?: Situation } = {}): Promise<Entry[]> {
+  async recall(query: string, opts: { also?: string[]; kind?: string; limit?: number; spaces?: string[]; situation?: Situation } = {}): Promise<Entry[]> {
     const spaces = opts.spaces ?? this.#own();
     if (!spaces.length) return [];
     const hits = await this.kb.search(this.actor, query, { ...opts, spaces });
@@ -125,4 +130,4 @@ function slugOf(topic: string): string {
   return `${words.slice(0, 100).replace(/-+$/, "")}-${mark}`.replace(/^-/, "");
 }
 /** What can be remembered: an episode, a lesson or a preference, or an observation as plain text. */
-export type Memory = { summary: string; outcome?: string } | { when: string; do: string; because?: string; /** When to bring it up again: files, commands, error codes or labels. */ triggers?: Trigger[] } | { topic: string; value: string } | { text: string };
+export type Memory = { summary: string; outcome?: string } | { when: string; do: string; because?: string; /** Other ways to put the problem, for finding it again. */ phrasings?: string[]; /** When to bring it up again: files, commands, error codes or labels. */ triggers?: Trigger[] } | { topic: string; value: string } | { text: string };

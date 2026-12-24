@@ -12,8 +12,9 @@ const HELP = `akb <command>
   import <path|npm-package> [--dry-run] [--conflicts ours|theirs] [--prune] [--prefix p] [--into space]
   export <file.json|folder> --name n --version v [--audience public] [--lock]
   get <key> [--at date] [--known time] | list [prefix] | history <key>
-  search [words] [--task t] [--file f] [--command c] [--error e] [--label l]
-                               by words, by what you are doing, or both; all but --task may repeat
+  search [words] [--also w] [--task t] [--file f] [--command c] [--error e] [--label l]
+                               by words, by what you are doing, or both; --also is another wording of
+                               the same question; all but --task may repeat
   context [words]              the same, as text ready for a prompt
   submit <file.yaml>           a change set: { reason, evidence, ops }
   pending | approve <id> | reject <id> | undo <id> --reason r | undo-run <run> --reason r
@@ -31,7 +32,7 @@ Options: --db path|postgres-url (or AKB_DB, default akb.db)  --as id  --actor hu
 const { values: o, positionals: [cmd, arg, arg2] } = parseArgs({ allowPositionals: true, options: {
   db: { type: "string" }, as: { type: "string" }, actor: { type: "string" }, role: { type: "string", multiple: true }, audience: { type: "string" }, space: { type: "string", multiple: true },
   "dry-run": { type: "boolean" }, conflicts: { type: "string" }, prune: { type: "boolean" }, prefix: { type: "string" }, into: { type: "string" }, name: { type: "string" }, version: { type: "string" }, lock: { type: "boolean" },
-  at: { type: "string" }, known: { type: "string" }, task: { type: "string" }, file: { type: "string", multiple: true }, command: { type: "string", multiple: true }, error: { type: "string", multiple: true }, label: { type: "string", multiple: true }, reason: { type: "string" }, json: { type: "boolean" }, mcp: { type: "boolean" }, agents: { type: "boolean" }, help: { type: "boolean" } } });
+  at: { type: "string" }, known: { type: "string" }, also: { type: "string", multiple: true }, task: { type: "string" }, file: { type: "string", multiple: true }, command: { type: "string", multiple: true }, error: { type: "string", multiple: true }, label: { type: "string", multiple: true }, reason: { type: "string" }, json: { type: "boolean" }, mcp: { type: "boolean" }, agents: { type: "boolean" }, help: { type: "boolean" } } });
 
 async function main() {
   if (!cmd || o.help) return console.log(HELP);
@@ -63,8 +64,8 @@ async function main() {
       case "get": return print(await kb.get(actor, need(arg, "key"), { at: o.at, known: o.known }));
       case "search": case "context": {
         const s = { task: o.task, files: o.file, commands: o.command, errors: o.error, labels: o.label }, situation = Object.values(s).some((x) => x !== undefined) ? s : undefined;
-        if (cmd === "context") { const c = await kb.context(actor, { query: arg, at: o.at, situation }); return c.text ? console.log(c.text) : undefined; }
-        return print(await kb.search(actor, situation ? arg ?? "" : need(arg, "words"), { at: o.at, situation }));
+        if (cmd === "context") { const c = await kb.context(actor, { query: arg, also: o.also, at: o.at, situation }); return c.text ? console.log(c.text) : undefined; }
+        return print(await kb.search(actor, situation ? arg ?? "" : need(arg, "words"), { also: o.also, at: o.at, situation }));
       }
       case "list": return print(await kb.list(actor, { prefix: arg }));
       case "history": return print(await kb.history(actor, need(arg, "key"), { space: o.space?.[0] }));
@@ -119,7 +120,7 @@ function addAgents(): string {
   const file = "AGENTS.md", have = existsSync(file) ? readFileSync(file, "utf8") : "", mark = "<!-- akb -->";
   if (!have.includes(mark)) writeFileSync(file, `${have}${have && !have.endsWith("\n") ? "\n" : ""}${have ? "\n" : ""}${mark}
 ## Project knowledge (AKB)
-- Before answering or deciding, call \`akb_context\` with the question. Cite entries as \`key@rev\`.
+- Before answering or deciding, call \`akb_context\` with the question, and 3 or 4 other wordings in \`also\`. Cite entries as \`key@rev\`.
 - Say what you are doing in \`situation\` (task, files, commands, errors) to get the lessons that apply.
 - When you learn something true and lasting, call \`akb_learn\` with its source. Internal facts publish at once; public ones wait for a person.
 - One topic has one entry. On DUPLICATE or COMPETING, update the entry it names.

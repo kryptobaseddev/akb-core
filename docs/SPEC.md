@@ -67,7 +67,7 @@ Every entry has the same outer envelope, and its `kind` decides which fields go 
 | `article` | Longer reference text | `summary`, `body` |
 | `preference`, `observation`, `episode`, `lesson` | Memory about a user, session or agent | Short text, in private spaces |
 
-`lesson`, `procedure`, `decision` and `policy` also take `triggers`; see [When an entry applies](#when-an-entry-applies).
+`lesson`, `procedure`, `decision` and `policy` also take `triggers`; see [When an entry applies](#when-an-entry-applies). Those four, `fact` and `article` also take `phrasings`; see [Finding what was written in other words](#finding-what-was-written-in-other-words).
 
 Knowledge and memory use the same engine. Memory lives in private spaces, needs less proof, and observations and episodes expire. When a memory deserves to become shared knowledge, an agent proposes it to `main`, where the stricter rules apply.
 
@@ -83,6 +83,20 @@ answer: "You have {{returns.window}} from delivery."   # reads: You have 30 days
 - A fact in use cannot be retired, even from a future date, until something replaces it.
 - A public answer cannot embed an internal fact. The change is refused.
 - Citations include the embedded facts, so a reply built on an old value is caught before it is sent.
+
+### Finding what was written in other words
+
+Search ranks by words, which is exact, fast and explainable, and misses an entry that says the same thing differently. Two things close that gap without a model in the package:
+
+| Side | Field | Who writes it |
+| --- | --- | --- |
+| The question | `also` on `search`, `context` and `recall`: up to eight other wordings | The agent that asks. The tools tell it to |
+| The entry | `phrasings`: how someone who has not seen the entry would ask | Whoever publishes the entry |
+
+- The question leads. Each other wording counts for 0.4 of it, and an entry that several of them find rises. That weight was chosen on public data sets that people wrote, not on our own.
+- Phrasings are searched like a headline. Prompt text leaves them out, so they cost no tokens. `learn` adds new ones to those already there.
+- An embedding model remains optional. We measured six, from 1 MB to 1.1 GB. The two we tried beside other wordings on public data (MiniLM and BGE small) added 0.01 or less in ranking quality, so none ships.
+- With an embedder, the other wordings are compared by meaning too. If the embedder fails, search goes on by words and warns once.
 
 ### When an entry applies
 
@@ -313,7 +327,7 @@ Start with SQLite, and move to Postgres only when more than one server must writ
 | Setup | None with `sqlite(path)`, or `betterSqlite3(db)` for a connection you have | `npm install pg` and a connection string. No extensions |
 | Writers | One at a time, in line | One at a time, by a lock |
 | Search | The same kernel, in memory | The same |
-| Meaning search | Optional: you supply an embedding function | Same |
+| Meaning search | Optional: `apiEmbedder` for a service, or your own function | Same |
 | Who is trusted | Anyone who can open the file | Anyone with the database password |
 
 That follows [SQLite’s own advice](https://www.sqlite.org/whentouse.html): use a client/server database when many computers share the data over a network.
@@ -331,7 +345,7 @@ The same engine is reachable three ways: as a library, a command line and an MCP
 | Tool | What it does |
 | --- | --- |
 | `akb_context` | Must-know entries plus the best matches for a question and for what the agent is doing, sized to a token budget |
-| `akb_search` | Finds entries by word, misspelling, meaning or situation |
+| `akb_search` | Finds entries by word, other wordings, misspelling, meaning or situation |
 | `akb_get` | Reads one entry, for any date |
 | `akb_list` | Browses keys by prefix, kind or tag |
 | `akb_history` | Shows every version, with who and why |
@@ -354,7 +368,7 @@ Errors come back with a stable code and the way to fix them, such as `STALE_BASE
 4. Policy publishes the safe ones, and the others wait for a person.
 5. If the night went badly, one call undoes the run.
 
-How often it runs is up to the app. The library has no scheduler and never calls a model.
+How often it runs is up to the app. The library has no scheduler and never calls a language model.
 
 ### Dropping it into an app
 

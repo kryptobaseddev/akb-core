@@ -7,7 +7,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 - `npm run build:kernel` compiles `kernel/` into `src/kernel-wasm.ts`, which is not in Git. Run it once after cloning and after any Rust edit.
 - `npm test` runs everything on SQLite, better-sqlite3 and Postgres compiled to WebAssembly. Set `TEST_POSTGRES=postgres://...` to add a real server. `npm run test:kernel` runs the Rust tests.
 - `npm run check` type-checks the source and the compile-time tests in `test/types.ts`.
-- `npm run generate` after any edit to `schema/core.yaml`. `npm run bench` times the common operations. `npm pack` builds the installable file, and `npm run try` installs it into an empty project and times the first answer.
+- `npm run generate` after any edit to `schema/core.yaml`. `npm run bench` times the common operations. `npm run bench:recall` measures search on public data sets; run it after any change to ranking, and tune on it rather than on examples of your own. `npm pack` builds the installable file, and `npm run try` installs it into an empty project and times the first answer.
 - To release: raise the version with `npm version X.Y.Z --no-git-tag-version`, push, wait for CI, then push the tag `vX.Y.Z`. The Release workflow publishes to npm as `@cleocode/akb-core`.
 
 ## Map
@@ -19,6 +19,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/view.ts` | The copy in memory that answers reads, and how it follows the log |
 | `kernel/`, `src/kernel.ts` | Rust: search index, names, lookalikes. And its TypeScript side |
 | `src/triggers.ts` | When an entry applies: files, commands, error codes, labels |
+| `src/embedder.ts` | Meaning search through an outside service. The only file that uses the network, and only when a host passes it in |
 | `src/agent.ts` | `learn`, `remember`, `recall`, `promote` |
 | `src/tools.ts`, `src/mcp.ts` | Every agent tool, once, then served over MCP |
 | `src/open.ts` | `openAkb` and knowledge sets |
@@ -37,7 +38,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 8. Missing and forbidden look the same to the caller, in every message.
 9. The event of a change lists every entry it touched, with a hash of where each one stands. The copy in memory depends on it, and must always equal one loaded fresh.
 10. One SQL text for both databases wherever possible. A new query needs a test that runs on both.
-11. The library never calls a model or the network.
+11. The library never calls a model or the network by itself. `src/embedder.ts` does when the host passes it to `openAkb`, and nothing else in `src` imports it.
 12. Source uses only erasable TypeScript (no enums, no parameter properties), so Node runs it directly.
 13. No native binaries and no install script. The kernel has no dependencies.
 14. A change to the tables raises `FORMAT` in `src/ddl.ts`, and dumps from older formats still restore.

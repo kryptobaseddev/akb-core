@@ -2,7 +2,7 @@
 # A project adds kinds or fields with its own file: `extends: akb-core`.
 akb: "1.0"
 name: akb-core
-version: 1.2.0
+version: 1.3.0
 
 # Who may read. A reader sees its own audience plus everything it includes.
 # This is a graph, not a ladder: two audiences can both include `public`
@@ -45,6 +45,7 @@ kinds:
       # Left out, these come from the key: returns.window is about "returns" and "window".
       subject: { type: string, x-akb-name: true }
       attribute: { type: string, x-akb-name: true }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
   qa:
     description: A question with one approved answer.
     identity: [question]
@@ -52,7 +53,7 @@ kinds:
     required: [question, answer]
     fields:
       question: { type: string, minLength: 3 }
-      phrasings: { type: array, items: { type: string } }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       answer: { type: string, minLength: 1 }
       short_answer: { type: string, maxLength: 480, description: For SMS or voice }
       use: { enum: [verbatim, guidance], default: verbatim }
@@ -67,6 +68,7 @@ kinds:
       applies_by: { enum: [now, order_date, request_date, event_date], default: now }
       exceptions: { type: array, items: { type: string } }
       notes: { type: string, x-akb-audience: internal }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
   procedure:
     description: Steps to follow, in order.
@@ -76,6 +78,7 @@ kinds:
       goal: { type: string }
       steps: { type: array, minItems: 1, items: { type: string } }
       escalate_when: { type: array, items: { type: string } }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
   decision:
     description: What was decided and why.
@@ -86,6 +89,7 @@ kinds:
       rationale: { type: string }
       alternatives: { type: array, items: { type: string } }
       decided_by: { type: string }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
   term:
     description: What a word means here.
@@ -102,6 +106,7 @@ kinds:
     fields:
       summary: { type: string }
       body: { type: string }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
 
   # Memory: same engine, lower trust, private spaces.
   preference:
@@ -136,6 +141,7 @@ kinds:
       when: { type: string }
       do: { type: string }
       because: { type: string }
+      phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
 
 # How many people must agree before a change counts, whoever wrote it. These only ever add

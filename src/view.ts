@@ -113,9 +113,9 @@ export class View {
     }
   }
 
-  /** The content without the fields that only say when to show it. */
-  untriggered(kind: string, data: Json): Json {
-    const hide = this.schema.kind(kind).triggers;
+  /** The content without the fields that only help to find it. */
+  content(kind: string, data: Json): Json {
+    const hide = [...this.schema.kind(kind).triggers, "phrasings"];
     return hide.some((f) => f in data) ? Object.fromEntries(Object.entries(data).filter(([f]) => !hide.includes(f))) : data;
   }
   fieldAudience(kind: CompiledKind, field: string, entryAudience: string): string {
@@ -181,6 +181,8 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
 
 /** How much the words of a situation count beside those of the question, and what a fitting trigger is worth beside the best answer. */
 const AROUND = 0.5, FITS = 0.5;
+/** How much another wording of the question counts beside the question itself, and how deep each is searched so that weak agreement still adds up. */
+const ALSO = 0.4, DEEP = 200;
 type Slot = { entry: string; rev: string; audience: string; /** Set while its name still has to be given to the kernel. */ of?: Rev };
 /**
  * Everything in force or scheduled, in memory with its search index. The event log says which entries each change
@@ -298,17 +300,19 @@ export class Snapshot extends View {
   }
 
   /**
-   * Words, misspellings and (given a vector) meaning, over what is in force at `at`. A situation adds to that without
-   * drowning the question: its words count for less, and an entry whose trigger fits is lifted.
+   * Words, misspellings and (given vectors) meaning, over what is in force at `at`. Other wordings and a situation add to
+   * that without drowning the question: their words count for less, and an entry whose trigger fits is lifted.
+   * `vectors` holds the question first, then its other wordings.
    */
-  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; vector?: Float32Array; situation?: Situation }): SearchHit[] {
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation }): SearchHit[] {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, 8, 1000);
     const scope = { audiences: [...can].map((a) => this.#audienceIds.get(a)!), spaces: spaces.flatMap((s) => this.#spaceIds.get(s) ?? []) };
     const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
     // Dates and kinds are checked afterwards, so ask for more until enough survive or nothing is left.
-    for (let ask = limit * 4 + 20; ; ask *= 8) {
-      const asked = this.kernel.search(query, scope, ask), around = doing ? this.kernel.search(doing, scope, ask) : [];
-      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(o.vector ? [this.kernel.nearest(o.vector, scope, ask, 0.25)] : [])];
+    for (let ask = Math.max(limit * 4 + 20, o.also?.length ? DEEP : 0); ; ask *= 8) {
+      const found = [query, ...o.also ?? []].map((q) => this.kernel.search(q, scope, ask)), near = (o.vectors ?? []).map((v) => this.kernel.nearest(v, scope, ask, 0.25));
+      const asked = added(found), around = doing ? this.kernel.search(doing, scope, ask) : [];
+      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(near.length ? [added(near)] : [])];
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       if (lists.length === 1) for (const h of lists[0]!) score.set(h.doc, h.score);
@@ -326,10 +330,10 @@ export class Snapshot extends View {
         const best = this.resolve(spaces, entry.key, o.at);
         if (!best || !can.has(best.period.rev.audience)) continue;
         const e = this.present(actor, best, entry.key, o);
-        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.untriggered(entry.kind, e.data)), ...(fitting.has(period.rev.id) ? { matched: fitting.get(period.rev.id)!.matched } : {}) });
+        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(fitting.has(period.rev.id) ? { matched: fitting.get(period.rev.id)!.matched } : {}) });
         if (out.length >= limit) return out;
       }
-      if (ask > this.#slots.length || [asked, around, ...lists.slice(1)].every((l) => l.length < ask)) return out;
+      if (ask > this.#slots.length || [...found, around, ...near].every((l) => l.length < ask)) return out;
     }
   }
   #weigh(asked: { doc: number; score: number }[], around: { doc: number; score: number }[], fitting: Map<string, { weight: number }>) {
@@ -394,6 +398,13 @@ export class Snapshot extends View {
     }
     return out;
   }
+}
+/** One list from the results for a question and for its other wordings: an entry that several of them find rises. */
+function added(lists: { doc: number; score: number }[][]) {
+  if (lists.length === 1) return lists[0]!;
+  const score = new Map<number, number>();
+  lists.forEach((l, i) => { for (const h of l) score.set(h.doc, (score.get(h.doc) ?? 0) + h.score * (i ? ALSO : 1)); });
+  return [...score].map(([doc, s]) => ({ doc, score: s })).sort((a, b) => b.score - a.score);
 }
 /** Entries are listed this long before they end, and once nobody has cited them for this long. */
 export const ENDING_DAYS = 30, UNUSED_DAYS = 90;

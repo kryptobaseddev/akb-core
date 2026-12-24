@@ -9,7 +9,7 @@ Knowledge and memory for AI agents, as one TypeScript package. Agents read, corr
 - **Approval is a setting.** `solo` lets one owner act alone; `team` needs two more owners to agree on any policy or rule change.
 - **Fast.** Search runs in a Rust kernel compiled to WebAssembly: well under a millisecond over 20,000 entries.
 
-It never calls a model or the network.
+It never calls a model or the network by itself, and ships no model. [You can plug one in.](#meaning-search-with-a-model)
 
 ## Install
 
@@ -47,6 +47,30 @@ const boss: Actor = { id: "olivia", kind: "human", roles: ["owner"], audience: "
 for (const change of await kb.pending(boss)) await kb.review(boss, change.id, "approve");
 ```
 
+### Find what was written in other words
+
+Search goes by words, and people rarely ask in the words an entry uses. Whoever asks is usually a language model, so let it say the same thing several ways. The agent tools ask for this on their own; in code, pass `also`:
+
+```ts
+await agent.search("items I removed keep coming back", { also: ["deleted rows resurrected after sync", "tombstones missing in a replica"] });
+```
+
+The author of an entry can help from the other side, with `phrasings`: how someone who has never seen it would ask. They make it findable and stay out of prompts.
+
+```ts
+await agent.learn({ key: "returns.window", phrasings: ["can I send it back", "changed my mind about the order"] });
+```
+
+This needs no embedding model, and on these public test sets it beat every one we tried. Ranking quality (nDCG@10, higher is better), 150 questions each:
+
+| Data set, written by people | Words alone | Words + Qwen3-Embedding-0.6B (1.1 GB) | Words + 3 or 4 other wordings |
+| --- | --- | --- | --- |
+| Science claims (SciFact) | 0.71 | 0.76 | **0.81** |
+| Nutrition questions (NFCorpus) | 0.33 | 0.37 | **0.40** |
+| Finance forum (FiQA) | 0.25 | not run | **0.34** |
+
+Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
+
 ### Bring up the right lesson at the right moment
 
 A lesson, procedure, decision or policy can say when it applies. Pass what the agent is doing, and it comes up without anyone asking for it:
@@ -71,6 +95,19 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
   authenticate: async (request) => actorFor(request.headers.get("authorization")),   // null means 401
 });
 ```
+
+### Meaning search with a model
+
+Worth adding when people type into search directly and no language model is there to reword the question. Any service that speaks the common embeddings format works, hosted or local:
+
+```ts
+import { apiEmbedder } from "@cleocode/akb-core/embedder";
+
+const kb = await openAkb({ db: "akb.db", embedder: apiEmbedder({ url: "https://api.openai.com/v1/embeddings", model: "text-embedding-3-small", key: process.env.OPENAI_API_KEY }) });
+await kb.embedPending();   // after publishing: sends new text to that service and stores the vectors
+```
+
+Questions and entries of every audience are sent to the service you name. If it fails or is slow, search goes on by words. For anything else, pass your own `{ model, embed(texts) }`.
 
 ### Bring your own driver
 
@@ -146,6 +183,8 @@ Sets install once and update when their content changes. Entries your project ed
 Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres. It cannot see damage on disk that SQLite has not read again; `akb verify` can.
 
 Every write is still checked, logged and committed before it returns. Writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
+
+Each other wording costs one more search: with four, about 2 ms instead of 0.5 ms over 20,000 entries.
 
 `npm run bench` times this version.
 

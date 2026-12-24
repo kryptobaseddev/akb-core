@@ -2,7 +2,7 @@
 export const CORE_SCHEMA = {
   "akb": "1.0",
   "name": "akb-core",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "audiences": {
     "public": {},
     "internal": {
@@ -70,6 +70,13 @@ export const CORE_SCHEMA = {
         "attribute": {
           "type": "string",
           "x-akb-name": true
+        },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
         }
       }
     },
@@ -92,7 +99,8 @@ export const CORE_SCHEMA = {
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
         },
         "answer": {
           "type": "string",
@@ -148,6 +156,13 @@ export const CORE_SCHEMA = {
           "type": "string",
           "x-akb-audience": "internal"
         },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
+        },
         "triggers": {
           "x-akb-trigger": true
         }
@@ -176,6 +191,13 @@ export const CORE_SCHEMA = {
             "type": "string"
           }
         },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
+        },
         "triggers": {
           "x-akb-trigger": true
         }
@@ -203,6 +225,13 @@ export const CORE_SCHEMA = {
         },
         "decided_by": {
           "type": "string"
+        },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
         },
         "triggers": {
           "x-akb-trigger": true
@@ -246,6 +275,13 @@ export const CORE_SCHEMA = {
         },
         "body": {
           "type": "string"
+        },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
         }
       }
     },
@@ -329,6 +365,13 @@ export const CORE_SCHEMA = {
         },
         "because": {
           "type": "string"
+        },
+        "phrasings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
         },
         "triggers": {
           "x-akb-trigger": true

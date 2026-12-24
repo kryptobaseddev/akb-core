@@ -53,7 +53,8 @@ export type ReadOptions = { spaces?: string[]; at?: string; known?: number | str
 export type SearchHit = { citation: string; space: string; key: string; kind: string; title: string; snippet: string; trust: string; stale: boolean; score: number;
   /** Which parts of the entry's trigger fitted the situation, such as "command gh pr merge". */
   matched?: string[] };
-export type Embedder = { model: string; embed(texts: string[]): Promise<number[][]> };
+/** Turns text into vectors. `use` tells a question from an entry, for models that treat them differently. */
+export type Embedder = { model: string; embed(texts: string[], use?: "question" | "entry"): Promise<number[][]> };
 export type OpenOptions = {
   schema?: SchemaFile;
   /** Adopt `schema` if the database holds a different one. Without it, a mismatch stops startup. */
@@ -102,6 +103,7 @@ const Submitted = z.object({ ops: Changes, reason: text(10_000).refine((r) => !!
   evidence: z.array(z.strictObject({ type: z.enum(["document", "human", "system", "conversation", "web", "entry"]), ref: text(4000).min(1), quote: text(20_000).optional() })).max(10_000) });
 const some = (n: number, each: number) => z.array(text(each)).max(n).optional();
 const Doing = z.strictObject({ task: text(10_000).optional(), files: some(1000, 1000), commands: some(100, 100_000), errors: some(100, 300), labels: some(100, 300) }).optional();
+const Wordings = z.array(text(1000)).max(8).optional();
 /** Salted, and the salt goes when the text is erased, so the hash that stays in the log cannot be used to guess it. */
 const contentHash = (s: string, sub: { ops: unknown; reason: string; evidence: unknown }) => sha256(s + canonical({ ops: sub.ops, reason: sub.reason, evidence: sub.evidence }));
 /** Fields given replace those held; null removes one. */
@@ -121,7 +123,7 @@ type Alike = { op: Row; hits: Lookalike[]; undeclared: Lookalike[] };
 
 export class Akb<K extends KindMap = CoreKinds> {
   #driver: Driver; #schema!: Schema; #clock: () => Date; #opts: OpenOptions;
-  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #proven: Proof | undefined;
+  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #deaf = false; #proven: Proof | undefined;
   /** The schema last read, by the digest it was stored under. A newer core changes the digest worked out here, not the one stored. */
   #held: { stored: string; schema: Schema } | undefined;
   private constructor(driver: Driver, opts: OpenOptions) { this.#driver = driver; this.#opts = opts; this.#clock = opts.clock ?? (() => new Date()); }
@@ -327,19 +329,34 @@ export class Akb<K extends KindMap = CoreKinds> {
     return out;
   }
 
-  /** Keyword, typo and (if an embedder is set) meaning search, over versions in force only. */
-  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
+  /**
+   * Keyword, typo and (if an embedder is set) meaning search, over versions in force only. `also` holds other ways the
+   * entry might be worded. Whoever asks is usually a language model, and its rewordings find what one phrasing misses.
+   */
+  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
     const read = Doing.safeParse(opts.situation);
     if (!read.success) throw new AkbError("INVALID", `situation: ${z.prettifyError(read.error)}`);
-    const situation = read.data as Situation | undefined;
-    const em = this.#opts.embedder, meaning = query || situation?.task || "", vector = em && /[\p{L}\p{N}]/u.test(meaning) ? Float32Array.from((await em.embed([meaning]))[0]!) : undefined;
+    const wordings = Wordings.safeParse(opts.also);
+    if (!wordings.success) throw new AkbError("INVALID", `also: ${z.prettifyError(wordings.error)}`);
+    const situation = read.data as Situation | undefined, also = wordings.data, vectors = await this.#meanings([query || situation?.task || "", ...also ?? []]);
     const v = await this.#view(), now = this.#now();
-    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at: opts.at ? toTime(opts.at) : now, kind: opts.kind, limit: opts.limit, vector, situation });
+    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at: opts.at ? toTime(opts.at) : now, kind: opts.kind, limit: opts.limit, also, vectors, situation });
+  }
+  /** Vectors for a question and its other wordings. A model that fails costs the meaning, never the answer. */
+  async #meanings(texts: string[]): Promise<Float32Array[] | undefined> {
+    const em = this.#opts.embedder, said = texts.filter((t) => /[\p{L}\p{N}]/u.test(t));
+    if (!em || !said.length) return undefined;
+    try { return (await em.embed(said, "question")).map((v) => Float32Array.from(v)); }
+    catch (e) {
+      if (!this.#deaf) process.emitWarning(`the embedder failed, so searches go by words alone: ${(e as Error)?.message ?? e}`, "AkbWarning");
+      this.#deaf = true;
+      return undefined;
+    }
   }
 
   /** A prompt-ready block: pinned entries first, then search hits, inside a token budget. */
-  async context(actor: Actor, opts: { query?: string; budget?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[] }> {
-    const hits = opts.query || opts.situation ? await this.search(actor, opts.query ?? "", { spaces: opts.spaces, at: opts.at, limit: 12, situation: opts.situation }) : [];
+  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[] }> {
+    const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit: 12, situation: opts.situation }) : [];
     const v = await this.#view(), now = this.#now(), at = opts.at ? toTime(opts.at) : now, spaces = this.#lookIn(actor, v.schema, opts.spaces);
     const pinned = [...v.pinned].map((id) => v.byId.get(id)!).filter((e) => spaces.includes(e.space) && v.inForce(e, at)?.rev.pinned)
       .sort((a, b) => spaces.indexOf(a.space) - spaces.indexOf(b.space) || (a.key < b.key ? -1 : 1)).map((e) => e.key);
@@ -349,7 +366,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       const found = v.resolve(spaces, key, at);
       if (!found || !v.schema.canRead(actor.audience, found.period.rev.audience)) continue;
       const e = v.present(actor, found, key, { at, now });
-      const text = `[${e.citation}] ${e.title} (${e.kind}, ${e.trust === "human" ? "human-checked" : "agent-written"}${e.stale ? ", overdue for review" : ""})\n${JSON.stringify(v.untriggered(e.kind, e.data))}`;
+      const text = `[${e.citation}] ${e.title} (${e.kind}, ${e.trust === "human" ? "human-checked" : "agent-written"}${e.stale ? ", overdue for review" : ""})\n${JSON.stringify(v.content(e.kind, e.data))}`;
       const cost = Math.ceil(text.length / 4);
       if (cost > left) { leftOut.push(e.citation); continue; }
       left -= cost; parts.push(text); e.citations.forEach((x) => citations.add(x));
@@ -918,7 +935,7 @@ export class Akb<K extends KindMap = CoreKinds> {
     for (;;) {
       const todo = (await this.#view()).unembedded(have, batch);
       if (!todo.length) return done;
-      const vectors = await em.embed(todo.map((t) => t.text));
+      const vectors = await em.embed(todo.map((t) => t.text), "entry");
       await this.#write(async (c) => {
         const entries = new Set<string>();
         for (const [i, t] of todo.entries()) {
