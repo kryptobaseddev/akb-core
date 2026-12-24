@@ -1,5 +1,5 @@
-# Pushing a tag such as v0.2.0 tests, packs and attaches the package to a GitHub release.
-# It also publishes to npm once the repository variable NPM_PUBLISH is "true" and npm trusts this workflow.
+# Pushing a tag such as v0.2.0 tests, packs, publishes to npm and attaches the package to a GitHub release.
+# npm trusts this file by name, so no token is stored. Set the repository variable NPM_PUBLISH to anything but "true" to skip npm.
 name: Release
 on:
   push: { tags: ["v*"] }
@@ -16,7 +16,8 @@ jobs:
       - run: npm ci
       - run: npm run build && npm run check && npm test
       - run: npm pack
-      - run: gh release create "$GITHUB_REF_NAME" cleocode-akb-core-*.tgz --verify-tag --generate-notes
-        env: { GH_TOKEN: "${{ github.token }}" }
+      # npm first: if it refuses, there is no release yet and the job can simply be run again.
       - if: vars.NPM_PUBLISH == 'true'
         run: npm publish ./cleocode-akb-core-*.tgz --provenance --access public
+      - run: gh release create "$GITHUB_REF_NAME" cleocode-akb-core-*.tgz --verify-tag --generate-notes
+        env: { GH_TOKEN: "${{ github.token }}" }
