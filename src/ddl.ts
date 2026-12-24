@@ -60,6 +60,9 @@ export const FORMAT = 2;
 // Copied in this order by dump/restore. Identities follow from the schema, so they are worked out again.
 export const TABLE_NAMES = [...TABLES.matchAll(/CREATE TABLE (\w+)/g)].map((m) => m[1]!).filter((t) => t !== "akb_meta" && t !== "akb_identity");
 
+/** The columns each table must have. */
+export const COLUMNS = new Map([...TABLES.matchAll(/CREATE TABLE (\w+) \(([\s\S]*?)\);/g)].map((m) => [m[1]!, [...m[2]!.matchAll(/(?:^|,)\s*([a-z_]+) (?:TEXT|INTEGER|TIME)\b/g)].map((c) => c[1]!)]));
+
 const FROZEN = ["akb_event", "akb_review", "akb_verification", "akb_use", "akb_schema"];
 const RETIRE_ONLY = "OLD.retired_seq IS NOT NULL OR NEW.retired_seq IS NULL OR NEW.id<>OLD.id OR NEW.entry_id<>OLD.entry_id OR NEW.revision_id<>OLD.revision_id OR NEW.layer<>OLD.layer OR NEW.valid_from<>OLD.valid_from OR NEW.valid_to<>OLD.valid_to OR NEW.published_seq<>OLD.published_seq";
 const ERASE_ONLY = "OLD.erased_at IS NOT NULL OR NEW.erased_at IS NULL OR NEW.data<>'{}' OR NEW.id<>OLD.id OR NEW.entry_id<>OLD.entry_id OR NEW.rev<>OLD.rev OR NEW.hash<>OLD.hash OR NEW.audience<>OLD.audience OR NEW.author_id<>OLD.author_id OR NEW.changeset_id<>OLD.changeset_id OR NEW.trust<>OLD.trust OR NEW.recorded_at<>OLD.recorded_at OR NEW.valid_from<>OLD.valid_from OR NEW.valid_to<>OLD.valid_to";

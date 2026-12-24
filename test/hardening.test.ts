@@ -485,7 +485,7 @@ test("the quick check finds what the full one finds, whoever wrote it", async ()
   await put(fact("old.count", 1)); await put(fact("other.count", 2)); assert.deepEqual(await kb.verifyChanges(), []);
   const data = (key: string, v: number) => `UPDATE akb_revision SET data='{"value":${v}}' WHERE entry_id=(SELECT id FROM akb_entry WHERE key='${key}') AND rev=1`;
   // Another program edits something old, the log, or when a version applies.
-  const { DatabaseSync } = await import("node:sqlite"), other = new DatabaseSync(path);
+  const other = new Database(path);
   await meddle(other, "akb_revision", data("old.count", 7), data("old.count", 1));
   await meddle(other, "akb_event", "UPDATE akb_event SET actor_id='mallory' WHERE seq=1", "UPDATE akb_event SET actor_id='olivia' WHERE seq=1");
   await meddle(other, "akb_publication", "UPDATE akb_publication SET valid_from='2020-01-01T00:00:00.000Z' WHERE published_seq=1", "UPDATE akb_publication SET valid_from='0001-01-01T00:00:00.000Z' WHERE published_seq=1");
@@ -494,6 +494,30 @@ test("the quick check finds what the full one finds, whoever wrote it", async ()
   await put(change("old.count", 1, { data: { value: 3 } }));
   await meddle(raw, "akb_revision", data("old.count", 7), data("old.count", 1));
   await kb.close();
+});
+
+test("waiting for another program's lock leaves this one free", async () => {
+  const path = join(tmp(), "kb.db"), { DatabaseSync } = await import("node:sqlite");
+  // Both ends use one SQLite library: two of them in one process do not see each other's locks.
+  for (const [i, [driver, other]] of ([[betterSqlite3(new Database(path)), new Database(path)], [sqlite(path), new DatabaseSync(path)]] as const).entries()) {
+    const kb = await Akb.open<any>(driver), key = ["apple.count", "pear.count"][i]!;
+    other.exec("BEGIN IMMEDIATE");
+    let last = performance.now(), worst = 0;
+    const beat = setInterval(() => { const t = performance.now(); worst = Math.max(worst, t - last); last = t; }, 5);
+    try {
+      const write = kb.submit(olivia, { reason: "r", ops: [fact(key, 1)] });
+      await new Promise((r) => { setTimeout(r, 600); });
+      // Reads do not wait for the write that waits.
+      assert.equal(await value(kb, olivia, key), undefined); other.exec("COMMIT");
+      assert.equal((await write).status, "published"); assert.ok(worst < 150, `held up for ${worst} ms`);
+    } finally { clearInterval(beat); other.close(); await kb.close(); }
+  }
+});
+
+test("a store from an unreleased build is refused when it is opened", async () => {
+  const path = join(tmp(), "kb.db"), { DatabaseSync } = await import("node:sqlite"); await (await Akb.open<any>(sqlite(path))).close();
+  const db = new DatabaseSync(path); db.exec("ALTER TABLE akb_changeset DROP COLUMN stale_why"); db.close();
+  const e = await fails("STORE_FORMAT", Akb.open<any>(sqlite(path))); assert.match(e.message, /akb_changeset\.stale_why/);
 });
 
 test("two connections to one file in one process neither deadlock nor lose a write", async () => {

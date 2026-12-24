@@ -1,6 +1,6 @@
 import type { Driver, Sql, Row } from "./driver.ts";
 import { AkbAgent } from "./agent.ts";
-import { ddl, FORMAT, TABLE_NAMES } from "./ddl.ts";
+import { COLUMNS, ddl, FORMAT, TABLE_NAMES } from "./ddl.ts";
 import { Kernel, topicOf, versionIn } from "./kernel.ts";
 import { Schema, type ActorKind, type CompiledKind, type Json, type OpName, type SchemaFile } from "./schema.ts";
 import type { Kinds as CoreKinds } from "./core-types.ts";
@@ -132,6 +132,10 @@ export class Akb<K extends KindMap = CoreKinds> {
     {
       const format = await driver.read(async (db) => (await db.all("SELECT format FROM akb_meta"))[0]?.format as number).catch(() => 1);
       if (format !== FORMAT) throw new AkbError("STORE_FORMAT", `this store has format ${format} and this version of akb-core reads format ${FORMAT}; write it out with akb dump from the version that made it, then akb restore here`, { format });
+      // The number alone would let a store from an unreleased build open and then fail at its first read.
+      const have = new Set((await driver.read((db) => db.all(driver.dialect === "sqlite" ? "SELECT m.name AS t, c.name AS c FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type='table'" : "SELECT c.relname AS t, a.attname AS c FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid WHERE c.relname LIKE 'akb%' AND pg_table_is_visible(c.oid) AND a.attnum>0 AND NOT a.attisdropped"))).map((r) => `${r.t}.${r.c}`));
+      const lacks = [...COLUMNS].flatMap(([t, list]) => list.map((c) => `${t}.${c}`)).filter((c) => !have.has(c));
+      if (lacks.length) throw new AkbError("STORE_FORMAT", `this store says it has format ${format} but was made by a build that was never released: it lacks ${lacks.slice(0, 5).join(", ")}; write it out with akb dump from that build, then akb restore here`, { format, lacks });
       kb.#schema = await driver.read((db) => kb.#loadSchema(db));
       if (opts.schema) {
         const want = new Schema(opts.schema);

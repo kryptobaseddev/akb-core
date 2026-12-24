@@ -122,7 +122,8 @@ export function betterSqlite3(db: BetterSqlite3): Driver {
 }
 type Run = (params: unknown[]) => Row[];
 function onSqlite(db: { path: string; readonly: boolean; exec(q: string): unknown; close(): unknown; busy(): boolean; prepare(q: string): Run }): Driver {
-  db.exec("PRAGMA busy_timeout=200;");
+  // SQLite's own wait would hold up the whole program. Ours does not.
+  db.exec("PRAGMA busy_timeout=0;");
   const turn = turnstile(), writer = writerOf(db.path), ready = new Map<string, Run>();
   let commits = 0;
   // Compiling a statement costs more than running most of ours, so each text is compiled once.
@@ -132,27 +133,29 @@ function onSqlite(db: { path: string; readonly: boolean; exec(q: string): unknow
     return s;
   };
   const sql: Sql = { all: async (q, p = []) => prepare(q)(p), script: async (q) => { db.exec(q); } };
-  /** Another process may hold the lock. Waiting here leaves this process free to do other work. */
-  const patient = async (q: string) => {
-    for (let i = 0; ; i++) {
-      try { return db.exec(q); }
-      catch (e) { if (!/locked|busy/i.test((e as Error).message)) throw e; if (i >= 60) throw new AkbError("BUSY", "another process kept the database locked; try again"); await pause(20 + i); }
+  let set = db.readonly;
+  const setup = () => { if (!set) { db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-16384;"); set = true; } };
+  const others = db.prepare("PRAGMA data_version");
+  /** Another program may hold the lock. The wait for it falls between turns, so reads and the rest of this program carry on. */
+  const tx = async <T>(begin: string, fn: (s: Sql) => Promise<T>, wrote = 0): Promise<T> => {
+    for (let i = 0, start = Date.now(); ; i++) {
+      const done = await turn(async () => {
+        try { setup(); db.exec(begin); }
+        catch (e) { if (db.busy()) db.exec("ROLLBACK"); if (/locked|busy/i.test((e as Error).message)) return; throw e; }
+        try { const value = await fn(sql); db.exec("COMMIT"); commits += wrote; return { value }; }
+        catch (e) { if (db.busy()) db.exec("ROLLBACK"); throw e; }
+      });
+      if (done) return done.value;
+      if (Date.now() - start > 15_000) throw new AkbError("BUSY", "another process kept the database locked; try again");
+      await pause(Math.min(5 + i * 5, 60));
     }
   };
-  let set = db.readonly;
-  const setup = async () => { if (!set) { await patient("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-16384;"); set = true; } };
-  const others = db.prepare("PRAGMA data_version");
-  const tx = <T>(begin: string, fn: (s: Sql) => Promise<T>, wrote = 0) => turn(async () => {
-    await setup();
-    await patient(begin);
-    try { const r = await fn(sql); db.exec("COMMIT"); commits += wrote; return r; }
-    catch (e) { if (db.busy()) db.exec("ROLLBACK"); throw e; }
-  });
   const write = together((work) => writer(() => tx("BEGIN IMMEDIATE", work, 1)), db.busy);
   return {
     dialect: "sqlite", readonly: db.readonly,
     write: async (fn) => { if (db.readonly) throw new AkbError("DENIED", "this copy is read-only"); return write(fn); },
-    read: (fn) => tx("BEGIN", fn),
+    // A transaction takes its place at its first read, so that belongs to what is tried again.
+    read: (fn) => tx("BEGIN; SELECT 1 FROM sqlite_master LIMIT 1;", fn),
     scrub: async () => {
       const once = () => turn(async () => { try { return db.prepare("PRAGMA wal_checkpoint(TRUNCATE)")([])[0]?.busy === 0; } catch { return false; } });
       for (let i = 0; i < 20; i++) { if (await writer(once)) return true; await pause(50); }

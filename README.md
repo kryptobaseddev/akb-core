@@ -67,11 +67,11 @@ import Database from "better-sqlite3";
 import pg from "pg";
 import { betterSqlite3, openAkb, postgres } from "akb-core";
 
-await openAkb({ db: betterSqlite3(new Database("akb.db")) });
+await openAkb({ db: betterSqlite3(new Database("akb.db")) });           // or a connection you already have
 await openAkb({ db: postgres(new pg.Pool({ connectionString })) });   // our tables all start with akb_
 ```
 
-Give AKB a SQLite connection of its own. If your app also writes to SQLite in the same process, give AKB its own file too: a better-sqlite3 write waits without letting anything else run, so it would block the very AKB write it is waiting for, and end in `SQLITE_BUSY`. Other processes can share the file safely.
+Give AKB a SQLite connection of its own. If your app also writes to SQLite in the same process, give AKB its own file too: a better-sqlite3 write waits without letting anything else run, so it would block the very AKB write it is waiting for, and end in `SQLITE_BUSY`. Other processes can share the file safely. Never open one file with both `better-sqlite3` and Node's built-in SQLite in the same process: they cannot see each other's locks, which can corrupt it.
 
 ## Your own kinds and rules
 
@@ -117,21 +117,21 @@ Sets install once and update when their content changes. Entries your project ed
 
 | Job | 0.1.0 | 0.3.0 | Times faster |
 | --- | --- | --- | --- |
-| List by prefix | 197 ms | 0.09 ms | 2,150 |
-| Prove history is intact after a change | 143 ms | 0.11 ms | 1,290 |
-| Build a prompt block | 174 ms | 0.27 ms | 650 |
-| Search, misspelled | 63 ms | 0.15 ms | 425 |
-| Worklist after a change | 438 ms | 1.2 ms | 375 |
-| Search, common words | 98 ms | 0.61 ms | 160 |
-| Read one entry | 0.09 ms | 0.005 ms | 19 |
-| Check a citation and record it | 2.1 ms | 0.18 ms | 12 |
-| Update an entry, 64 at once | 3.3 ms each | 0.52 ms each | 6 |
-| Update an entry, one by one | 3.0 ms | 0.50 ms | 6 |
-| Load all 20,000 | 6.5 s | 2.2 s | 3 |
-| Start a new process and answer | 233 ms | 306 ms | 0.8 |
-| Recheck all of history | 148 ms | 222 ms | 0.7 |
+| List by prefix | 204 ms | 0.089 ms | 2,290 |
+| Prove history is intact after a change | 128 ms | 0.17 ms | 780 |
+| Build a prompt block | 190 ms | 0.25 ms | 760 |
+| Worklist after a change | 384 ms | 0.88 ms | 440 |
+| Search, misspelled | 55 ms | 0.13 ms | 430 |
+| Search, common words | 100 ms | 0.56 ms | 180 |
+| Read one entry | 0.083 ms | 0.004 ms | 21 |
+| Check a citation and record it | 2.2 ms | 0.14 ms | 16 |
+| Update an entry, 64 at once (each) | 3.4 ms | 0.40 ms | 8.5 |
+| Update an entry, one by one | 2.5 ms | 0.41 ms | 6.1 |
+| Load all 20,000 | 6.7 s | 2.0 s | 3.3 |
+| Start a new process and answer | 207 ms | 318 ms | 0.7 |
+| Recheck all of history | 127 ms | 208 ms | 0.6 |
 
-Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres.
+Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres. It cannot see damage on disk that SQLite has not read again; `akb verify` can.
 
 Every write is still checked, logged and committed before it returns. Writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
 
