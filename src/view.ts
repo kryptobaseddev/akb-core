@@ -2,6 +2,7 @@ import type { Row, Sql } from "./driver.ts";
 import type { Actor, Entry, SearchHit } from "./engine.ts";
 import { Kernel, topicOf, type Doc } from "./kernel.ts";
 import type { CompiledKind, Json, Schema } from "./schema.ts";
+import { Triggers, wordsOf, type Situation, type Trigger } from "./triggers.ts";
 import { MAX_TIME, MIN_TIME } from "./util.ts";
 
 /** Later than any change: "as the knowledge base stands now". */
@@ -112,6 +113,11 @@ export class View {
     }
   }
 
+  /** The content without the fields that only say when to show it. */
+  untriggered(kind: string, data: Json): Json {
+    const hide = this.schema.kind(kind).triggers;
+    return hide.some((f) => f in data) ? Object.fromEntries(Object.entries(data).filter(([f]) => !hide.includes(f))) : data;
+  }
   fieldAudience(kind: CompiledKind, field: string, entryAudience: string): string {
     const own = kind.fields[field]?.["x-akb-audience"] as string | undefined;
     return own && !this.schema.canRead(entryAudience, own) ? own : entryAudience;
@@ -173,6 +179,8 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
   return [...by].map(([audience, t]) => ({ audience, head: t.head.join(" | "), body: t.body.join("\n") }));
 }
 
+/** How much the words of a situation count beside those of the question, and what a fitting trigger is worth beside the best answer. */
+const AROUND = 0.5, FITS = 0.5;
 type Slot = { entry: string; rev: string; audience: string; /** Set while its name still has to be given to the kernel. */ of?: Rev };
 /**
  * Everything in force or scheduled, in memory with its search index. The event log says which entries each change
@@ -187,6 +195,8 @@ export class Snapshot extends View {
   #model: string | undefined;
   #edges: [string, Held, Rev][] | null = null; #pairs: { a: Held; b: Held; score: number }[] | null = null;
   pinned = new Set<string>();
+  /** Each trigger field apart, since a field may be more private than its entry. */
+  #triggers = new Triggers(); #triggered = new Map<string, { entry: string; audience: string }>();
 
   private constructor(schema: Schema, model?: string) {
     super(schema);
@@ -233,10 +243,11 @@ export class Snapshot extends View {
     const docs: Doc[] = [], slots: Slot[] = [], gone: number[] = [];
     for (const e of entries) {
       const live = new Map(e.periods.map((p) => [p.rev.id, p.rev])), kind = this.schema.kind(e.kind);
-      for (const p of this.byId.get(e.id)?.periods ?? []) if (!live.has(p.rev.id)) { gone.push(...this.#docs.get(p.rev.id) ?? []); this.#docs.delete(p.rev.id); }
+      for (const p of this.byId.get(e.id)?.periods ?? []) if (!live.has(p.rev.id)) { gone.push(...this.#docs.get(p.rev.id) ?? []); this.#docs.delete(p.rev.id); for (const f of kind.triggers) if (this.#triggered.delete(`${p.rev.id} ${f}`)) this.#triggers.remove(`${p.rev.id} ${f}`); }
       for (const r of live.values()) {
         if (this.#docs.has(r.id)) continue;
         this.#docs.set(r.id, []);
+        for (const f of kind.triggers) if (r.data[f]) { this.#triggered.set(`${r.id} ${f}`, { entry: e.id, audience: this.fieldAudience(kind, f, r.audience) }); this.#triggers.add(`${r.id} ${f}`, r.data[f] as Trigger[]); }
         for (const d of docsOf(this, kind, e.key, r)) {
           docs.push({ audience: this.#audienceIds.get(d.audience)!, space: this.#spaceId(e.space), kind: this.#kindIds.get(e.kind)!, head: d.head, body: d.body });
           slots.push({ entry: e.id, rev: r.id, audience: d.audience, ...(d.audience === r.audience && kind.expiresDays === null ? { of: r } : {}) });
@@ -276,13 +287,28 @@ export class Snapshot extends View {
   /** Removed text leaves gaps behind. Once they outweigh what is held, loading again is cheaper. */
   get worn() { return this.#slots.length > 20000 && this.#slots.length > this.#docs.size * 4; }
 
-  /** Words, misspellings and (given a vector) meaning, over what is in force at `at`. */
-  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; vector?: Float32Array }): SearchHit[] {
+  /** Versions in force whose own trigger fits what the caller is doing. */
+  #fitting(can: Set<string>, spaces: string[], s: Situation, at: string, kind?: string) {
+    const best = new Map<string, { weight: number; matched: string[] }>();
+    for (const [id, m] of this.#triggers.match(s, (x) => {
+      const t = this.#triggered.get(x)!, e = this.byId.get(t.entry)!, rev = this.inForce(e, at)?.rev;
+      return can.has(t.audience) && !!rev && can.has(rev.audience) && x.startsWith(rev.id) && spaces.includes(e.space) && (!kind || e.kind === kind);
+    })) { const rev = id.split(" ")[0]!, had = best.get(rev); if (!had || had.weight < m.weight) best.set(rev, m); }
+    return best;
+  }
+
+  /**
+   * Words, misspellings and (given a vector) meaning, over what is in force at `at`. A situation adds to that without
+   * drowning the question: its words count for less, and an entry whose trigger fits is lifted.
+   */
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; vector?: Float32Array; situation?: Situation }): SearchHit[] {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, 8, 1000);
     const scope = { audiences: [...can].map((a) => this.#audienceIds.get(a)!), spaces: spaces.flatMap((s) => this.#spaceIds.get(s) ?? []) };
+    const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
     // Dates and kinds are checked afterwards, so ask for more until enough survive or nothing is left.
     for (let ask = limit * 4 + 20; ; ask *= 8) {
-      const lists = [this.kernel.search(query, scope, ask), ...(o.vector ? [this.kernel.nearest(o.vector, scope, ask, 0.25)] : [])];
+      const asked = this.kernel.search(query, scope, ask), around = doing ? this.kernel.search(doing, scope, ask) : [];
+      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(o.vector ? [this.kernel.nearest(o.vector, scope, ask, 0.25)] : [])];
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       if (lists.length === 1) for (const h of lists[0]!) score.set(h.doc, h.score);
@@ -300,11 +326,19 @@ export class Snapshot extends View {
         const best = this.resolve(spaces, entry.key, o.at);
         if (!best || !can.has(best.period.rev.audience)) continue;
         const e = this.present(actor, best, entry.key, o);
-        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(e.data) });
+        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.untriggered(entry.kind, e.data)), ...(fitting.has(period.rev.id) ? { matched: fitting.get(period.rev.id)!.matched } : {}) });
         if (out.length >= limit) return out;
       }
-      if (ask > this.#slots.length || lists.every((l) => l.length < ask)) return out;
+      if (ask > this.#slots.length || [asked, around, ...lists.slice(1)].every((l) => l.length < ask)) return out;
     }
+  }
+  #weigh(asked: { doc: number; score: number }[], around: { doc: number; score: number }[], fitting: Map<string, { weight: number }>) {
+    const score = new Map(asked.map((h) => [h.doc, h.score])), add = (doc: number, s: number) => score.set(doc, (score.get(doc) ?? 0) + s);
+    for (const h of around) add(h.doc, h.score * AROUND);
+    // Measured against the best answer to the question, so a trigger joins the good answers and does not replace them.
+    const unit = asked[0]?.score || around[0]?.score || 1;
+    for (const [rev, m] of fitting) add(this.#docs.get(rev)![0]!, m.weight * unit * FITS);
+    return [...score].map(([doc, s]) => ({ doc, score: s })).sort((a, b) => b.score - a.score);
   }
   /** Existing entries of this kind that read like the same thing. */
   lookalikes(space: string, kind: CompiledKind, claim: string, value: unknown): { entry: Held; rev: Rev; score: number }[] {

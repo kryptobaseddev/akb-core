@@ -1,6 +1,7 @@
 import type { Actor, Akb, Entry, Evidence, KindMap, ReadOptions, Submission, SubmitResult } from "./engine.ts";
 import { versionIn } from "./kernel.ts";
 import type { Json } from "./schema.ts";
+import type { Situation, Trigger } from "./triggers.ts";
 import { AkbError, canonical, sha256, uuidv7 } from "./util.ts";
 
 export type Learned = SubmitResult & {
@@ -34,8 +35,8 @@ export class AkbAgent<K extends KindMap> {
   check(citations: string[], reference: string, at?: string) { return this.kb.check(this.actor, { citations, reference, at }); }
   signal(s: Parameters<Akb<K>["signal"]>[1]) { return this.kb.signal(this.actor, s); }
   worklist() { return this.kb.worklist(this.actor); }
-  /** Prompt-ready knowledge for a question. */
-  context(query?: string, opts?: { budget?: number; at?: string; spaces?: string[] }) { return this.kb.context(this.actor, { ...opts, query }); }
+  /** Prompt-ready knowledge for a question, for what the caller is doing, or both. */
+  context(query?: string, opts?: { budget?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
 
   /**
    * State what is true. Creates the entry, updates it if it says something else, or confirms it if it already says this.
@@ -96,7 +97,7 @@ export class AkbAgent<K extends KindMap> {
     return { ...r, key, space };
   }
   /** What this caller remembers about something, from its private spaces only. */
-  async recall(query: string, opts: { kind?: string; limit?: number; spaces?: string[] } = {}): Promise<Entry[]> {
+  async recall(query: string, opts: { kind?: string; limit?: number; spaces?: string[]; situation?: Situation } = {}): Promise<Entry[]> {
     const spaces = opts.spaces ?? this.#own();
     if (!spaces.length) return [];
     const hits = await this.kb.search(this.actor, query, { ...opts, spaces });
@@ -124,4 +125,4 @@ function slugOf(topic: string): string {
   return `${words.slice(0, 100).replace(/-+$/, "")}-${mark}`.replace(/^-/, "");
 }
 /** What can be remembered: an episode, a lesson or a preference, or an observation as plain text. */
-export type Memory = { summary: string; outcome?: string } | { when: string; do: string; because?: string } | { topic: string; value: string } | { text: string };
+export type Memory = { summary: string; outcome?: string } | { when: string; do: string; because?: string; /** When to bring it up again: files, commands, error codes or labels. */ triggers?: Trigger[] } | { topic: string; value: string } | { text: string };

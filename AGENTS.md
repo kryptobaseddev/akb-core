@@ -18,6 +18,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/engine.ts` | Change sets, policy, approval, publishing, consistency, undo, erasure |
 | `src/view.ts` | The copy in memory that answers reads, and how it follows the log |
 | `kernel/`, `src/kernel.ts` | Rust: search index, names, lookalikes. And its TypeScript side |
+| `src/triggers.ts` | When an entry applies: files, commands, error codes, labels |
 | `src/agent.ts` | `learn`, `remember`, `recall`, `promote` |
 | `src/tools.ts`, `src/mcp.ts` | Every agent tool, once, then served over MCP |
 | `src/open.ts` | `openAkb` and knowledge sets |
@@ -44,6 +45,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 15. `#reach` alone says which version an edit builds on and which it replaces. Policy, the read guard and publishing all use its answer.
 16. Writes may share a commit. What a write reads is not committed yet, so readers never use a copy synced inside one without looking again, and a copy is trusted by the hash of its last change, not its number.
 17. A refusal names an entry only if both the caller and the author may read it. Use `see`.
+18. A change to `schema/core.yaml` raises its version and adds the digest of the old core to `PAST_CORES`, so stores without a schema of their own follow. A core only gains.
 
 ## What to build next, in order
 Each item is done when its test exists and passes on both databases.

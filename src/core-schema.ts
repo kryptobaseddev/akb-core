@@ -2,7 +2,7 @@
 export const CORE_SCHEMA = {
   "akb": "1.0",
   "name": "akb-core",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "audiences": {
     "public": {},
     "internal": {
@@ -147,6 +147,9 @@ export const CORE_SCHEMA = {
         "notes": {
           "type": "string",
           "x-akb-audience": "internal"
+        },
+        "triggers": {
+          "x-akb-trigger": true
         }
       }
     },
@@ -172,6 +175,9 @@ export const CORE_SCHEMA = {
           "items": {
             "type": "string"
           }
+        },
+        "triggers": {
+          "x-akb-trigger": true
         }
       }
     },
@@ -197,6 +203,9 @@ export const CORE_SCHEMA = {
         },
         "decided_by": {
           "type": "string"
+        },
+        "triggers": {
+          "x-akb-trigger": true
         }
       }
     },
@@ -320,6 +329,9 @@ export const CORE_SCHEMA = {
         },
         "because": {
           "type": "string"
+        },
+        "triggers": {
+          "x-akb-trigger": true
         }
       }
     }

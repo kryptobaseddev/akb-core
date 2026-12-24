@@ -2,7 +2,7 @@
 # A project adds kinds or fields with its own file: `extends: akb-core`.
 akb: "1.0"
 name: akb-core
-version: 1.1.0
+version: 1.2.0
 
 # Who may read. A reader sees its own audience plus everything it includes.
 # This is a graph, not a ladder: two audiences can both include `public`
@@ -29,6 +29,7 @@ spaces:
 #   expires_days stops applying this many days after it is written
 #   governed     a rule others rely on; `approval.policy` decides how many people must agree
 # Field option `x-akb-name: true`: the field names something, so it may not hold a version.
+# Field option `x-akb-trigger: true`: the field says when the entry applies (files, commands, error codes, labels).
 #   spaces       space types it may live in (default: main, market, project)
 kinds:
   fact:
@@ -66,6 +67,7 @@ kinds:
       applies_by: { enum: [now, order_date, request_date, event_date], default: now }
       exceptions: { type: array, items: { type: string } }
       notes: { type: string, x-akb-audience: internal }
+      triggers: { x-akb-trigger: true }
   procedure:
     description: Steps to follow, in order.
     review_days: 180
@@ -74,6 +76,7 @@ kinds:
       goal: { type: string }
       steps: { type: array, minItems: 1, items: { type: string } }
       escalate_when: { type: array, items: { type: string } }
+      triggers: { x-akb-trigger: true }
   decision:
     description: What was decided and why.
     governed: true
@@ -83,6 +86,7 @@ kinds:
       rationale: { type: string }
       alternatives: { type: array, items: { type: string } }
       decided_by: { type: string }
+      triggers: { x-akb-trigger: true }
   term:
     description: What a word means here.
     identity: [term]
@@ -132,6 +136,7 @@ kinds:
       when: { type: string }
       do: { type: string }
       because: { type: string }
+      triggers: { x-akb-trigger: true }
 
 # How many people must agree before a change counts, whoever wrote it. These only ever add
 # reviewers to what the policy below asks for. `solo` means one owner may act alone; `team` means

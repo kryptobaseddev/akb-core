@@ -3,6 +3,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { CORE_SCHEMA } from "./core-schema.ts";
 import { versionIn } from "./kernel.ts";
+import { TRIGGER_FIELD } from "./triggers.ts";
 import { AkbError, digest } from "./util.ts";
 
 export type Json = Record<string, unknown>;
@@ -62,6 +63,8 @@ export type Floor = { approvers: number; by: string[] };
 const TEAM = { policy: { approvers: 2, by: ["owner"] } };
 
 const CORE = CORE_SCHEMA as unknown as SchemaFile;
+/** Digests of the cores earlier releases shipped. Add the old one whenever schema/core.yaml changes. */
+export const PAST_CORES = new Set(["sha256:7e57732d70996c5aa37098ac590b7e6c6f5a6e2b09f65795f9ceaacd0afacd14"]);
 
 /** Define a kind in code. The Zod object becomes the same JSON Schema a YAML file would hold. */
 export function defineKind<T extends z.ZodObject>(shape: T, options: Omit<KindDef, "fields" | "required"> = {}): KindDef & { __type?: z.output<T> } {
@@ -76,6 +79,8 @@ export const parseSchema = (yamlText: string): SchemaFile => parse(yamlText) as 
 export type CompiledKind = {
   name: string; description: string; identity: string[]; inline: boolean; governed: boolean; reviewDays: number | null;
   expiresDays: number | null; spaces: string[]; fields: Record<string, Json>; required: string[];
+  /** Fields that say when an entry applies. */
+  triggers: string[];
   validate: ValidateFunction;
 };
 
@@ -124,10 +129,17 @@ export class Schema {
     };
     for (const a of Object.keys(audiences)) this.#includes.set(a, close(a));
 
-    const defs: Record<string, KindDef> = plain(base.kinds);
-    for (const [name, def] of Object.entries(input.kinds ?? {})) {
+    // A schema marks a trigger field; what goes in it is the same everywhere.
+    const shaped = (kinds: Record<string, KindDef>) => Object.fromEntries(Object.entries(kinds).map(([k, d]) => [k, !d.fields ? d : { ...d, fields: Object.fromEntries(Object.entries(d.fields).map(([f, x]) => {
+      if (!x["x-akb-trigger"]) return [f, x];
+      const odd = Object.keys(x).find((o) => !["x-akb-trigger", "x-akb-audience", "description"].includes(o));
+      if (odd) bad(`${k}.${f}: a trigger field has a fixed shape, so it takes no ${odd}`);
+      return [f, { ...TRIGGER_FIELD, ...x }];
+    })) }]));
+    const defs: Record<string, KindDef> = plain(shaped(core));
+    for (const [name, def] of Object.entries(shaped(checked.data.kinds ?? {}))) {
       // Re-declaring a core kind adds to it; it cannot replace or loosen it.
-      defs[name] = core[name] ? this.#merge(name, core[name]!, def, bad) : def;
+      defs[name] = core[name] ? this.#merge(name, defs[name]!, def, bad) : def;
     }
     let made: Ajv2020 | undefined;
     const ajv = () => {
@@ -135,6 +147,7 @@ export class Schema {
       made = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true, useDefaults: true });
       made.addKeyword({ keyword: "x-akb-audience", schemaType: "string" });
       made.addKeyword({ keyword: "x-akb-name", schemaType: "boolean" });
+      made.addKeyword({ keyword: "x-akb-trigger", schemaType: "boolean" });
       return made;
     };
     const resolve = (name: string, trail: string[] = []): KindDef => {
@@ -145,8 +158,8 @@ export class Schema {
     for (const name of Object.keys(defs)) {
       const d = resolve(name);
       const fields = plain(d.fields as Record<string, Json> | undefined);
-      const nested = (v: unknown): boolean => !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => k === "x-akb-audience" || k === "x-akb-name" || nested(x));
-      for (const [f, def] of Object.entries(fields)) if (Object.values(def).some(nested)) bad(`${name}.${f}: x-akb-audience and x-akb-name work on whole fields only; give the inner value a field of its own`);
+      const nested = (v: unknown): boolean => !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => k === "x-akb-audience" || k === "x-akb-name" || k === "x-akb-trigger" || nested(x));
+      for (const [f, def] of Object.entries(fields)) if (Object.values(def).some(nested)) bad(`${name}.${f}: x-akb-audience, x-akb-name and x-akb-trigger work on whole fields only; give the inner value a field of its own`);
       for (const f of [...(d.required ?? []), ...(d.identity ?? [])]) if (!fields[f]) bad(`${name}: field ${f} is not defined`);
       if (d.inline && !fields.value) bad(`${name}: an inline kind needs a value field`);
       for (const s of d.spaces ?? []) if (!this.spaces[s]) bad(`${name}: unknown space ${s}`);
@@ -159,6 +172,7 @@ export class Schema {
         name, description: d.description ?? "", identity: d.identity ?? [], inline: d.inline ?? false, governed: d.governed ?? false,
         reviewDays: d.review_days ?? null, expiresDays: d.expires_days ?? null,
         spaces: d.spaces ?? ["main", "market", "project"].filter((s) => this.spaces[s]), fields, required: d.required ?? [],
+        triggers: Object.keys(fields).filter((f) => fields[f]!["x-akb-trigger"]),
         get validate() { return compile(); },
       });
     }

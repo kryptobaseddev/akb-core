@@ -67,6 +67,8 @@ Every entry has the same outer envelope, and its `kind` decides which fields go 
 | `article` | Longer reference text | `summary`, `body` |
 | `preference`, `observation`, `episode`, `lesson` | Memory about a user, session or agent | Short text, in private spaces |
 
+`lesson`, `procedure`, `decision` and `policy` also take `triggers`; see [When an entry applies](#when-an-entry-applies).
+
 Knowledge and memory use the same engine. Memory lives in private spaces, needs less proof, and observations and episodes expire. When a memory deserves to become shared knowledge, an agent proposes it to `main`, where the stricter rules apply.
 
 ### Facts are embedded, not copied
@@ -81,6 +83,32 @@ answer: "You have {{returns.window}} from delivery."   # reads: You have 30 days
 - A fact in use cannot be retired, even from a future date, until something replaces it.
 - A public answer cannot embed an internal fact. The change is refused.
 - Citations include the embedded facts, so a reply built on an old value is caught before it is sent.
+
+### When an entry applies
+
+A good lesson is no use if nobody thinks to search for it. An entry can say when it applies, and a caller can say what it is doing.
+
+```yaml
+triggers:
+  - commands: [gh pr merge]                      # any one trigger is enough
+  - files: [".github/workflows/**"]              # inside one, every part must match
+    labels: [release]
+```
+
+| Part | Matches |
+| --- | --- |
+| `files` | Paths inside the project. `*` stays within a folder, `**` crosses folders, and a name without a slash matches anywhere. Braces are refused: list two patterns |
+| `commands` | Words that appear together in a command. `npm publish` is not found in `pnpm publish` |
+| `errors` | An exact code |
+| `labels` | An exact label. Counts for a quarter of the others. Use it for a stage or role too, as in `stage:release` |
+
+`search`, `context` and `recall` take a `situation` with `task`, `files`, `commands`, `errors` and `labels`, with or without a question.
+
+- The question leads. Words of the situation count half as much, and a trigger that fits adds up to half the best answer's score for each of files, commands and errors.
+- A trigger that fires for one entry counts for more than one that fires for many.
+- `matched` on a result says which patterns fitted. Prompt text leaves the patterns out.
+- Audience, space and dates apply as in any search. A trigger the caller may not read never fires for them, and does not change how others count.
+- A project adds this to its own kind with `applies: { x-akb-trigger: true }`.
 
 ### Names never carry a version
 
@@ -302,8 +330,8 @@ The same engine is reachable three ways: as a library, a command line and an MCP
 
 | Tool | What it does |
 | --- | --- |
-| `akb_context` | Must-know entries plus the best matches, sized to a token budget |
-| `akb_search` | Finds entries by word, misspelling or meaning |
+| `akb_context` | Must-know entries plus the best matches for a question and for what the agent is doing, sized to a token budget |
+| `akb_search` | Finds entries by word, misspelling, meaning or situation |
 | `akb_get` | Reads one entry, for any date |
 | `akb_list` | Browses keys by prefix, kind or tag |
 | `akb_history` | Shows every version, with who and why |

@@ -2,8 +2,9 @@ import type { Driver, Sql, Row } from "./driver.ts";
 import { AkbAgent } from "./agent.ts";
 import { COLUMNS, ddl, FORMAT, TABLE_NAMES } from "./ddl.ts";
 import { Kernel, topicOf, versionIn } from "./kernel.ts";
-import { Schema, type ActorKind, type CompiledKind, type Json, type OpName, type SchemaFile } from "./schema.ts";
+import { PAST_CORES, Schema, type ActorKind, type CompiledKind, type Json, type OpName, type SchemaFile } from "./schema.ts";
 import type { Kinds as CoreKinds } from "./core-types.ts";
+import { wordsOf, type Situation } from "./triggers.ts";
 import { AkbError, MAX_TIME, MIN_TIME, canonical, revisionText, salt, sha256, tidy, toTime, uuidv7 } from "./util.ts";
 import { z } from "zod";
 import { ALIKE, ENDING_DAYS, LATEST, REF, UNUSED_DAYS, chunks, count, Snapshot, View, addDays, around, cite, claimOf, identityOf, loadEntries, mapStrings, marks, pack, refsIn, snippet, strings, type Found, type Held } from "./view.ts";
@@ -49,7 +50,9 @@ export type Entry<D = Json> = {
   unresolved?: string[];
 };
 export type ReadOptions = { spaces?: string[]; at?: string; known?: number | string; raw?: boolean };
-export type SearchHit = { citation: string; space: string; key: string; kind: string; title: string; snippet: string; trust: string; stale: boolean; score: number };
+export type SearchHit = { citation: string; space: string; key: string; kind: string; title: string; snippet: string; trust: string; stale: boolean; score: number;
+  /** Which parts of the entry's trigger fitted the situation, such as "command gh pr merge". */
+  matched?: string[] };
 export type Embedder = { model: string; embed(texts: string[]): Promise<number[][]> };
 export type OpenOptions = {
   schema?: SchemaFile;
@@ -97,6 +100,8 @@ const Changes = z.array(z.discriminatedUnion("op", [
 ])).min(1, "a change set needs at least one change");
 const Submitted = z.object({ ops: Changes, reason: text(10_000).refine((r) => !!r.trim(), "say why: reason is required"), run: text(200).optional(), idempotency_key: text(200).optional(),
   evidence: z.array(z.strictObject({ type: z.enum(["document", "human", "system", "conversation", "web", "entry"]), ref: text(4000).min(1), quote: text(20_000).optional() })).max(10_000) });
+const some = (n: number, each: number) => z.array(text(each)).max(n).optional();
+const Doing = z.strictObject({ task: text(10_000).optional(), files: some(1000, 1000), commands: some(100, 100_000), errors: some(100, 300), labels: some(100, 300) }).optional();
 /** Salted, and the salt goes when the text is erased, so the hash that stays in the log cannot be used to guess it. */
 const contentHash = (s: string, sub: { ops: unknown; reason: string; evidence: unknown }) => sha256(s + canonical({ ops: sub.ops, reason: sub.reason, evidence: sub.evidence }));
 /** Fields given replace those held; null removes one. */
@@ -117,6 +122,8 @@ type Alike = { op: Row; hits: Lookalike[]; undeclared: Lookalike[] };
 export class Akb<K extends KindMap = CoreKinds> {
   #driver: Driver; #schema!: Schema; #clock: () => Date; #opts: OpenOptions;
   #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #proven: Proof | undefined;
+  /** The schema last read, by the digest it was stored under. A newer core changes the digest worked out here, not the one stored. */
+  #held: { stored: string; schema: Schema } | undefined;
   private constructor(driver: Driver, opts: OpenOptions) { this.#driver = driver; this.#opts = opts; this.#clock = opts.clock ?? (() => new Date()); }
 
   static async open<K extends KindMap = CoreKinds>(driver: Driver, opts: OpenOptions = {}): Promise<Akb<K>> {
@@ -169,7 +176,11 @@ export class Akb<K extends KindMap = CoreKinds> {
   }
   async #loadSchema(db: Sql): Promise<Schema> {
     const [r] = await db.all("SELECT seq, digest FROM akb_schema ORDER BY seq DESC LIMIT 1");
-    return this.#schema?.digest === r!.digest ? this.#schema : new Schema(JSON.parse((await db.all("SELECT body FROM akb_schema WHERE seq=?", [r!.seq]))[0]!.body));
+    if (this.#held?.stored === r!.digest) return this.#held!.schema;
+    // A store without a schema of its own follows the core, as one that extends it does.
+    const schema = PAST_CORES.has(r!.digest) ? new Schema() : new Schema(JSON.parse((await db.all("SELECT body FROM akb_schema WHERE seq=?", [r!.seq]))[0]!.body));
+    this.#held = { stored: r!.digest, schema };
+    return schema;
   }
   // Another process may have changed the schema, so each transaction starts from the stored one.
   async #write<T>(fn: (c: Ctx) => Promise<T>) {
@@ -317,15 +328,18 @@ export class Akb<K extends KindMap = CoreKinds> {
   }
 
   /** Keyword, typo and (if an embedder is set) meaning search, over versions in force only. */
-  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number } = {}): Promise<SearchHit[]> {
-    const em = this.#opts.embedder, vector = em && /[\p{L}\p{N}]/u.test(query) ? Float32Array.from((await em.embed([query]))[0]!) : undefined;
+  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
+    const read = Doing.safeParse(opts.situation);
+    if (!read.success) throw new AkbError("INVALID", `situation: ${z.prettifyError(read.error)}`);
+    const situation = read.data as Situation | undefined;
+    const em = this.#opts.embedder, meaning = query || situation?.task || "", vector = em && /[\p{L}\p{N}]/u.test(meaning) ? Float32Array.from((await em.embed([meaning]))[0]!) : undefined;
     const v = await this.#view(), now = this.#now();
-    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at: opts.at ? toTime(opts.at) : now, kind: opts.kind, limit: opts.limit, vector });
+    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at: opts.at ? toTime(opts.at) : now, kind: opts.kind, limit: opts.limit, vector, situation });
   }
 
   /** A prompt-ready block: pinned entries first, then search hits, inside a token budget. */
-  async context(actor: Actor, opts: { query?: string; budget?: number; spaces?: string[]; at?: string } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[] }> {
-    const hits = opts.query ? await this.search(actor, opts.query, { spaces: opts.spaces, at: opts.at, limit: 12 }) : [];
+  async context(actor: Actor, opts: { query?: string; budget?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[] }> {
+    const hits = opts.query || opts.situation ? await this.search(actor, opts.query ?? "", { spaces: opts.spaces, at: opts.at, limit: 12, situation: opts.situation }) : [];
     const v = await this.#view(), now = this.#now(), at = opts.at ? toTime(opts.at) : now, spaces = this.#lookIn(actor, v.schema, opts.spaces);
     const pinned = [...v.pinned].map((id) => v.byId.get(id)!).filter((e) => spaces.includes(e.space) && v.inForce(e, at)?.rev.pinned)
       .sort((a, b) => spaces.indexOf(a.space) - spaces.indexOf(b.space) || (a.key < b.key ? -1 : 1)).map((e) => e.key);
@@ -335,7 +349,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       const found = v.resolve(spaces, key, at);
       if (!found || !v.schema.canRead(actor.audience, found.period.rev.audience)) continue;
       const e = v.present(actor, found, key, { at, now });
-      const text = `[${e.citation}] ${e.title} (${e.kind}, ${e.trust === "human" ? "human-checked" : "agent-written"}${e.stale ? ", overdue for review" : ""})\n${JSON.stringify(e.data)}`;
+      const text = `[${e.citation}] ${e.title} (${e.kind}, ${e.trust === "human" ? "human-checked" : "agent-written"}${e.stale ? ", overdue for review" : ""})\n${JSON.stringify(v.untriggered(e.kind, e.data))}`;
       const cost = Math.ceil(text.length / 4);
       if (cost > left) { leftOut.push(e.citation); continue; }
       left -= cost; parts.push(text); e.citations.forEach((x) => citations.add(x));

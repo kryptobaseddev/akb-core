@@ -30,7 +30,7 @@ import { openAkb, type Actor } from "@cleocode/akb-core";
 const kb = await openAkb({ db: "akb.db" });   // or a postgres:// address
 
 // Your app decides who is calling. Never build an Actor from anything a model wrote.
-const support: Actor = { id: "support-chat", kind: "agent", audience: "internal", spaces: ["user:42", "main"] };
+const support: Actor = { id: "support-chat", kind: "agent", audience: "internal", spaces: ["user:42", "agent:support-chat", "main"] };
 const agent = kb.as(support);
 
 await agent.learn({ key: "returns.window", value: 30, unit: "days", source: "returns memo, 2 Jan" });
@@ -46,6 +46,18 @@ const { ok, replaced } = await agent.check(citations, "message-1");        // be
 const boss: Actor = { id: "olivia", kind: "human", roles: ["owner"], audience: "restricted" };
 for (const change of await kb.pending(boss)) await kb.review(boss, change.id, "approve");
 ```
+
+### Bring up the right lesson at the right moment
+
+A lesson, procedure, decision or policy can say when it applies. Pass what the agent is doing, and it comes up without anyone asking for it:
+
+```ts
+await agent.remember({ when: "merging a release", do: "wait for every check to finish", triggers: [{ commands: ["gh pr merge"] }] });
+
+await agent.context("", { situation: { task: "Ship the fix", commands: ["gh pr merge 12"], files: ["src/app.ts"], errors: [] } });
+```
+
+A trigger lists `files`, `commands`, `errors` or `labels`. Every part of one trigger must match, and any one trigger is enough. From a shell or a hook: `npx akb context --command "gh pr merge 12"`.
 
 ### Give the tools to an agent
 
