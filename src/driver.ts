@@ -91,7 +91,7 @@ function onSqlite(db: { path: string; readonly: boolean; exec(q: string): unknow
     }
   };
   let set = db.readonly;
-  const setup = async () => { if (!set) { await patient("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"); set = true; } };
+  const setup = async () => { if (!set) { await patient("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-16384;"); set = true; } };
   const others = db.prepare("PRAGMA data_version");
   const tx = <T>(begin: string, fn: (s: Sql) => Promise<T>, wrote = 0) => turn(async () => {
     await setup();

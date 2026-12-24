@@ -25,7 +25,8 @@ export type Rev = {
 };
 export type Period = { rev: Rev; layer: number; from: string; to: string };
 /** An entry and every version of it in force or scheduled. */
-export type Held = { id: string; space: string; key: string; kind: string; managed_by: string | null; successor: string | null; last_rev: number; periods: Period[] };
+export type Held = { id: string; space: string; key: string; kind: string; managed_by: string | null; successor: string | null; last_rev: number; periods: Period[];
+  /** The first moment any of its versions could need a curator, in milliseconds. */ wake?: number };
 export type Found = { entry: Held; period: Period };
 
 /** Reads entries as they stood after change `seq`. */
@@ -58,18 +59,23 @@ export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } 
 export class View {
   schema: Schema;
   byId = new Map<string, Held>();
-  spaces = new Map<string, { held: Map<string, Held>; order: string[] | null }>();
+  /** Each space by key, and once someone lists it, in key order as well. */
+  spaces = new Map<string, { held: Map<string, Held>; order: string[] | null; rows: Held[] }>();
+  #due = { now: "", before: new Map<number, string>() };
   constructor(schema: Schema, entries: Held[] = []) { this.schema = schema; for (const e of entries) this.put(e); }
 
   put(e: Held) {
     this.byId.set(e.id, e);
     let s = this.spaces.get(e.space);
-    if (!s) this.spaces.set(e.space, s = { held: new Map(), order: null });
-    if (s.order && !s.held.has(e.key)) s.order.splice(lowerBound(s.order, e.key), 0, e.key);
+    if (!s) this.spaces.set(e.space, s = { held: new Map(), order: null, rows: [] });
+    if (s.order) {
+      const i = lowerBound(s.order, e.key);
+      if (s.held.has(e.key)) s.rows[i] = e; else { s.order.splice(i, 0, e.key); s.rows.splice(i, 0, e); }
+    }
     s.held.set(e.key, e);
   }
   find(space: string, key: string) { return this.spaces.get(space)?.held.get(key); }
-  keys(space: string): string[] { const s = this.spaces.get(space); return s ? s.order ??= [...s.held.keys()].sort() : []; }
+  keys(space: string): string[] { const s = this.spaces.get(space); if (!s) return []; if (!s.order) { s.order = [...s.held.keys()].sort(); s.rows = s.order.map((k) => s.held.get(k)!); } return s.order; }
   inForce(e: Held, at: string): Period | undefined { for (const p of e.periods) if (p.from <= at && at < p.to) return p; return undefined; }
   /** The version in force, following supersession when the old key has nothing. */
   resolve(spaces: string[], key: string, at: string): Found | undefined {
@@ -83,13 +89,13 @@ export class View {
   *each(actor: Actor, spaces: string[], at: string, prefix?: string): Generator<Found> {
     const can = this.schema.readable(actor.audience), seen = new Set<string>();
     for (const space of spaces) {
-      const keys = this.keys(space), inside = `${prefix}.`;
+      const keys = this.keys(space), rows = this.spaces.get(space)?.rows ?? [], inside = `${prefix}.`;
       for (let i = prefix ? lowerBound(keys, prefix) : 0; i < keys.length; i++) {
         const key = keys[i]!;
         // "a-b" sorts between "a" and "a.b", so skip past what only shares letters.
         if (prefix && key !== prefix && !key.startsWith(inside)) { if (key > inside) break; i = lowerBound(keys, inside) - 1; continue; }
-        const entry = this.find(space, key)!, period = this.inForce(entry, at);
-        if (!period || seen.has(key)) continue;
+        const entry = rows[i]!, period = this.inForce(entry, at);
+        if (!period || (seen.size && seen.has(key))) continue;
         // A nearer version the caller may not read still hides the key, as it does for `get`.
         if (spaces.length > 1) seen.add(key);
         if (!can.has(period.rev.audience)) continue;
@@ -108,7 +114,14 @@ export class View {
     for (const f in data) if (this.schema.canRead(reader, this.fieldAudience(kind, f, audience))) { const v = data[f]; out[f] = v && typeof v === "object" ? structuredClone(v) : v; }
     return out;
   }
-  isStale(kind: CompiledKind, r: Rev, now: string) { return kind.reviewDays !== null && addDays(r.verified_at, kind.reviewDays) < now; }
+  isStale(kind: CompiledKind, r: Rev, now: string) {
+    if (kind.reviewDays === null) return false;
+    // The same few cut-off dates serve every entry of one read.
+    if (this.#due.now !== now) this.#due = { now, before: new Map() };
+    let t = this.#due.before.get(kind.reviewDays);
+    if (t === undefined) this.#due.before.set(kind.reviewDays, t = addDays(now, -kind.reviewDays));
+    return r.verified_at < t;
+  }
 
   present(actor: Actor, found: Found, asked: string, o: { at: string; now: string; raw?: boolean }): Entry {
     const { entry, period: { rev, layer, from, to } } = found, kind = this.schema.kind(entry.kind);
@@ -217,6 +230,10 @@ export class Snapshot extends View {
           slots.push({ entry: e.id, rev: r.id, audience: d.audience });
         }
       }
+      e.wake = Math.min(...e.periods.map(({ rev: r, to }) => Math.min(
+        !r.human && r.audience === "public" ? 0 : Infinity, Date.parse(r.recorded_at) + UNUSED_DAYS * 864e5,
+        kind.reviewDays === null ? Infinity : Date.parse(r.verified_at) + kind.reviewDays * 864e5,
+        to === MAX_TIME || kind.expiresDays ? Infinity : Date.parse(to) - ENDING_DAYS * 864e5)));
       this.put(e);
       if (e.periods.some((p) => p.rev.pinned)) this.pinned.add(e.id); else this.pinned.delete(e.id);
     }
@@ -280,11 +297,30 @@ export class Snapshot extends View {
     });
   }
   /** Pairs of existing entries that may compete, closest first. */
-  competing(): { a: Held; b: Held; score: number }[] { return this.#pairs ??= this.#compare(200); }
-  #compare(limit: number) {
-    const at = (n: number) => this.byId.get(this.#slots[n]!.entry)!, seen = new Set<string>();
-    return this.kernel.competing(ALIKE, limit).map(([a, b, score]) => ({ a: at(a), b: at(b), score }))
-      .filter(({ a, b }) => { const pair = [a.id, b.id].sort().join(); return a !== b && !seen.has(pair) && seen.add(pair); }).sort((x, y) => y.score - x.score);
+  competing(): { a: Held; b: Held; score: number }[] {
+    if (this.#pairs) return this.#pairs;
+    const at = (n: number) => this.byId.get(this.#slots[n]!.entry)!, best = new Map<string, { a: Held; b: Held; score: number }>();
+    for (const [x, y, score] of this.kernel.competing(ALIKE, 200)) {
+      let a = at(x), b = at(y);
+      if (a === b) continue;
+      if (a.space + a.key > b.space + b.key) [a, b] = [b, a];
+      const pair = `${a.space}/${a.key} ${b.space}/${b.key}`;
+      if (!best.has(pair)) best.set(pair, { a, b, score });
+    }
+    // Ties go by name, so two copies of one knowledge base always answer alike.
+    return this.#pairs = [...best].sort(([p, x], [q, y]) => y.score - x.score || (p < q ? -1 : 1)).slice(0, 200).map((x) => x[1]);
+  }
+  /** What this caller would read now and might need a curator, in the order `each` gives. Healthy entries cost one comparison. */
+  attention(actor: Actor, spaces: string[], now: string): Found[] {
+    const can = this.schema.readable(actor.audience), t = Date.parse(now), out: Found[] = [];
+    for (const e of this.byId.values()) {
+      if (!(e.wake! <= t)) continue;
+      const near = spaces.indexOf(e.space), period = near < 0 ? undefined : this.inForce(e, now);
+      if (!period || !can.has(period.rev.audience)) continue;
+      if (spaces.slice(0, near).some((s) => { const h = this.find(s, e.key); return h && this.inForce(h, now); })) continue;
+      out.push({ entry: e, period });
+    }
+    return out.sort(({ entry: a }, { entry: b }) => spaces.indexOf(a.space) - spaces.indexOf(b.space) || (a.key < b.key ? -1 : 1));
   }
   /** Text still waiting for a vector. */
   unembedded(have: Set<string>, limit: number): { revision: string; audience: string; entry: string; text: string }[] {
@@ -297,6 +333,8 @@ export class Snapshot extends View {
     return out;
   }
 }
+/** Entries are listed this long before they end, and once nobody has cited them for this long. */
+export const ENDING_DAYS = 30, UNUSED_DAYS = 90;
 /** How close two names must be to count as the same topic, and the lower bar when their values agree as well. */
 export const ALIKE = 0.75, SAME_VALUE = 0.5;
 

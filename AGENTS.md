@@ -7,7 +7,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 - `npm run build:kernel` compiles `kernel/` into `src/kernel-wasm.ts`, which is not in Git. Run it once after cloning and after any Rust edit.
 - `npm test` runs everything on SQLite, better-sqlite3 and Postgres compiled to WebAssembly. Set `TEST_POSTGRES=postgres://...` to add a real server. `npm run test:kernel` runs the Rust tests.
 - `npm run check` type-checks the source and the compile-time tests in `test/types.ts`.
-- `npm run generate` after any edit to `schema/core.yaml`. `npm run bench` times the common operations. `npm pack` builds the installable file.
+- `npm run generate` after any edit to `schema/core.yaml`. `npm run bench` times the common operations. `npm pack` builds the installable file, and `npm run try` installs it into an empty project and times the first answer.
 
 ## Map
 | File | Holds |

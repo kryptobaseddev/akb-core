@@ -16,9 +16,11 @@ It never calls a model or the network.
 Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
 
 ```bash
-npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.1/akb-core-0.2.1.tgz
+npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.2/akb-core-0.2.2.tgz
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
+
+CI installs the packed file into an empty project on Linux, macOS and Windows and asks it a question: one install, seven lines, no configuration. The answer comes about 0.3 s after the script starts.
 
 ## Use
 
@@ -111,21 +113,21 @@ Sets install once and update when their content changes. Entries your project ed
 
 ## Speed
 
-20,000 entries on SQLite, Apple silicon, Node 26. Median times from three runs of each version, taken in turn on a busy machine. `npm run bench` repeats it.
+20,000 entries on SQLite, Apple silicon, Node 26. Median times over several runs of each version on a busy machine. `npm run bench` repeats it.
 
-| Action | 0.1.0 | 0.2.0 |
+| Action | 0.1.0 | 0.2.2 |
 | --- | --- | --- |
 | Read one entry | 0.1 ms | 0.005 ms |
 | Search, common words | 121 ms | 0.62 ms |
 | Search, misspelled | 65 ms | 0.16 ms |
 | Build a prompt block | 232 ms | 0.3 ms |
 | Check a citation | 2.3 ms | 0.12 ms |
-| Update an entry | 3.7 ms | 0.89 ms |
-| Load all 20,000 | 8.8 s | 5.1 s |
-| First worklist after a change | 431 ms | 515 ms |
-| Recheck every hash | 145 ms | 350 ms |
+| Worklist after a change | 431 ms | 6.5 ms |
+| Update an entry | 3.7 ms | 0.8 ms |
+| Load all 20,000 | 8.8 s | 4.1 s |
+| Recheck every hash | 145 ms | 310 ms |
 
-The last two got slower because they do more. The worklist also compares entries with each other to find competing ones, and the recheck also covers names, dates and successors.
+Reads are 20 to 700 times faster. Writes are 2 to 5 times faster: each is still checked, logged and synced to disk before it returns. On this machine SQLite alone needs 0.05 ms to commit a single row. The recheck got slower because it now also covers names, dates and successors. The first worklist in a new process takes about 0.5 s, because it compares every entry with every other.
 
 ## Security
 

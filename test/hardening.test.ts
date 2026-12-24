@@ -409,6 +409,25 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("the worklist misses nothing, whatever the date, and stays right after every change", async () => {
+    let now = new Date("2030-01-01T00:00:00Z"), seed = 5; const r = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const d = await make(), clock = () => now, kb = await Akb.open<any>(d, { clock }), words = ["return", "window", "parcel", "refund", "carton", "label"], me = { ...olivia, spaces: ["market:eu", "main"] };
+    for (let i = 0; i < 60; i++) {
+      const space = r(4) ? "main" : "market:eu", key = `${words[r(6)]}.${words[r(6)]}`, had = (await kb.history(me, key, { space }))[0], who = r(3) ? bot : me, audience = r(2) ? "internal" : "public";
+      const valid = r(3) ? undefined : { from: now.toISOString(), to: new Date(+now + (r(200) + 1) * 864e5).toISOString() };
+      const op = !had ? fact(key, i, { space, audience, valid, distinct_from: words.flatMap((a) => words.map((b) => `${a}.${b}`)) }) : r(3) ? { op: "update", space, key, base: had.rev, valid, set: { data: { value: i } } } as Op : { op: "verify", space, key, base: had.rev } as Op;
+      await as(kb, { ...who, spaces: ["market:eu", "main"] })(op).catch((e) => { if (!(e instanceof AkbError)) throw e; });
+      now = new Date(+now + r(12) * 864e5);
+      if (i % 4) continue;
+      const list = await kb.worklist(me), day = 864e5, all = await Promise.all((await kb.list(me, { limit: 1000 })).map(async (x) => (await kb.get(me, x.key))!));
+      const cites = (f: (e: any) => boolean) => all.filter(f).map((e) => e.citation).sort();
+      assert.deepEqual([...list.overdue_review].sort(), cites((e) => e.stale)); assert.deepEqual([...list.public_but_not_human_checked].sort(), cites((e) => e.trust === "machine" && e.audience === "public"));
+      const ends = list.ending_within_30_days.map((x) => x.citation); for (const c of ends) assert.ok(all.some((e) => e.citation === c && e.valid.to && Date.parse(e.valid.to) - +now < 30 * day), c);
+      const fresh = await Akb.open<any>(d, { clock }); assert.deepEqual(await fresh.worklist(me), list);
+    }
+    await d.close();
+  });
+
   test("two starts at once make one store", async () => {
     const d = await make(), both = await Promise.all([Akb.open(d), Akb.open(d), Akb.open(d)]);
     await as(both[0]!, olivia)(fact("a.b", 1)); assert.equal(await value(both[2]!, olivia, "a.b"), 1);

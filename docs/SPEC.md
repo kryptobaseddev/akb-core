@@ -340,6 +340,7 @@ Every rule runs on Node's SQLite, better-sqlite3, Postgres compiled to WebAssemb
 
 - A test for each way around the rules that an outside review of this version found.
 - 140 random edits, dated changes and undos, after which every past state reads back exactly.
+- 60 random changes at random dates, after which the worklist equals a plain look at every entry.
 - 250 random changes, after which the copy in memory equals one loaded fresh.
 - Three processes updating one SQLite file at once, with no lost change.
 - Reads during writes, where no reader sees half a change.
@@ -350,7 +351,7 @@ The README has timings. `AGENTS.md` lists what to build next.
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
-- The current state must fit in memory. 20,000 entries took about 330 MB in all, Node included.
+- The current state must fit in memory. 20,000 entries took about 370 MB in all, Node included.
 - Search covers current and scheduled entries. Past versions are read by key.
 - Search does not look inside embedded fact values, so "30 days" may miss an answer that says `{{returns.window}}`.
 - An export of an entry whose replacement is scheduled but not yet in force cannot be imported if something embeds it. Export again once the replacement has taken over.

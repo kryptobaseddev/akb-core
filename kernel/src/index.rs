@@ -2,7 +2,8 @@
 //! Text is ranked by BM25 with misspelling repair, vectors by cosine, and new names are compared with existing ones.
 
 use crate::text::{distance, is_filler, is_question, is_stop, stem, words};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 const HEAD_WEIGHT: f32 = 4.0;
 const K1: f32 = 1.2;
@@ -18,6 +19,8 @@ struct Posting {
 struct Term {
     chars: Vec<char>,
     postings: Vec<Posting>,
+    /// Postings of documents since removed. Searches skip them, and they are cleared once they are half the list.
+    dead: usize,
     /// How many names use this word, and those for which it is one of the rarer ones.
     named: u32,
     claims: Vec<u32>,
@@ -74,12 +77,18 @@ pub struct Index {
     sizes: HashMap<(u32, u32), (u32, f64)>,
     /// Names held, for weighing the words in them.
     count: u32,
+    /// Pairs of names that may be one topic with the best score each could get, best first,
+    /// and the names added since they were last worked out.
+    pairs: Vec<(u32, u32, f32)>,
+    unpaired: Vec<u32>,
     // Reused between searches.
     scores: Vec<f32>,
     touched: Vec<u32>,
     seen: Vec<bool>,
 }
 
+/// Close pairs kept at once.
+const MOST_PAIRS: usize = 100_000;
 /// The lowest threshold `lookalikes` answers for.
 const LOOSEST: f32 = 0.5;
 /// The words of a name that any close match must share one of. Two names this close have at least `need` words in
@@ -90,6 +99,21 @@ fn telling(terms: &[u32], threshold: f32) -> &[u32] {
     &terms[need.max(1).min(terms.len().max(1)) - 1..]
 }
 
+/// How many words two sorted names have in common.
+fn shared(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut both) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, both) = (i + 1, j + 1, both + 1),
+        }
+    }
+    both
+}
+fn overlap(both: usize, a: &[u32], b: &[u32]) -> f32 {
+    2.0 * both as f32 / (a.len() + b.len()).max(1) as f32
+}
 fn grams(w: &[char]) -> impl Iterator<Item = [char; 3]> + '_ {
     let at = move |i: usize| if i == 0 || i > w.len() { ' ' } else { w[i - 1] };
     (0..w.len()).map(move |i| [at(i), at(i + 1), at(i + 2)])
@@ -123,7 +147,7 @@ impl Index {
                 list.push(id);
             }
         }
-        self.terms.push(Term { chars, postings: Vec::new(), named: 0, claims: Vec::new() });
+        self.terms.push(Term { chars, postings: Vec::new(), dead: 0, named: 0, claims: Vec::new() });
         self.ids.insert(w.to_string(), id);
         id
     }
@@ -146,6 +170,9 @@ impl Index {
         });
         for &(t, weight) in &found {
             self.terms[t as usize].postings.push(Posting { doc, weight });
+        }
+        if claim.is_some() {
+            self.unpaired.push(doc);
         }
         let claim = claim.map(|(kind, text)| {
             let terms = self.claim_terms(text);
@@ -180,9 +207,12 @@ impl Index {
     pub fn remove(&mut self, doc: u32) {
         let Some(d) = self.docs.get_mut(doc as usize).and_then(Option::take) else { return };
         for t in d.terms {
-            let p = &mut self.terms[t as usize].postings;
-            if let Ok(i) = p.binary_search_by_key(&doc, |x| x.doc) {
-                p.remove(i);
+            let term = &mut self.terms[t as usize];
+            term.dead += 1;
+            if term.dead * 2 > term.postings.len() {
+                let docs = &self.docs;
+                term.postings.retain(|p| docs[p.doc as usize].is_some());
+                term.dead = 0;
             }
         }
         let claimed = d.claim.map(|c| c.terms).unwrap_or_default();
@@ -349,8 +379,23 @@ impl Index {
         idf(self.count, self.terms.get(term as usize).map_or(0, |t| t.named as usize))
     }
     fn alike(&mut self, space: u32, kind: u32, terms: &[u32], threshold: f32) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        for doc in self.near(space, kind, terms, threshold) {
+            let Some(c) = self.claim(doc) else { continue };
+            let score = self.sameness(terms, &c.terms, threshold);
+            if score >= threshold {
+                hits.push(Hit { doc, score });
+            }
+        }
+        top(hits, 5)
+    }
+    fn claim(&self, doc: u32) -> Option<&Claim> {
+        self.docs[doc as usize].as_ref().and_then(|d| d.claim.as_ref())
+    }
+    /// Names that may be this close. How rare a word is plays no part, so a name leaves or joins only when it changes.
+    fn near(&mut self, space: u32, kind: u32, terms: &[u32], threshold: f32) -> Vec<u32> {
         let mine = bits(terms);
-        let mut found = std::mem::take(&mut self.touched);
+        let mut found = Vec::new();
         self.seen.resize(self.docs.len(), false);
         for &t in telling(terms, threshold) {
             let Some(term) = self.terms.get(t as usize) else { continue };
@@ -366,31 +411,16 @@ impl Index {
                 }
             }
         }
-        let mut hits = Vec::new();
-        for doc in found.drain(..) {
+        for &doc in &found {
             self.seen[doc as usize] = false;
-            let Some(c) = self.docs[doc as usize].as_ref().and_then(|d| d.claim.as_ref()) else { continue };
-            let score = self.sameness(terms, &c.terms, threshold);
-            if score >= threshold {
-                hits.push(Hit { doc, score });
-            }
         }
-        self.touched = found;
-        top(hits, 5)
+        found
     }
     /// 0 to 1. When each name has a word the other lacks they may be siblings ("EU window", "US window"),
     /// so rarer words count for more. When one name contains the other, every word counts the same.
     fn sameness(&self, a: &[u32], b: &[u32], threshold: f32) -> f32 {
-        // Both lists are sorted, so one pass finds what they share.
-        let (mut i, mut j, mut both) = (0, 0, 0usize);
-        while i < a.len() && j < b.len() {
-            match a[i].cmp(&b[j]) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => (i, j, both) = (i + 1, j + 1, both + 1),
-            }
-        }
-        let plain = 2.0 * both as f32 / (a.len() + b.len()).max(1) as f32;
+        let both = shared(a, b);
+        let plain = overlap(both, a, b);
         // Rare words usually differ and common ones match, so weighing them hardly ever raises a poor score.
         if both == a.len() || both == b.len() || plain < threshold {
             return plain;
@@ -400,23 +430,56 @@ impl Index {
         plain.min(2.0 * shared / (weigh(a) + weigh(b)))
     }
 
-    /// Every pair of existing entries that look like the same thing, for a curator to settle.
+    /// Every pair of existing entries that look like the same thing, closest first, for a curator to settle.
+    /// Only names added since the last call are compared, so this costs as much as the change.
+    /// Pairs as close as the last one asked for all come along, so the caller can order ties by name.
     pub fn competing(&mut self, threshold: f32, limit: usize) -> Vec<(u32, u32, f32)> {
-        let mut out = Vec::new();
-        for i in 0..self.docs.len() {
-            let Some((space, kind, terms)) =
-                self.docs[i].as_ref().and_then(|d| d.claim.as_ref().map(|c| (d.space, c.kind, c.terms.clone())))
-            else {
-                continue;
-            };
-            for h in self.alike(space, kind, &terms, threshold) {
-                if (h.doc as usize) < i {
-                    out.push((h.doc, i as u32, h.score));
+        let docs = &self.docs;
+        self.pairs.retain(|&(a, b, _)| docs[a as usize].is_some() && docs[b as usize].is_some());
+        let fresh = std::mem::take(&mut self.unpaired);
+        for (n, &i) in fresh.iter().enumerate() {
+            let Some(d) = &self.docs[i as usize] else { continue };
+            let Some(c) = &d.claim else { continue };
+            let (space, kind, terms) = (d.space, c.kind, c.terms.clone());
+            for other in self.near(space, kind, &terms, threshold) {
+                // Two new names meet twice; numbers only go up, so the later one takes the pair.
+                if other >= i {
+                    continue;
+                }
+                let Some(o) = self.claim(other) else { continue };
+                let most = overlap(shared(&terms, &o.terms), &terms, &o.terms);
+                if most >= threshold {
+                    self.pairs.push((other, i, most));
                 }
             }
-            if out.len() >= limit {
+            // So many near-copies are a problem to fix first. The rest wait their turn.
+            if self.pairs.len() >= MOST_PAIRS {
+                self.unpaired = fresh[n + 1..].to_vec();
                 break;
             }
+        }
+        // Already in order but for the new ones at the end.
+        self.pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut out: Vec<(u32, u32, f32)> = Vec::new();
+        // The scores that make the list so far, worst on top. Scores are positive, so their bits sort as they do.
+        let mut best = BinaryHeap::new();
+        for &(a, b, most) in &self.pairs {
+            if best.len() >= limit && best.peek().is_some_and(|w: &Reverse<u32>| most.to_bits() < w.0) {
+                break;
+            }
+            let (Some(x), Some(y)) = (self.claim(a), self.claim(b)) else { continue };
+            let score = self.sameness(&x.terms, &y.terms, threshold);
+            if score >= threshold {
+                out.push((a, b, score));
+                best.push(Reverse(score.to_bits()));
+                if best.len() > limit {
+                    best.pop();
+                }
+            }
+        }
+        out.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+        if let Some(last) = out.get(limit.saturating_sub(1)).map(|p| p.2) {
+            out.truncate(out.partition_point(|p| p.2 >= last));
         }
         out
     }
@@ -525,6 +588,38 @@ mod tests {
                     .filter(|h| h.score >= threshold)
                     .collect();
                 assert_eq!(x.lookalikes(0, 0, n, threshold), top(all, 5), "{n}");
+            }
+        }
+    }
+    #[test]
+    fn pairs_kept_up_to_date_equal_pairs_worked_out_afresh() {
+        let w = ["return", "window", "parcel", "refund", "carton", "label", "order", "days", "sample", "freezer"];
+        let mut seed = 11u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let (mut kept, mut held) = (Index::default(), Vec::<(u32, String)>::new());
+        for _ in 0..60 {
+            for _ in 0..next(6) {
+                let name = (0..next(4) + 2).map(|_| w[next(w.len())]).collect::<Vec<_>>().join(" ");
+                held.push((kept.add(0, 0, "", "", Some((0, &name))), name));
+            }
+            for _ in 0..next(4) {
+                if !held.is_empty() {
+                    kept.remove(held.swap_remove(next(held.len())).0);
+                }
+            }
+            let mut fresh = Index::default();
+            let names: HashMap<u32, String> = held.iter().map(|(_, n)| (fresh.add(0, 0, "", "", Some((0, n))), n.clone())).collect();
+            let old: HashMap<u32, String> = held.iter().cloned().collect();
+            let told = |pairs: Vec<(u32, u32, f32)>, by: &HashMap<u32, String>| {
+                let mut v: Vec<_> = pairs.iter().map(|(a, b, s)| { let mut p = [by[a].clone(), by[b].clone()]; p.sort(); (p, (s * 1e4) as u32) }).collect();
+                v.sort();
+                v
+            };
+            for limit in [1000, 5] {
+                assert_eq!(told(kept.competing(0.75, limit), &old), told(fresh.competing(0.75, limit), &names));
             }
         }
     }

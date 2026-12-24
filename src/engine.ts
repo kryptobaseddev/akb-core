@@ -6,7 +6,7 @@ import { Schema, type ActorKind, type CompiledKind, type Json, type OpName, type
 import type { Kinds as CoreKinds } from "./core-types.ts";
 import { AkbError, MAX_TIME, MIN_TIME, canonical, salt, sha256, tidy, toTime, uuidv7 } from "./util.ts";
 import { z } from "zod";
-import { ALIKE, LATEST, REF, count, Snapshot, View, addDays, around, cite, claimOf, identityOf, loadEntries, mapStrings, marks, pack, refsIn, snippet, strings, type Found, type Held } from "./view.ts";
+import { ALIKE, ENDING_DAYS, LATEST, REF, UNUSED_DAYS, count, Snapshot, View, addDays, around, cite, claimOf, identityOf, loadEntries, mapStrings, marks, pack, refsIn, snippet, strings, type Found, type Held } from "./view.ts";
 
 /** Who is calling. The host builds this from a login or key; it is never read from a tool argument. */
 export type Actor = {
@@ -717,7 +717,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       touched.add(e.id);
       return { e, reach };
     };
-    const write = async (e: Row, f: { title: string; audience: string; tags: string[]; pinned: boolean; data: Json; layer: number; pieces: [string, string][] }) => {
+    const write = async (e: Row, f: { title: string; audience: string; tags: string[]; pinned: boolean; data: Json; layer: number; pieces: [string, string][]; first?: boolean }) => {
       const kind = c.schema.kind(e.kind), type = c.schema.spaceType(e.space);
       if (!kind.spaces.includes(type)) throw new AkbError("INVALID", `${e.kind} cannot live in a ${type} space`, { allowed: kind.spaces });
       if (!f.title?.trim()) throw new AkbError("INVALID", `${e.key}: title is required`);
@@ -728,7 +728,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       for (const t of f.tags) this.#named(c.schema, kind, "tag", t);
       for (const [x, d] of Object.entries(kind.fields)) if (d["x-akb-name"] && typeof data[x] === "string") this.#named(c.schema, kind, x, data[x]);
       if (kind.inline && refsIn(data).length) throw new AkbError("INVALID", `${e.key}: a ${e.kind} cannot embed another entry`);
-      const rev = ((await c.db.all("SELECT COALESCE(MAX(rev),0) AS n FROM akb_revision WHERE entry_id=?", [e.id]))[0]!.n as number) + 1;
+      const rev = f.first ? 1 : ((await c.db.all("SELECT COALESCE(MAX(rev),0) AS n FROM akb_revision WHERE entry_id=?", [e.id]))[0]!.n as number) + 1;
       const id = uuidv7(Date.parse(c.now)), s = salt();
       const identity = identityOf(kind, e.key, data), from = f.pieces[0]![0], to = f.pieces.at(-1)![1];
       const row = { entry: e.id, rev, title: f.title, audience: f.audience, tags: [...new Set(f.tags)].sort(), pinned: f.pinned, layer: f.layer, from, to, data };
@@ -738,7 +738,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       if (identity !== null) await c.db.all("INSERT INTO akb_identity (revision_id,identity) VALUES (?,?)", [id, identity]);
       await refer(c.db, view, kind, id, data, f.audience);
       for (const [a, b] of f.pieces) {
-        await this.#cut(c, e.id, f.layer, a, b, seq);
+        if (!f.first) await this.#cut(c, e.id, f.layer, a, b, seq);
         await this.#put(c, e.id, id, f.layer, a, b, seq);
       }
       hashes.push(hash);
@@ -760,7 +760,7 @@ export class Akb<K extends KindMap = CoreKinds> {
         const id = uuidv7(Date.parse(c.now));
         await c.db.all("INSERT INTO akb_entry (id,space,key,kind,topic,created_at,managed_by) VALUES (?,?,?,?,?,?,?)", [id, space, op.key, op.kind, topicOf(op.key), c.now, options.package ?? null]);
         start.set(id, null); touched.add(id);
-        await write({ id, space, key: op.key, kind: op.kind }, { title: op.title, audience: op.audience ?? "internal", tags: op.tags ?? [], pinned: op.pinned ?? false, data: op.data, layer: layerOf(op), pieces: [[from, to]] });
+        await write({ id, space, key: op.key, kind: op.kind }, { title: op.title, audience: op.audience ?? "internal", tags: op.tags ?? [], pinned: op.pinned ?? false, data: op.data, layer: layerOf(op), pieces: [[from, to]], first: true });
         if (op.op === "supersede") {
           if (!op.replaces?.length) throw new AkbError("INVALID", "supersede needs replaces");
           for (const r of op.replaces) {
@@ -841,7 +841,7 @@ export class Akb<K extends KindMap = CoreKinds> {
     const take = (rows: Row[]) => rows.forEach((r) => users.set(r.pid, r));
     const q = "SELECT p.id AS pid, p.valid_from, p.valid_to, p.revision_id, e.space, e.key, r.audience FROM akb_publication p JOIN akb_entry e ON e.id=p.entry_id JOIN akb_revision r ON r.id=p.revision_id WHERE p.retired_seq IS NULL AND p.valid_to>?";
     for (const id of ids) take(await c.db.all(`${q} AND p.entry_id=?`, [c.now, id]));
-    for (const key of keys) take(await c.db.all(`${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?)`, [c.now, key]));
+    for (const key of keys) if ((await c.db.all("SELECT 1 FROM akb_reference WHERE key=? LIMIT 1", [key])).length) take(await c.db.all(`${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?)`, [c.now, key]));
     for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=?", [u.revision_id])) {
       const start = u.valid_from > c.now ? u.valid_from : c.now, spaces = u.space === "main" ? ["main"] : [u.space, "main"];
       const points = new Set<string>([start]);
@@ -1020,19 +1020,21 @@ export class Akb<K extends KindMap = CoreKinds> {
   /** Everything that needs attention, found by rules rather than by a model. The curator's to-do list. */
   async worklist(actor: Actor) {
     const v = await this.#view(), now = this.#now(), spaces = this.#lookIn(actor, v.schema), can = v.schema.readable(actor.audience);
-    const soon = addDays(now, 30), quarter = addDays(now, -90), stale: string[] = [], expiring: { citation: string; ends: string }[] = [], unchecked: string[] = [], unused: string[] = [];
+    const soon = addDays(now, ENDING_DAYS), quarter = addDays(now, -UNUSED_DAYS), stale: string[] = [], expiring: { citation: string; ends: string }[] = [], unchecked: string[] = [], unused: string[] = [];
     const db = await this.#read(async (c) => ({
       cited: new Set((await c.db.all("SELECT revision_id FROM akb_cited WHERE at>?", [quarter])).map((r) => r.revision_id as string)),
       signals: await c.db.all(`SELECT * FROM akb_signal WHERE status='open' AND space IN (${marks(spaces.length)}) ORDER BY id`, spaces),
       stale: await c.db.all("SELECT id, reason, stale_why FROM akb_changeset WHERE status='stale' AND author_id=?", [actor.id]),
     }));
-    for (const { entry: e, period: { rev, to } } of v.each(actor, spaces, now)) {
-      const id = cite(e.space, e.key, rev.rev), kind = v.schema.kind(e.kind);
-      if (v.isStale(kind, rev, now)) stale.push(id);
+    for (const { entry: e, period: { rev, to } } of v.attention(actor, spaces, now)) {
+      const kind = v.schema.kind(e.kind), late = v.isStale(kind, rev, now), ends = to < soon && !kind.expiresDays, unseen = !rev.human && rev.audience === "public", old = rev.recorded_at < quarter && !db.cited.has(rev.id);
+      if (!(late || ends || unseen || old)) continue;
+      const id = cite(e.space, e.key, rev.rev);
+      if (late) stale.push(id);
       // Unless something follows it: a scheduled version, its successor, or the standing one under a temporary one.
-      if (to < soon && !kind.expiresDays && !v.resolve([e.space], e.key, to)) expiring.push({ citation: id, ends: to });
-      if (!rev.human && rev.audience === "public") unchecked.push(id);
-      if (rev.recorded_at < quarter && !db.cited.has(rev.id)) unused.push(id);
+      if (ends && !v.resolve([e.space], e.key, to)) expiring.push({ citation: id, ends: to });
+      if (unseen) unchecked.push(id);
+      if (old) unused.push(id);
     }
     const name = (e: Held) => { const p = v.inForce(e, now); return p && spaces.includes(e.space) && can.has(p.rev.audience) ? cite(e.space, e.key, p.rev.rev) : undefined; };
     return {

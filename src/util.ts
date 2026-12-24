@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { hash, randomBytes } from "node:crypto";
 
 /** Canonical JSON: sorted keys, undefined dropped, so equal content gives equal bytes. */
 export function canonical(v: unknown): string {
@@ -6,11 +6,16 @@ export function canonical(v: unknown): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
   const o = v as Record<string, unknown>;
-  return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
+  let out = "";
+  for (const k of Object.keys(o).sort()) if (o[k] !== undefined) out += `${out ? "," : ""}${JSON.stringify(k)}:${canonical(o[k])}`;
+  return `{${out}}`;
 }
-export const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+export const sha256 = (s: string) => hash("sha256", s, "hex");
 export const digest = (v: unknown) => `sha256:${sha256(canonical(v))}`;
-export const salt = () => randomBytes(16).toString("hex");
+// Asked for in bulk: one call to the system costs more than the bytes.
+let pool = Buffer.alloc(0), used = 0;
+const random = (n: number) => { if (used + n > pool.length) { pool = randomBytes(4096); used = 0; } return pool.subarray(used, used += n); };
+export const salt = () => random(16).toString("hex");
 
 /** A plain JSON copy that both databases store exactly as hashed: whole characters only, no NUL, nothing that touches a prototype. */
 export function tidy<T>(v: T): T {
@@ -26,7 +31,7 @@ export function tidy<T>(v: T): T {
 
 /** Time-ordered UUID (version 7). */
 export function uuidv7(ms: number): string {
-  const b = randomBytes(16);
+  const b = Buffer.from(random(16));
   b.writeUIntBE(ms, 0, 6);
   b[6] = (b[6]! & 0x0f) | 0x70;
   b[8] = (b[8]! & 0x3f) | 0x80;

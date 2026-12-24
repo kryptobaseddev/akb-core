@@ -25,7 +25,8 @@ await med("context", 40, (i) => kb.context(agent, { query: W[i % W.length] + " "
 await med("list_prefix", 20, (i) => kb.list(agent, { prefix: "fact." + W[i % W.length] }));
 await med("check", 100, (i) => kb.check(agent, { citations: [ops[i * 3]!.key + "@1"], reference: "m" }));
 await med("update", 100, (i) => kb.submit(owner, { ops: [{ op: "update", key: ops[i * 4]!.key, base: 1, set: { data: { value: -i } } }], reason: "u" }));
-t = performance.now(); await kb.worklist(agent); out.worklist = performance.now() - t;
+t = performance.now(); await kb.worklist(agent); out.worklist_first = performance.now() - t;
+{ const a: number[] = []; for (let i = 0; i < 20; i++) { await kb.submit(owner, { ops: [{ op: "update", key: ops[i * 4 + 800]!.key, base: 1, set: { data: { value: -i } } }], reason: "u" }); await kb.get(agent, ops[5]!.key); t = performance.now(); await kb.worklist(agent); a.push(performance.now() - t); } out.worklist_after_a_change = a.sort((x, y) => x - y)[10]!; }
 t = performance.now(); const bad = await kb.verifyIntegrity(); out.verify = performance.now() - t; if (bad.length) throw new Error("integrity");
 out.db_mb = statSync(db).size / 1e6; out.rss_mb = process.memoryUsage().rss / 1e6;
 await kb.close(); rmSync(dir, { recursive: true, force: true }); console.table(Object.fromEntries(Object.entries(out).map(([k, v]) => [k, Number(v.toFixed(3))])));
