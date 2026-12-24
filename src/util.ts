@@ -10,6 +10,9 @@ export function canonical(v: unknown): string {
   for (const k of Object.keys(o).sort()) if (o[k] !== undefined) out += `${out ? "," : ""}${JSON.stringify(k)}:${canonical(o[k])}`;
   return `{${out}}`;
 }
+/** `canonical` of a revision, written out: its own fields never change, so only the data needs sorting. */
+export const revisionText = (r: { entry: string; rev: number; title: string; audience: string; tags: string[]; pinned: boolean; layer: number; from: string; to: string; data: unknown }) =>
+  `{"audience":${JSON.stringify(r.audience)},"data":${canonical(r.data)},"entry":${JSON.stringify(r.entry)},"from":${JSON.stringify(r.from)},"layer":${r.layer},"pinned":${r.pinned},"rev":${r.rev},"tags":${JSON.stringify(r.tags)},"title":${JSON.stringify(r.title)},"to":${JSON.stringify(r.to)}}`;
 export const sha256 = (s: string) => hash("sha256", s, "hex");
 export const digest = (v: unknown) => `sha256:${sha256(canonical(v))}`;
 // Asked for in bulk: one call to the system costs more than the bytes.

@@ -129,9 +129,14 @@ export class Schema {
       // Re-declaring a core kind adds to it; it cannot replace or loosen it.
       defs[name] = core[name] ? this.#merge(name, core[name]!, def, bad) : def;
     }
-    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true, useDefaults: true });
-    ajv.addKeyword({ keyword: "x-akb-audience", schemaType: "string" });
-    ajv.addKeyword({ keyword: "x-akb-name", schemaType: "boolean" });
+    let made: Ajv2020 | undefined;
+    const ajv = () => {
+      if (made) return made;
+      made = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true, useDefaults: true });
+      made.addKeyword({ keyword: "x-akb-audience", schemaType: "string" });
+      made.addKeyword({ keyword: "x-akb-name", schemaType: "boolean" });
+      return made;
+    };
     const resolve = (name: string, trail: string[] = []): KindDef => {
       const d = defs[name] ?? bad(`unknown kind ${name}`);
       if (trail.includes(name)) bad(`kinds extend each other: ${[...trail, name].join(" > ")}`);
@@ -146,13 +151,15 @@ export class Schema {
       if (d.inline && !fields.value) bad(`${name}: an inline kind needs a value field`);
       for (const s of d.spaces ?? []) if (!this.spaces[s]) bad(`${name}: unknown space ${s}`);
       for (const f of Object.values(fields)) if (f["x-akb-audience"]) close(String(f["x-akb-audience"]));
-      let validate: ValidateFunction;
-      try { validate = ajv.compile({ type: "object", properties: fields, required: d.required ?? [], additionalProperties: false }); }
-      catch (e) { return bad(`${name}: ${(e as Error).message}`); }
+      let ready: ValidateFunction | undefined;
+      const compile = () => ready ??= ajv().compile({ type: "object", properties: fields, required: d.required ?? [], additionalProperties: false });
+      // The core's own kinds are known to be sound, so they are compiled when first written to.
+      if (input.kinds && Object.hasOwn(input.kinds, name) && JSON.stringify(input.kinds[name]) !== JSON.stringify(CORE.kinds?.[name])) try { compile(); } catch (e) { bad(`${name}: ${(e as Error).message}`); }
       this.kinds.set(name, {
         name, description: d.description ?? "", identity: d.identity ?? [], inline: d.inline ?? false, governed: d.governed ?? false,
         reviewDays: d.review_days ?? null, expiresDays: d.expires_days ?? null,
-        spaces: d.spaces ?? ["main", "market", "project"].filter((s) => this.spaces[s]), fields, required: d.required ?? [], validate,
+        spaces: d.spaces ?? ["main", "market", "project"].filter((s) => this.spaces[s]), fields, required: d.required ?? [],
+        get validate() { return compile(); },
       });
     }
     for (const r of this.policy) {

@@ -4,9 +4,9 @@ import { ddl, FORMAT, TABLE_NAMES } from "./ddl.ts";
 import { Kernel, topicOf, versionIn } from "./kernel.ts";
 import { Schema, type ActorKind, type CompiledKind, type Json, type OpName, type SchemaFile } from "./schema.ts";
 import type { Kinds as CoreKinds } from "./core-types.ts";
-import { AkbError, MAX_TIME, MIN_TIME, canonical, salt, sha256, tidy, toTime, uuidv7 } from "./util.ts";
+import { AkbError, MAX_TIME, MIN_TIME, canonical, revisionText, salt, sha256, tidy, toTime, uuidv7 } from "./util.ts";
 import { z } from "zod";
-import { ALIKE, ENDING_DAYS, LATEST, REF, UNUSED_DAYS, count, Snapshot, View, addDays, around, cite, claimOf, identityOf, loadEntries, mapStrings, marks, pack, refsIn, snippet, strings, type Found, type Held } from "./view.ts";
+import { ALIKE, ENDING_DAYS, LATEST, REF, UNUSED_DAYS, chunks, count, Snapshot, View, addDays, around, cite, claimOf, identityOf, loadEntries, mapStrings, marks, pack, refsIn, snippet, strings, type Found, type Held } from "./view.ts";
 
 /** Who is calling. The host builds this from a login or key; it is never read from a tool argument. */
 export type Actor = {
@@ -107,13 +107,15 @@ const stateHash = (e: Row, successor: string | null, secret: string, pubs: Row[]
 const holds = (live: Row[], [from, to]: [string, string]) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
 const hidden = () => new AkbError("DENIED", "this change clashes with something outside your access; ask someone who can see it");
 
+/** Where a check that found nothing wrong got to. */
+type Proof = { seq: number; hash: string; others: number };
 const KEY = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
 /** Lists of what an agent may do about a lookalike come from `competing` in the schema. */
 type Alike = { op: Row; hits: Lookalike[]; undeclared: Lookalike[] };
 
 export class Akb<K extends KindMap = CoreKinds> {
   #driver: Driver; #schema!: Schema; #clock: () => Date; #opts: OpenOptions;
-  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0;
+  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #proven: Proof | undefined;
   private constructor(driver: Driver, opts: OpenOptions) { this.#driver = driver; this.#opts = opts; this.#clock = opts.clock ?? (() => new Date()); }
 
   static async open<K extends KindMap = CoreKinds>(driver: Driver, opts: OpenOptions = {}): Promise<Akb<K>> {
@@ -198,9 +200,9 @@ export class Akb<K extends KindMap = CoreKinds> {
     this.#loading = mine;
     return mine.done;
   }
-  /** Brings the copy up to date inside a transaction. */
-  async #sync(db: Sql): Promise<Snapshot> {
-    const version = this.#driver.version?.() ?? 0, checked = Date.now();
+  /** Brings the copy up to date inside a transaction. What a write sees is not committed yet, so then readers must look again. */
+  async #sync(db: Sql, writing = false): Promise<Snapshot> {
+    const version = writing ? NaN : this.#driver.version?.() ?? 0, checked = writing ? 0 : Date.now();
     let s = this.#snap;
     if (!s || s.kernel.dead || s.worn || !(await s.follow(db))) {
       this.#schema = await this.#loadSchema(db);
@@ -450,7 +452,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       }
     }
     if (!fresh.length) return [];
-    const snap = await this.#sync(c.db), out: Alike[] = [], spaces = new Map<string, number>(), kinds = [...c.schema.kinds.keys()];
+    const snap = await this.#sync(c.db, true), out: Alike[] = [], spaces = new Map<string, number>(), kinds = [...c.schema.kinds.keys()];
     // An entry this same change set ends is not a competitor.
     const settled = new Set(ops.flatMap((o) => o.op === "supersede" ? o.replaces.map((r) => `${r.space ?? "main"}/${r.key}`) : o.op === "retire" && !o.from ? [`${o.space ?? "main"}/${o.key}`] : []));
     const batch = actor.kind === "agent" && fresh.length > 1 ? new Kernel() : undefined;
@@ -512,12 +514,15 @@ export class Akb<K extends KindMap = CoreKinds> {
   }
   /** The keys that lead to these entries: their own, and those of everything they replaced. */
   async #names(c: Ctx, ids: string[]): Promise<string[]> {
-    const keys = new Set<string>(), seen = new Set<string>(), todo = [...ids];
-    for (let id = todo.pop(); id; id = todo.pop()) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      keys.add((await c.db.all("SELECT key FROM akb_entry WHERE id=?", [id]))[0]!.key);
-      todo.push(...(await c.db.all("SELECT entry_id FROM akb_successor WHERE successor_id=? AND retired_seq IS NULL", [id])).map((r) => r.entry_id as string));
+    const keys = new Set<string>(), seen = new Set<string>();
+    for (let todo = [...new Set(ids)]; todo.length;) {
+      const before = new Set<string>();
+      for (const id of todo) seen.add(id);
+      for (const part of chunks(todo)) {
+        for (const r of await c.db.all(`SELECT key FROM akb_entry WHERE id IN (${marks(part.length)})`, part)) keys.add(r.key);
+        for (const r of await c.db.all(`SELECT entry_id FROM akb_successor WHERE successor_id IN (${marks(part.length)}) AND retired_seq IS NULL`, part)) if (!seen.has(r.entry_id)) before.add(r.entry_id);
+      }
+      todo = [...before];
     }
     return [...keys];
   }
@@ -732,7 +737,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       const id = uuidv7(Date.parse(c.now)), s = salt();
       const identity = identityOf(kind, e.key, data), from = f.pieces[0]![0], to = f.pieces.at(-1)![1];
       const row = { entry: e.id, rev, title: f.title, audience: f.audience, tags: [...new Set(f.tags)].sort(), pinned: f.pinned, layer: f.layer, from, to, data };
-      const hash = sha256(s + canonical(row));
+      const hash = sha256(s + revisionText(row));
       await c.db.all(`INSERT INTO akb_revision (id,entry_id,rev,title,audience,tags,pinned,layer,valid_from,valid_to,data,schema_digest,changeset_id,author_id,trust,recorded_at,salt,hash) VALUES (${marks(18)})`,
         [id, e.id, rev, f.title, f.audience, JSON.stringify(row.tags), f.pinned ? 1 : 0, f.layer, from, to, JSON.stringify(data), c.schema.digest, cs.id, cs.author_id, trust, c.now, s, hash]);
       if (identity !== null) await c.db.all("INSERT INTO akb_identity (revision_id,identity) VALUES (?,?)", [id, identity]);
@@ -793,10 +798,12 @@ export class Akb<K extends KindMap = CoreKinds> {
   }
   /** A hash of where each entry stands, for the log: its name, its successor and what is published when. */
   async #states(c: Ctx, ids: string[]): Promise<Record<string, string>> {
-    const out: Record<string, string> = {};
-    for (const id of ids) {
-      const [e] = await c.db.all("SELECT e.*, (SELECT salt FROM akb_revision WHERE entry_id=e.id AND rev=1) AS salt, (SELECT successor_id FROM akb_successor WHERE entry_id=e.id AND retired_seq IS NULL) AS successor FROM akb_entry e WHERE id=?", [id]);
-      out[id] = stateHash(e!, e!.successor, e!.salt, await c.db.all("SELECT revision_id, layer, valid_from, valid_to FROM akb_publication WHERE entry_id=? AND retired_seq IS NULL", [id]));
+    const out: Record<string, string> = {}, pubs = new Map<string, Row[]>(ids.map((id) => [id, []]));
+    for (const part of chunks(ids)) {
+      const list = marks(part.length);
+      for (const p of await c.db.all(`SELECT entry_id, revision_id, layer, valid_from, valid_to FROM akb_publication WHERE entry_id IN (${list}) AND retired_seq IS NULL`, part)) pubs.get(p.entry_id)!.push(p);
+      for (const e of await c.db.all(`SELECT e.*, (SELECT salt FROM akb_revision WHERE entry_id=e.id AND rev=1) AS salt, (SELECT successor_id FROM akb_successor WHERE entry_id=e.id AND retired_seq IS NULL) AS successor FROM akb_entry e WHERE id IN (${list})`, part))
+        out[e.id] = stateHash(e, e.successor, e.salt, pubs.get(e.id)!);
     }
     return out;
   }
@@ -818,11 +825,19 @@ export class Akb<K extends KindMap = CoreKinds> {
     }
   }
 
+  /** Which of these entries share an identity or a topic with another while both are in force. One question for all of them, since the answer is nearly always none. */
+  async #doubled(c: Ctx, ids: string[]): Promise<Row[]> {
+    const meet = `o.id<>e.id AND o.space=e.space AND p.retired_seq IS NULL AND q.retired_seq IS NULL AND p.valid_to>? AND q.valid_to>? AND q.valid_from<p.valid_to AND p.valid_from<q.valid_to`, args = [...ids, c.now, c.now], list = marks(ids.length), found = new Map<string, Row>();
+    for (const q of [
+      `SELECT e.* FROM akb_publication p CROSS JOIN akb_identity i CROSS JOIN akb_identity j CROSS JOIN akb_publication q CROSS JOIN akb_entry e CROSS JOIN akb_entry o WHERE p.entry_id IN (${list}) AND i.revision_id=p.revision_id AND j.identity=i.identity AND j.revision_id<>i.revision_id AND q.revision_id=j.revision_id AND e.id=p.entry_id AND o.id=q.entry_id AND ${meet}`,
+      `SELECT e.* FROM akb_entry e CROSS JOIN akb_entry o CROSS JOIN akb_publication q CROSS JOIN akb_publication p WHERE e.id IN (${list}) AND o.topic=e.topic AND q.entry_id=o.id AND p.entry_id=e.id AND ${meet}`,
+    ]) for (const e of await c.db.all(q, args)) found.set(e.id, e);
+    return ids.flatMap((id) => { const e = found.get(id); found.delete(id); return e ? [e] : []; });
+  }
   /** The checks that make the whole trustworthy, run after every change and before it commits. */
   async #consistent(c: Ctx, touched: Set<string>, see: See) {
-    const ids = [...touched];
-    const entries: Row[] = [];
-    for (const id of ids) entries.push(...await c.db.all("SELECT * FROM akb_entry WHERE id=?", [id]));
+    const ids = [...touched], entries: Row[] = [];
+    for (const part of chunks(ids)) entries.push(...await this.#doubled(c, part));
     // 1. No two entries say the same thing, or hold one topic under two spellings of its key.
     const later = (a: string) => a > c.now ? a : c.now;
     for (const e of entries) for (const p of await c.db.all("SELECT i.identity, p.valid_from, p.valid_to FROM akb_publication p LEFT JOIN akb_identity i ON i.revision_id=p.revision_id WHERE p.entry_id=? AND p.retired_seq IS NULL AND p.valid_to>?", [e.id, c.now])) {
@@ -837,11 +852,14 @@ export class Akb<K extends KindMap = CoreKinds> {
     // 2. Every embedded fact exists for as long as it is used, and its reader may see it.
     // A fact that replaced another also answers to the old name.
     const keys = await this.#names(c, ids);
-    const users = new Map<string, Row>();
+    const users = new Map<string, Row>(), used = new Set<string>(), order = new Map(ids.map((id, i) => [id, i]));
     const take = (rows: Row[]) => rows.forEach((r) => users.set(r.pid, r));
-    const q = "SELECT p.id AS pid, p.valid_from, p.valid_to, p.revision_id, e.space, e.key, r.audience FROM akb_publication p JOIN akb_entry e ON e.id=p.entry_id JOIN akb_revision r ON r.id=p.revision_id WHERE p.retired_seq IS NULL AND p.valid_to>?";
-    for (const id of ids) take(await c.db.all(`${q} AND p.entry_id=?`, [c.now, id]));
-    for (const key of keys) if ((await c.db.all("SELECT 1 FROM akb_reference WHERE key=? LIMIT 1", [key])).length) take(await c.db.all(`${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?)`, [c.now, key]));
+    const q = "SELECT p.id AS pid, p.entry_id, p.valid_from, p.valid_to, p.revision_id, e.space, e.key, r.audience FROM akb_publication p JOIN akb_entry e ON e.id=p.entry_id JOIN akb_revision r ON r.id=p.revision_id WHERE p.retired_seq IS NULL AND p.valid_to>?";
+    const own: Row[] = [];
+    for (const part of chunks(ids)) own.push(...await c.db.all(`${q} AND p.entry_id IN (${marks(part.length)}) AND EXISTS (SELECT 1 FROM akb_reference f WHERE f.revision_id=p.revision_id)`, [c.now, ...part]));
+    take(own.sort((a, b) => order.get(a.entry_id)! - order.get(b.entry_id)!));
+    for (const part of chunks(keys)) for (const r of await c.db.all(`SELECT DISTINCT key FROM akb_reference WHERE key IN (${marks(part.length)})`, part)) used.add(r.key);
+    for (const key of keys) if (used.has(key)) take(await c.db.all(`${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?)`, [c.now, key]));
     for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=?", [u.revision_id])) {
       const start = u.valid_from > c.now ? u.valid_from : c.now, spaces = u.space === "main" ? ["main"] : [u.space, "main"];
       const points = new Set<string>([start]);
@@ -1047,17 +1065,42 @@ export class Akb<K extends KindMap = CoreKinds> {
     };
   }
   /** Recompute every hash. An empty list means history is intact. */
-  async verifyIntegrity(): Promise<string[]> { return this.#read((c) => this.#integrity(c.db)); }
-  async #integrity(db: Sql): Promise<string[]> {
+  async verifyIntegrity(): Promise<string[]> { return this.#read((c) => this.#prove(c.db)); }
+  /**
+   * The same answer for the price of what changed since the last check here that found nothing wrong. The database must be able
+   * to say that only this connection has written since. If it cannot, as on Postgres, or if someone else has, everything is checked.
+   * Neither sees damage to the file that the database has not read again: a full check in a new process does.
+   */
+  async verifyChanges(): Promise<string[]> { return this.#read((c) => this.#prove(c.db, this.#proven?.others === this.#driver.others?.() ? this.#proven : undefined)); }
+  async #prove(db: Sql, since?: Proof): Promise<string[]> {
+    const others = this.#driver.others?.(), [last] = await db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+    this.#proven = undefined;
+    // The change it all rests on has to be there still.
+    if (since && since.seq && (await db.all("SELECT hash FROM akb_event WHERE seq=?", [since.seq]))[0]?.hash !== since.hash) since = undefined;
+    const bad = await this.#integrity(db, since);
+    if (!bad.length && others !== undefined) this.#proven = { seq: last?.seq ?? 0, hash: last?.hash ?? "", others };
+    return bad;
+  }
+  async #integrity(db: Sql, since?: Proof): Promise<string[]> {
     const bad = new Set<string>(), known = new Set<string>(), erased = new Set<string>(), rules = new Set<string>(), verified = new Set<string>(), content = new Map<string, string>();
     const group = (rows: Row[]) => { const m = new Map<string, Row[]>(); for (const r of rows) { const l = m.get(r.entry_id); if (l) l.push(r); else m.set(r.entry_id, [r]); } return m; };
-    const events = await db.all("SELECT * FROM akb_event ORDER BY seq"), entries = await db.all("SELECT * FROM akb_entry"), revisions = await db.all("SELECT * FROM akb_revision");
-    const pubs = group(await db.all("SELECT * FROM akb_publication")), after = group(await db.all("SELECT * FROM akb_successor")), first = new Map(revisions.filter((r) => r.rev === 1).map((r) => [r.entry_id as string, r.salt as string])), byId = new Map(entries.map((e) => [e.id as string, e]));
-    const said = events.map((e) => JSON.parse(e.details));
+    const events = since ? await db.all("SELECT * FROM akb_event WHERE seq>? ORDER BY seq", [since.seq]) : await db.all("SELECT * FROM akb_event ORDER BY seq"), said = events.map((e) => JSON.parse(e.details));
+    // Every change names the entries it touched, so those are all that can differ.
+    const near = since && [...new Set(said.flatMap((d) => [...d.entries ?? [], ...Object.keys(d.states ?? {})] as string[]))];
+    const rows = async (what: string, by: string) => { if (!near) return db.all(`SELECT ${what}`); const out: Row[] = []; for (const part of chunks(near)) out.push(...await db.all(`SELECT ${what} WHERE ${by} IN (${marks(part.length)})`, part)); return out; };
+    const entries = await rows("id, space, key, kind, managed_by FROM akb_entry", "id"), revisions = await rows("id, entry_id, rev, title, audience, tags, pinned, layer, valid_from, valid_to, data, salt, hash, erased_at, changeset_id FROM akb_revision", "entry_id"), made = new Set(events.map((e) => e.object_id as string));
+    const pubs = group(await rows("entry_id, revision_id, layer, valid_from, valid_to, published_seq, retired_seq FROM akb_publication", "entry_id")), after = group(await rows("* FROM akb_successor", "entry_id")), first = new Map(revisions.filter((r) => r.rev === 1).map((r) => [r.entry_id as string, r.salt as string])), byId = new Map(entries.map((e) => [e.id as string, e]));
     for (const [i, e] of events.entries()) if (e.action === "space.erased") for (const id of said[i].entries ?? []) erased.add(id);
-    const standing = (id: string, s: number) => { const at = (r: Row) => r.published_seq <= s && (r.retired_seq === null || r.retired_seq > s); return stateHash(byId.get(id)!, (after.get(id) ?? []).find(at)?.successor_id ?? null, first.get(id) ?? "", (pubs.get(id) ?? []).filter(at)); };
+    // An entry nobody touched after change `s` still stands as it did then, and is hashed once.
+    const now = new Map<string, { hash: string; from: number }>();
+    const standing = (id: string, s: number) => {
+      let n = now.get(id);
+      if (!n) { let from = 0; for (const r of [...pubs.get(id) ?? [], ...after.get(id) ?? []]) from = Math.max(from, r.published_seq, r.retired_seq ?? 0); now.set(id, n = { hash: stood(id, LATEST), from }); }
+      return s >= n.from ? n.hash : stood(id, s);
+    };
+    const stood = (id: string, s: number) => { const at = (r: Row) => r.published_seq <= s && (r.retired_seq === null || r.retired_seq > s); return stateHash(byId.get(id)!, (after.get(id) ?? []).find(at)?.successor_id ?? null, first.get(id) ?? "", (pubs.get(id) ?? []).filter(at)); };
     const last = new Map<string, string>();
-    let prev = "", older = false;
+    let prev = since?.hash ?? "", older = false;
     for (const [i, e] of events.entries()) {
       const hash = sha256(prev + canonical({ seq: e.seq, at: e.at, actor: e.actor_id, kind: e.actor_kind, action: e.action, object: e.object_id, details: e.details })), d = said[i];
       if (e.prev_hash !== prev || e.hash !== hash) bad.add(`event ${e.seq}`);
@@ -1074,15 +1117,17 @@ export class Akb<K extends KindMap = CoreKinds> {
       }
     }
     for (const r of revisions) {
-      const hash = sha256(r.salt + canonical({ entry: r.entry_id, rev: r.rev, title: r.title, audience: r.audience, tags: JSON.parse(r.tags), pinned: r.pinned === 1, layer: r.layer, from: r.valid_from, to: r.valid_to, data: JSON.parse(r.data) }));
+      const hash = sha256(r.salt + revisionText({ entry: r.entry_id, rev: r.rev, title: r.title, audience: r.audience, tags: r.tags === "[]" ? [] : JSON.parse(r.tags), pinned: r.pinned === 1, layer: r.layer, from: r.valid_from, to: r.valid_to, data: JSON.parse(r.data) }));
       const intact = r.erased_at ? erased.has(r.entry_id) && r.data === "{}" && r.title === "[erased]" : hash === r.hash;
-      if (!intact || !known.has(r.hash)) bad.add(`revision ${r.id}`);
+      // What was there at the last check was in the log then.
+      if (!intact || !(known.has(r.hash) || (since && !made.has(r.changeset_id)))) bad.add(`revision ${r.id}`);
     }
     for (const e of entries) if (!erased.has(e.id) && (last.has(e.id) ? standing(e.id, LATEST) !== last.get(e.id) : !older)) bad.add(`entry ${e.id}`);
     if (!older) {
-      if (rules.size) for (const s of await db.all("SELECT seq, body FROM akb_schema")) if (!rules.has(sha256(s.body))) bad.add(`schema ${s.seq}`);
-      for (const v of await db.all("SELECT * FROM akb_verification")) if (!verified.has(`${v.seq} ${v.revision_id} ${v.by_kind}`)) bad.add(`verification of ${v.revision_id}`);
+      if (rules.size) for (const s of await db.all(`SELECT seq, body FROM akb_schema${since ? " ORDER BY seq DESC LIMIT 1" : ""}`)) if (!rules.has(sha256(s.body))) bad.add(`schema ${s.seq}`);
+      for (const v of await db.all("SELECT * FROM akb_verification WHERE seq>?", [since?.seq ?? 0])) if (!verified.has(`${v.seq} ${v.revision_id} ${v.by_kind}`)) bad.add(`verification of ${v.revision_id}`);
       for (const cs of await db.all("SELECT * FROM akb_changeset WHERE status='pending'")) {
+        if (since && !made.has(cs.id)) continue;
         const s = JSON.parse(cs.options).salt;
         if (content.get(cs.id) !== contentHash(s ?? "", { ops: JSON.parse(cs.ops), reason: cs.reason, evidence: JSON.parse(cs.evidence) })) bad.add(`change set ${cs.id}`);
       }

@@ -81,6 +81,8 @@ pub struct Index {
     /// and the names added since they were last worked out.
     pairs: Vec<(u32, u32, f32)>,
     unpaired: Vec<u32>,
+    /// Names not looked at yet.
+    waiting: Vec<(u32, u32, String)>,
     // Reused between searches.
     scores: Vec<f32>,
     touched: Vec<u32>,
@@ -171,26 +173,36 @@ impl Index {
         for &(t, weight) in &found {
             self.terms[t as usize].postings.push(Posting { doc, weight });
         }
-        if claim.is_some() {
-            self.unpaired.push(doc);
+        if let Some((kind, text)) = claim {
+            self.waiting.push((doc, kind, text.to_string()));
         }
-        let claim = claim.map(|(kind, text)| {
-            let terms = self.claim_terms(text);
+        self.gists.push(Gist::default());
+        self.docs.push(Some(Doc { audience, space, length, terms: found.into_iter().map(|x| x.0).collect(), claim: None, vector: None }));
+        self.count += 1;
+        let size = self.sizes.entry((audience, space)).or_default();
+        size.0 += 1;
+        size.1 += f64::from(length);
+        doc
+    }
+    /// Only comparing names needs them split and listed, so a program that just reads never pays for it.
+    fn settle(&mut self) {
+        for (doc, kind, text) in std::mem::take(&mut self.waiting) {
+            if self.docs[doc as usize].is_none() {
+                continue;
+            }
+            let terms = self.claim_terms(&text);
             for &t in &terms {
                 self.terms[t as usize].named += 1;
             }
             for &t in telling(&terms, LOOSEST) {
                 self.terms[t as usize].claims.push(doc);
             }
-            Claim { kind, terms }
-        });
-        self.gists.push(claim.as_ref().map_or(Gist::default(), |c| Gist { bits: bits(&c.terms), words: c.terms.len() as u32, kind: c.kind, space }));
-        self.docs.push(Some(Doc { audience, space, length, terms: found.into_iter().map(|x| x.0).collect(), claim, vector: None }));
-        self.count += 1;
-        let size = self.sizes.entry((audience, space)).or_default();
-        size.0 += 1;
-        size.1 += f64::from(length);
-        doc
+            self.unpaired.push(doc);
+            if let Some(d) = &mut self.docs[doc as usize] {
+                self.gists[doc as usize] = Gist { bits: bits(&terms), words: terms.len() as u32, kind, space: d.space };
+                d.claim = Some(Claim { kind, terms });
+            }
+        }
     }
     fn claim_terms(&mut self, text: &str) -> Vec<u32> {
         let mut terms = Vec::new();
@@ -357,6 +369,7 @@ impl Index {
 
     /// Entries of the same kind and space whose name covers the same ground as `text`.
     pub fn lookalikes(&mut self, space: u32, kind: u32, text: &str, threshold: f32) -> Vec<Hit> {
+        self.settle();
         // A question leaves nothing behind: words not seen before get numbers past the end of the list.
         let mut unseen: HashMap<String, usize> = HashMap::new();
         let mut terms = Vec::new();
@@ -434,6 +447,7 @@ impl Index {
     /// Only names added since the last call are compared, so this costs as much as the change.
     /// Pairs as close as the last one asked for all come along, so the caller can order ties by name.
     pub fn competing(&mut self, threshold: f32, limit: usize) -> Vec<(u32, u32, f32)> {
+        self.settle();
         let docs = &self.docs;
         self.pairs.retain(|&(a, b, _)| docs[a as usize].is_some() && docs[b as usize].is_some());
         let fresh = std::mem::take(&mut self.unpaired);
@@ -580,6 +594,7 @@ mod tests {
             x.add(0, 0, "", "", Some((0, &name.join(" "))));
             names.push(name.join(" "));
         }
+        x.settle();
         for threshold in [0.5, 0.75] {
             for n in &names {
                 let terms = x.claim_terms(n);

@@ -175,7 +175,7 @@ Every change is a change set: one or more operations with a reason and evidence,
 2. **Policy.** The first matching rule says publish now, wait for reviewers, or refuse. The strictest answer across the set wins, and a stricter `approval` also applies to changes already waiting. Every version a change replaces or hides must meet the rule for that version, scheduled and temporary ones included. A fact that a policy or decision embeds is judged as part of it.
 3. **Rehearsal.** A change that needs review is fully tried and rolled back first, so a broken one fails for its author and not the reviewer.
 4. **Consistency.** Before anything commits: fields are valid, no name carries a version, no duplicate exists, every embedded fact has a value for the whole period, and nothing leaks to a wider audience.
-5. **Publish.** The versions, search index and log entry commit in one transaction.
+5. **Publish.** The versions, search index and log entry commit in one transaction. Changes that wait for each other share a commit, each in a savepoint of its own: one that fails takes nothing else down, and none is reported done before the commit that holds it.
 
 ### How many people must agree
 
@@ -228,7 +228,7 @@ await kb.get(actor, "returns.window", { at: "2026-12-10", known: 412 });   // as
 - **An edit without dates changes what applies now.** It leaves scheduled versions alone. `correct` changes every period the wrong text covered.
 - **Undo is exact.** `undo` puts back what one change set replaced. If changing that entry needs approval, so does going back: submit the earlier text as a change. `undoRun` reverses a whole night’s agent work, newest first, and reports anything it skipped because later work depends on it.
 - **History cannot be edited.** Database triggers refuse updates and deletes on versions and the log.
-- **Tampering shows.** Each log row includes the hash of the row before it, and `akb verify` recomputes them all, along with each entry's name, dates and successor. A restored copy that fails is refused. Someone who controls the file could rebuild the whole chain, so keep the latest hash somewhere else if that matters.
+- **Tampering shows.** Each log row includes the hash of the row before it, and `akb verify` recomputes them all, along with each entry's name, dates and successor. A running program can call `verifyChanges` instead: it starts from the last check that found nothing wrong and looks only at entries changed since. That is sound only while nobody else writes, so if another connection has, or on Postgres, where the database cannot tell, it checks everything. Damage on disk that the database has not read again shows only in a new process. A restored copy that fails is refused. Someone who controls the file could rebuild the whole chain, so keep the latest hash somewhere else if that matters.
 
 ### Erasing personal memory
 
@@ -341,6 +341,8 @@ Every rule runs on Node's SQLite, better-sqlite3, Postgres compiled to WebAssemb
 - A test for each way around the rules that an outside review of this version found.
 - 140 random edits, dated changes and undos, after which every past state reads back exactly.
 - 60 random changes at random dates, after which the worklist equals a plain look at every entry.
+- 40 writers at once, with twins, broken references and proposals among them, sharing commits. A commit that fails leaves nothing behind, in memory either.
+- An entry, a date and the log edited behind the library's back. The quick check finds what the full one finds.
 - 250 random changes, after which the copy in memory equals one loaded fresh.
 - Three processes updating one SQLite file at once, with no lost change.
 - Reads during writes, where no reader sees half a change.
@@ -351,6 +353,7 @@ The README has timings. `AGENTS.md` lists what to build next.
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
+- A new process loads everything before its first search: about 0.3 s for 20,000 entries.
 - The current state must fit in memory. 20,000 entries took about 370 MB in all, Node included.
 - Search covers current and scheduled entries. Past versions are read by key.
 - Search does not look inside embedded fact values, so "30 days" may miss an answer that says `{{returns.window}}`.

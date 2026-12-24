@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { chmodSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { Akb, AkbError, Schema, akbTools, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
+import Database from "better-sqlite3";
+import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 
 const all = ["main", "user:*", "agent:*", "project:*", "market:*"];
@@ -423,8 +424,26 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
       const cites = (f: (e: any) => boolean) => all.filter(f).map((e) => e.citation).sort();
       assert.deepEqual([...list.overdue_review].sort(), cites((e) => e.stale)); assert.deepEqual([...list.public_but_not_human_checked].sort(), cites((e) => e.trust === "machine" && e.audience === "public"));
       const ends = list.ending_within_30_days.map((x) => x.citation); for (const c of ends) assert.ok(all.some((e) => e.citation === c && e.valid.to && Date.parse(e.valid.to) - +now < 30 * day), c);
-      const fresh = await Akb.open<any>(d, { clock }); assert.deepEqual(await fresh.worklist(me), list);
+      const fresh = await Akb.open<any>(d, { clock }); assert.deepEqual(await fresh.worklist(me), list); assert.deepEqual(await kb.verifyChanges(), []);
     }
+    await d.close();
+  });
+
+  test("writes that share a commit stay separate changes", async () => {
+    const d = await make(), kb = await Akb.open<any>(d), names = [..."abcdefghijklmnopqrstuvwxyzabcdefghijkl"].map((c, i) => `${c}${i > 25 ? "z" : ""}.count`);
+    // Good ones, exact twins, broken references and proposals, all at once.
+    const all = await Promise.allSettled(names.flatMap((key, i) => [
+      as(kb, olivia)(fact(key, i)).then(async (r) => { assert.equal(await value(kb, olivia, key), i); return r; }),
+      ...(i % 5 ? [] : [as(kb, omar)(fact(key, i))]),
+      ...(i % 7 ? [] : [as(kb, olivia)({ op: "create", key: `ask.${key}`, kind: "qa", title: `ask ${key}`, data: { question: `What is ${key}?`, answer: "It is {{no.such}}." } } as Op)]),
+      ...(i % 9 ? [] : [as(kb, bot)(fact(`public.${key}`, i, { audience: "public" }))]),
+    ]));
+    for (const r of all) if (r.status === "rejected") assert.ok(r.reason instanceof AkbError && ["EXISTS", "BROKEN_REFERENCE", "COMPETING"].includes(r.reason.code), String(r.reason?.stack));
+    assert.equal(all.filter((r) => r.status === "rejected" && r.reason.code === "EXISTS").length, 8);
+    assert.equal(all.filter((r) => r.status === "rejected" && r.reason.code === "BROKEN_REFERENCE").length, 6);
+    assert.deepEqual((await kb.list(olivia, { limit: 100 })).map((e) => e.key), [...names].sort());
+    assert.deepEqual(await kb.verifyChanges(), []); assert.deepEqual(await kb.verifyIntegrity(), []);
+    const fresh = await Akb.open<any>(d); assert.deepEqual(await fresh.worklist(olivia), await kb.worklist(olivia)); assert.deepEqual(await fresh.search(olivia, "count", { limit: 50 }), await kb.search(olivia, "count", { limit: 50 }));
     await d.close();
   });
 
@@ -433,6 +452,48 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await as(both[0]!, olivia)(fact("a.b", 1)); assert.equal(await value(both[2]!, olivia, "a.b"), 1);
     await d.close();
   });
+});
+
+/** A better-sqlite3 connection whose next commit can be made to fail, as a full disk would. */
+const fragile = (path: string) => {
+  const raw = new Database(path), state = { fail: false };
+  return { raw, state, db: { name: raw.name, readonly: raw.readonly, close: () => raw.close(), prepare: (q: string) => raw.prepare(q), get inTransaction() { return raw.inTransaction; }, exec: (q: string) => { if (q === "COMMIT" && state.fail) { state.fail = false; throw new Error("disk full"); } return raw.exec(q); } } };
+};
+test("a commit that fails takes back everything in it, also from memory", async () => {
+  const { db, state } = fragile(join(tmp(), "kb.db")), kb = await Akb.open<any>(betterSqlite3(db as any)), put = (op: Op) => kb.submit(olivia, { reason: "r", ops: [op] });
+  await put(fact("a.b", 1)); await kb.list(olivia);
+  state.fail = true;
+  const lost = await Promise.allSettled([put(fact("lost.one", 1)), put(fact("lost.two", 2)), put(fact("lost.three", 3))]);
+  assert.deepEqual(lost.map((r) => r.status === "rejected" && r.reason.message), ["disk full", "disk full", "disk full"]);
+  // The next change gets the number the lost one had, so a number alone would not show the difference.
+  await put(fact("kept.one", 9));
+  assert.deepEqual((await kb.list(olivia)).map((e) => e.key), ["a.b", "kept.one"]); assert.equal((await kb.search(olivia, "lost")).length, 0);
+  await put(fact("lost.one", 4)); assert.equal(await value(kb, olivia, "lost.one"), 4);
+  assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+});
+
+test("the quick check finds what the full one finds, whoever wrote it", async () => {
+  const path = join(tmp(), "kb.db"), { db, raw } = fragile(path), kb = await Akb.open<any>(betterSqlite3(db as any)), put = (op: Op) => kb.submit(olivia, { reason: "r", ops: [op] });
+  const meddle = async (on: { exec(q: string): unknown }, table: string, sql: string, undo: string) => {
+    const guards = raw.prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?").all(table) as { name: string; sql: string }[];
+    for (const g of guards) on.exec(`DROP TRIGGER ${g.name}`);
+    on.exec(sql); const quick = (await kb.verifyChanges()).sort(), full = (await kb.verifyIntegrity()).sort();
+    assert.ok(quick.length, sql); assert.deepEqual(quick, full, sql);
+    on.exec(undo); for (const g of guards) on.exec(g.sql);
+    assert.deepEqual(await kb.verifyChanges(), [], undo);
+  };
+  await put(fact("old.count", 1)); await put(fact("other.count", 2)); assert.deepEqual(await kb.verifyChanges(), []);
+  const data = (key: string, v: number) => `UPDATE akb_revision SET data='{"value":${v}}' WHERE entry_id=(SELECT id FROM akb_entry WHERE key='${key}') AND rev=1`;
+  // Another program edits something old, the log, or when a version applies.
+  const { DatabaseSync } = await import("node:sqlite"), other = new DatabaseSync(path);
+  await meddle(other, "akb_revision", data("old.count", 7), data("old.count", 1));
+  await meddle(other, "akb_event", "UPDATE akb_event SET actor_id='mallory' WHERE seq=1", "UPDATE akb_event SET actor_id='olivia' WHERE seq=1");
+  await meddle(other, "akb_publication", "UPDATE akb_publication SET valid_from='2020-01-01T00:00:00.000Z' WHERE published_seq=1", "UPDATE akb_publication SET valid_from='0001-01-01T00:00:00.000Z' WHERE published_seq=1");
+  other.close(); assert.deepEqual(await kb.verifyChanges(), []);
+  // And on our own connection, an entry changed since the last check is checked in full.
+  await put(change("old.count", 1, { data: { value: 3 } }));
+  await meddle(raw, "akb_revision", data("old.count", 7), data("old.count", 1));
+  await kb.close();
 });
 
 test("two connections to one file in one process neither deadlock nor lose a write", async () => {

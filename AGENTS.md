@@ -41,7 +41,8 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 14. A change to the tables raises `FORMAT` in `src/ddl.ts`, and dumps from older formats still restore.
 
 15. `#reach` alone says which version an edit builds on and which it replaces. Policy, the read guard and publishing all use its answer.
-16. A refusal names an entry only if both the caller and the author may read it. Use `see`.
+16. Writes may share a commit. What a write reads is not committed yet, so readers never use a copy synced inside one without looking again, and a copy is trusted by the hash of its last change, not its number.
+17. A refusal names an entry only if both the caller and the author may read it. Use `see`.
 
 ## What to build next, in order
 Each item is done when its test exists and passes on both databases.

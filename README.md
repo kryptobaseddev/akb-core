@@ -16,7 +16,7 @@ It never calls a model or the network.
 Needs Node 22.18 or later. Until it is on npm, install the file attached to a [release](https://github.com/kryptobaseddev/akb-core/releases):
 
 ```bash
-npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.2.2/akb-core-0.2.2.tgz
+npm install https://github.com/kryptobaseddev/akb-core/releases/download/v0.3.0/akb-core-0.3.0.tgz
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
 
@@ -113,21 +113,29 @@ Sets install once and update when their content changes. Entries your project ed
 
 ## Speed
 
-20,000 entries on SQLite, Apple silicon, Node 26. Median times over several runs of each version on a busy machine. `npm run bench` repeats it.
+20,000 entries on SQLite, Apple silicon, Node 26. Both versions ran the same jobs in turn, five times each, on a busy machine; these are the medians.
 
-| Action | 0.1.0 | 0.2.2 |
-| --- | --- | --- |
-| Read one entry | 0.1 ms | 0.005 ms |
-| Search, common words | 121 ms | 0.62 ms |
-| Search, misspelled | 65 ms | 0.16 ms |
-| Build a prompt block | 232 ms | 0.3 ms |
-| Check a citation | 2.3 ms | 0.12 ms |
-| Worklist after a change | 431 ms | 6.5 ms |
-| Update an entry | 3.7 ms | 0.8 ms |
-| Load all 20,000 | 8.8 s | 4.1 s |
-| Recheck every hash | 145 ms | 310 ms |
+| Job | 0.1.0 | 0.3.0 | Times faster |
+| --- | --- | --- | --- |
+| List by prefix | 197 ms | 0.09 ms | 2,150 |
+| Prove history is intact after a change | 143 ms | 0.11 ms | 1,290 |
+| Build a prompt block | 174 ms | 0.27 ms | 650 |
+| Search, misspelled | 63 ms | 0.15 ms | 425 |
+| Worklist after a change | 438 ms | 1.2 ms | 375 |
+| Search, common words | 98 ms | 0.61 ms | 160 |
+| Read one entry | 0.09 ms | 0.005 ms | 19 |
+| Check a citation and record it | 2.1 ms | 0.18 ms | 12 |
+| Update an entry, 64 at once | 3.3 ms each | 0.52 ms each | 6 |
+| Update an entry, one by one | 3.0 ms | 0.50 ms | 6 |
+| Load all 20,000 | 6.5 s | 2.2 s | 3 |
+| Start a new process and answer | 233 ms | 306 ms | 0.8 |
+| Recheck all of history | 148 ms | 222 ms | 0.7 |
 
-Reads are 20 to 700 times faster. Writes are 2 to 5 times faster: each is still checked, logged and synced to disk before it returns. On this machine SQLite alone needs 0.05 ms to commit a single row. The recheck got slower because it now also covers names, dates and successors. The first worklist in a new process takes about 0.5 s, because it compares every entry with every other.
+Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres.
+
+Every write is still checked, logged and committed before it returns. Writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
+
+`npm run bench` times this version.
 
 ## Security
 

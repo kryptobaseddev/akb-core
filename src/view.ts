@@ -17,7 +17,12 @@ export const count = (n: number | undefined, normal: number, most: number) => Ma
 export const addDays = (iso: string, days: number) => new Date(Date.parse(iso) + days * 864e5).toISOString();
 /** Where an embedded fact is looked for: the entry's own space, then main. */
 export const around = (space: string) => space === "main" ? ["main"] : [space, "main"];
-const chunks = <T>(list: T[], n = 200) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
+/** Parts for an IN list. Filled up to a power of two by repeating the last, so few different statements are ever compiled. */
+export const chunks = <T>(list: T[], n = 256) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => {
+  const part = list.slice(i * n, i * n + n), size = 2 ** Math.ceil(Math.log2(part.length));
+  while (part.length < size) part.push(part.at(-1)!);
+  return part;
+});
 
 export type Rev = {
   id: string; rev: number; title: string; audience: string; tags: string[]; pinned: boolean; data: Json; refs: string[];
@@ -26,12 +31,12 @@ export type Rev = {
 export type Period = { rev: Rev; layer: number; from: string; to: string };
 /** An entry and every version of it in force or scheduled. */
 export type Held = { id: string; space: string; key: string; kind: string; managed_by: string | null; successor: string | null; last_rev: number; periods: Period[];
-  /** The first moment any of its versions could need a curator, in milliseconds. */ wake?: number };
+  /** The first moment any of its versions could need a curator, in milliseconds. Worked out when first asked. */ wake?: number };
 export type Found = { entry: Held; period: Period };
 
 /** Reads entries as they stood after change `seq`. */
 export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } | { spaces: string[] } | "all"): Promise<Held[]> {
-  if (typeof pick === "object" && "ids" in pick && pick.ids.length > 200) { const out = []; for (const ids of chunks(pick.ids)) out.push(...await loadEntries(db, seq, { ids })); return out; }
+  if (typeof pick === "object" && "ids" in pick && pick.ids.length > 256) { const out = []; for (const ids of chunks(pick.ids)) out.push(...await loadEntries(db, seq, { ids })); return out; }
   const args = pick === "all" ? [] : "ids" in pick ? pick.ids : pick.spaces;
   if (pick !== "all" && !args.length) return [];
   const only = pick === "all" ? "" : `AND e.${"ids" in pick ? "id" : "space"} IN (${marks(args.length)})`;
@@ -39,8 +44,8 @@ export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } 
   for (const e of await db.all(`SELECT e.*, (SELECT MAX(r.rev) FROM akb_revision r WHERE r.entry_id=e.id) AS last_rev, (SELECT s.successor_id FROM akb_successor s WHERE s.entry_id=e.id AND s.published_seq<=? AND (s.retired_seq IS NULL OR s.retired_seq>?)) AS successor FROM akb_entry e WHERE 1=1 ${only}`, [seq, seq, ...args])) {
     held.set(e.id, { id: e.id, space: e.space, key: e.key, kind: e.kind, managed_by: e.managed_by, last_rev: e.last_rev, periods: [], successor: e.successor });
   }
-  const live = `FROM akb_publication p JOIN akb_entry e ON e.id=p.entry_id JOIN akb_revision r ON r.id=p.revision_id`, now = "p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?)";
-  for (const p of await db.all(`SELECT p.entry_id, p.layer, p.valid_from, p.valid_to, r.id, r.rev, r.title, r.audience, r.tags, r.pinned, r.data, r.trust, r.recorded_at, r.author_id ${live} WHERE ${now} ${only} ORDER BY p.layer DESC, p.valid_from`, [seq, seq, ...args])) {
+  const theirs = pick === "all" ? "" : "ids" in pick ? `AND p.entry_id IN (${marks(args.length)})` : `AND p.entry_id IN (SELECT id FROM akb_entry WHERE space IN (${marks(args.length)}))`;
+  for (const p of await db.all(`SELECT p.entry_id, p.layer, p.valid_from, p.valid_to, r.id, r.rev, r.title, r.audience, r.tags, r.pinned, r.data, r.trust, r.recorded_at, r.author_id FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) ${theirs}`, [seq, seq, ...args])) {
     let rev = revs.get(p.id);
     if (!rev) {
       const data = JSON.parse(p.data) as Json;
@@ -48,10 +53,12 @@ export async function loadEntries(db: Sql, seq: number, pick: { ids: string[] } 
     }
     held.get(p.entry_id)!.periods.push({ rev, layer: p.layer, from: p.valid_from, to: p.valid_to });
   }
-  for (const v of await db.all(`SELECT DISTINCT v.seq, v.revision_id, v.by_kind, v.at FROM akb_verification v JOIN akb_publication p ON p.revision_id=v.revision_id JOIN akb_entry e ON e.id=p.entry_id WHERE v.seq<=? AND NOT EXISTS (SELECT 1 FROM akb_changeset c WHERE c.published_seq=v.seq AND c.undone_seq<=?) ${only} ORDER BY v.seq`, [seq, seq, ...args])) {
+  for (const v of await db.all(`SELECT DISTINCT v.seq, v.revision_id, v.by_kind, v.at FROM akb_verification v JOIN akb_publication p ON p.revision_id=v.revision_id WHERE v.seq<=? AND NOT EXISTS (SELECT 1 FROM akb_changeset c WHERE c.published_seq=v.seq AND c.undone_seq<=?) ${theirs} ORDER BY v.seq`, [seq, seq, ...args])) {
     const r = revs.get(v.revision_id);
     if (r) { r.verified_at = v.at; r.human ||= v.by_kind === "human"; }
   }
+  // Overrides first, then by date, which is the order they are looked through.
+  for (const e of held.values()) if (e.periods.length > 1) e.periods.sort((a, b) => b.layer - a.layer || (a.from < b.from ? -1 : 1));
   return [...held.values()];
 }
 
@@ -171,7 +178,7 @@ type Slot = { entry: string; rev: string; audience: string };
  * touched, so keeping up costs as much as the change and not as much as the knowledge base.
  */
 export class Snapshot extends View {
-  seq = 0; head = 0; version = NaN; checked = 0;
+  seq = 0; hash = ""; head = 0; version = NaN; checked = 0;
   kernel = new Kernel();
   #slots: (Slot | undefined)[] = [];
   #docs = new Map<string, number[]>();
@@ -188,7 +195,8 @@ export class Snapshot extends View {
   }
   static async load(db: Sql, schema: Schema, model?: string): Promise<Snapshot> {
     const s = new Snapshot(schema, model);
-    s.seq = (await db.all("SELECT COALESCE(MAX(seq),0) AS n FROM akb_event"))[0]!.n;
+    const [last] = await db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+    if (last) { s.seq = last.seq; s.hash = last.hash; }
     s.head = (await db.all("SELECT seq FROM akb_event WHERE action IN ('changeset.published','changeset.undone','space.erased') ORDER BY seq DESC LIMIT 1"))[0]?.seq ?? 0;
     s.#take(await loadEntries(db, LATEST, "all"), model ? await db.all("SELECT * FROM akb_vector WHERE model=?", [model]) : []);
     return s;
@@ -196,7 +204,10 @@ export class Snapshot extends View {
   /** Applies changes made since the last look, by this process or another. False means: load again from scratch. */
   async follow(db: Sql): Promise<boolean> {
     for (;;) {
-      const from = this.seq, events = await db.all("SELECT seq, action, details FROM akb_event WHERE seq>? ORDER BY seq", [from]);
+      const from = this.seq, events = await db.all("SELECT seq, action, details, hash FROM akb_event WHERE seq>=? ORDER BY seq", [from]);
+      if (this.seq !== from) continue;
+      // The change this copy stands on must still be there: a commit can fail, and a file can be swapped for a backup.
+      if (from && events.shift()?.hash !== this.hash) return false;
       if (!events.length) return true;
       if (events.some((e) => e.action === "schema.changed" || e.action === "space.erased")) return false;
       const ids = new Set<string>();
@@ -211,7 +222,7 @@ export class Snapshot extends View {
       // Another reader may have moved this copy forward while we waited for the database.
       if (this.seq !== from) continue;
       this.#take(held, vectors);
-      this.seq = events.at(-1)!.seq;
+      this.seq = events.at(-1)!.seq; this.hash = events.at(-1)!.hash;
       this.head = Math.max(this.head, head);
       return true;
     }
@@ -230,10 +241,6 @@ export class Snapshot extends View {
           slots.push({ entry: e.id, rev: r.id, audience: d.audience });
         }
       }
-      e.wake = Math.min(...e.periods.map(({ rev: r, to }) => Math.min(
-        !r.human && r.audience === "public" ? 0 : Infinity, Date.parse(r.recorded_at) + UNUSED_DAYS * 864e5,
-        kind.reviewDays === null ? Infinity : Date.parse(r.verified_at) + kind.reviewDays * 864e5,
-        to === MAX_TIME || kind.expiresDays ? Infinity : Date.parse(to) - ENDING_DAYS * 864e5)));
       this.put(e);
       if (e.periods.some((p) => p.rev.pinned)) this.pinned.add(e.id); else this.pinned.delete(e.id);
     }
@@ -310,11 +317,18 @@ export class Snapshot extends View {
     // Ties go by name, so two copies of one knowledge base always answer alike.
     return this.#pairs = [...best].sort(([p, x], [q, y]) => y.score - x.score || (p < q ? -1 : 1)).slice(0, 200).map((x) => x[1]);
   }
+  #wakes(e: Held): number {
+    const kind = this.schema.kind(e.kind);
+    return Math.min(...e.periods.map(({ rev: r, to }) => Math.min(
+      !r.human && r.audience === "public" ? 0 : Infinity, Date.parse(r.recorded_at) + UNUSED_DAYS * 864e5,
+      kind.reviewDays === null ? Infinity : Date.parse(r.verified_at) + kind.reviewDays * 864e5,
+      to === MAX_TIME || kind.expiresDays ? Infinity : Date.parse(to) - ENDING_DAYS * 864e5)));
+  }
   /** What this caller would read now and might need a curator, in the order `each` gives. Healthy entries cost one comparison. */
   attention(actor: Actor, spaces: string[], now: string): Found[] {
     const can = this.schema.readable(actor.audience), t = Date.parse(now), out: Found[] = [];
     for (const e of this.byId.values()) {
-      if (!(e.wake! <= t)) continue;
+      if (!((e.wake ??= this.#wakes(e)) <= t)) continue;
       const near = spaces.indexOf(e.space), period = near < 0 ? undefined : this.inForce(e, now);
       if (!period || !can.has(period.rev.audience)) continue;
       if (spaces.slice(0, near).some((s) => { const h = this.find(s, e.key); return h && this.inForce(h, now); })) continue;

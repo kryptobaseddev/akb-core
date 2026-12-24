@@ -21,6 +21,55 @@ export interface Driver {
   close(): Promise<void>;
   /** A number that changes whenever anyone commits, if the database can tell without a query. Lets reads skip the database. */
   version?(): number;
+  /** A number that changes only when someone else commits. */
+  others?(): number;
+}
+
+type Work = { fn: (s: Sql) => Promise<unknown>; done: (v: any) => void; fail: (e: unknown) => void };
+/**
+ * Writes that wait for each other share one commit, and with it one trip to the disk. Each runs in a savepoint, so one that fails
+ * takes nothing else down, and none is reported done before the commit that holds it.
+ */
+function together(run: (work: (s: Sql) => Promise<void>) => Promise<void>, alive: () => boolean) {
+  const queue: Work[] = [];
+  let busy = false;
+  const drain = async () => {
+    while (queue.length) {
+      const ok: [Work, unknown][] = [], bad: [Work, unknown][] = [];
+      let taken: Work[] = [];
+      try {
+        await run(async (s) => {
+          const start = Date.now();
+          taken = queue.splice(0, 64);
+          const alone = taken.length === 1;
+          for (const [i, w] of taken.entries()) {
+            // Nobody waits long for the ones behind them.
+            if (i && Date.now() - start > 20) { queue.unshift(...taken.splice(i)); break; }
+            if (alone) { ok.push([w, await w.fn(s)]); break; }
+            await s.all("SAVEPOINT akb_one");
+            try { ok.push([w, await w.fn(s)]); }
+            catch (e) {
+              // Some failures, such as a full disk, end the whole transaction.
+              if (!alive()) throw e;
+              await s.all("ROLLBACK TO SAVEPOINT akb_one");
+              bad.push([w, e]);
+            }
+            await s.all("RELEASE SAVEPOINT akb_one");
+          }
+        });
+        for (const [w, v] of ok) w.done(v);
+        for (const [w, e] of bad) w.fail(e);
+      } catch (e) {
+        // Never got its turn: the first in line hears why, and the next one tries again.
+        for (const w of taken.length ? taken : queue.splice(0, 1)) w.fail(e);
+      }
+    }
+    busy = false;
+  };
+  return <T>(fn: (s: Sql) => Promise<T>): Promise<T> => new Promise((done, fail) => {
+    queue.push({ fn, done, fail });
+    if (!busy) { busy = true; void drain(); }
+  });
 }
 
 /** One connection shared by async callers, so whole transactions take turns. */
@@ -99,9 +148,10 @@ function onSqlite(db: { path: string; readonly: boolean; exec(q: string): unknow
     try { const r = await fn(sql); db.exec("COMMIT"); commits += wrote; return r; }
     catch (e) { if (db.busy()) db.exec("ROLLBACK"); throw e; }
   });
+  const write = together((work) => writer(() => tx("BEGIN IMMEDIATE", work, 1)), db.busy);
   return {
     dialect: "sqlite", readonly: db.readonly,
-    write: async (fn) => { if (db.readonly) throw new AkbError("DENIED", "this copy is read-only"); return writer(() => tx("BEGIN IMMEDIATE", fn, 1)); },
+    write: async (fn) => { if (db.readonly) throw new AkbError("DENIED", "this copy is read-only"); return write(fn); },
     read: (fn) => tx("BEGIN", fn),
     scrub: async () => {
       const once = () => turn(async () => { try { return db.prepare("PRAGMA wal_checkpoint(TRUNCATE)")([])[0]?.busy === 0; } catch { return false; } });
@@ -111,6 +161,7 @@ function onSqlite(db: { path: string; readonly: boolean; exec(q: string): unknow
     close: () => turn(async () => { ready.clear(); db.close(); }),
     // SQLite counts commits by other connections; ours are counted here.
     version: () => others([])[0]!.data_version * 2 ** 32 + commits,
+    others: () => others([])[0]!.data_version,
   };
 }
 
@@ -135,7 +186,7 @@ export function postgres(pool: PgPool): Driver {
   };
   return {
     dialect: "postgres",
-    write: (fn) => tx("BEGIN", true, fn),
+    write: together((work) => tx("BEGIN", true, work), () => true),
     read: (fn) => tx("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", false, fn),
     close: () => pool.end(),
   };
