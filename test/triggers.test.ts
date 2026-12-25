@@ -106,6 +106,29 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("the words of a replaced entry find its successor, whatever the caller is doing", async () => {
+    const kb = await Akb.open(await make()), art = (key: string, title: string, more: object = {}) => ({ key, kind: "article" as const, title, data: { body: "x" }, ...more });
+    await kb.submit(olivia, { reason: "r", ops: [
+      { op: "create", ...art("queue.hosted", "Merge through the hosted queue") }, { op: "create", ...art("pay.old", "Bonus table for directors", { audience: "restricted" }) }, { op: "create", ...art("fax.line", "Fax line for suppliers") },
+      steps("registry.publish", [{ commands: ["npm publish"], errors: ["E403"] }], { title: "Publish to the registry" }),
+      ...["alpha", "bravo"].map((w) => ({ op: "create" as const, ...art(`note.${w}`, `Note ${w}`) })),
+    ] });
+    await kb.submit(olivia, { reason: "r", ops: [
+      { op: "supersede", replaces: [{ key: "queue.hosted", base: 1 }], ...art("landing.order", "Land finished work one by one") },
+      { op: "supersede", replaces: [{ key: "pay.old", base: 1 }], ...art("pay.public", "How pay works") }, { op: "retire", key: "fax.line", base: 1 } ] });
+    await kb.submit(olivia, { reason: "r", ops: [{ op: "supersede", replaces: [{ key: "landing.order", base: 1 }], ...art("landing.lead", "The lead lands everything") }] });
+    const stale = { task: "Publish the package to the registry", commands: ["npm publish"], errors: ["E403"] };
+    for (const s of [undefined, stale]) for (const q of ["Merge through the hosted queue", "land finished work one by one"]) {
+      const keys = (await kb.search(bot, q, { situation: s })).map((h) => h.key);
+      assert.equal(keys[0], "landing.lead", q); assert.equal(new Set(keys).size, keys.length); assert.ok(!keys.some((k) => ["queue.hosted", "landing.order"].includes(k)));
+    }
+    // Words the caller may not read lead nowhere, and neither do entries that were retired.
+    assert.deepEqual(await kb.search(bot, "bonus directors"), []); assert.equal((await kb.search(olivia, "bonus directors"))[0]!.key, "pay.public");
+    assert.deepEqual(await kb.search(bot, "fax suppliers"), []);
+    assert.deepEqual(await kb.search(bot, "hosted queue merge", { kind: "fact" }), []);
+    await kb.close();
+  });
+
   test("a lesson comes back when the agent does the same thing again", async () => {
     const kb = await Akb.open(await make()), use = async (tool: string, args: unknown) => await akbTools(kb, bot).find((t) => t.name === tool)!.execute(args) as any;
     assert.equal((await use("akb_remember", { memory: { when: "force pushing", do: "ask first", triggers: [{ commands: ["git push --force"] }] } })).ok, true);

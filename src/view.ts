@@ -186,6 +186,8 @@ const AROUND = 0.5, FITS = 0.5;
 const MOST_AROUND = 0.35;
 /** How much another wording of the question counts beside the question itself, and how deep each is searched so that weak agreement still adds up. */
 const ALSO = 0.4, DEEP = 200;
+/** How much a match with a replaced entry counts for its successor. Less than one, so what is said now wins a tie. */
+const HEIR = 0.8;
 type Slot = { entry: string; rev: string; audience: string; /** Set while its name still has to be given to the kernel. */ of?: Rev };
 /**
  * Everything in force or scheduled, in memory with its search index. The event log says which entries each change
@@ -311,11 +313,18 @@ export class Snapshot extends View {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, 8, 1000);
     const scope = { audiences: [...can].map((a) => this.#audienceIds.get(a)!), spaces: spaces.flatMap((s) => this.#spaceIds.get(s) ?? []) };
     const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
+    const heirs = new Map<string, { doc: number; by: number } | null>();
+    /** Only what may be shown, before anything is weighed: an old version must not set the scale. What was replaced speaks for its successor, so asking in the old words finds the new answer. */
+    const shown = (list: { doc: number; score: number }[]) => {
+      const best = new Map<number, number>();
+      for (const h of list) { const to = this.#shown(h.doc, o.at, can, heirs, o.kind); if (to) best.set(to.doc, Math.max(best.get(to.doc) ?? 0, h.score * to.by)); }
+      return [...best].map(([doc, score]) => ({ doc, score })).sort((a, b) => b.score - a.score);
+    };
     // Dates and kinds are checked afterwards, so ask for more until enough survive or nothing is left.
     for (let ask = Math.max(limit * 4 + 20, o.also?.length ? DEEP : 0); ; ask *= 8) {
       const found = [query, ...o.also ?? []].map((q) => this.kernel.search(q, scope, ask)), near = (o.vectors ?? []).map((v) => this.kernel.nearest(v, scope, ask, 0.25));
-      const asked = added(found), around = doing ? this.kernel.search(doing, scope, ask) : [];
-      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(near.length ? [added(near)] : [])];
+      const asked = added(found.map(shown)), around = doing ? this.kernel.search(doing, scope, ask) : [];
+      const lists = [doing || fitting.size ? this.#weigh(asked, shown(around), fitting) : asked, ...(near.length ? [added(near.map(shown))] : [])];
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       if (lists.length === 1) for (const h of lists[0]!) score.set(h.doc, h.score);
@@ -325,19 +334,31 @@ export class Snapshot extends View {
       // Ties go by key, so two copies of one knowledge base always answer alike.
       for (const [doc, s] of [...score].sort((a, b) => b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
         const slot = this.#slots[doc]!, entry = this.byId.get(slot.entry)!;
-        if (keys.has(entry.key) || (o.kind && entry.kind !== o.kind)) continue;
-        const period = this.inForce(entry, o.at);
-        if (period?.rev.id !== slot.rev || !can.has(period.rev.audience)) continue;
+        if (keys.has(entry.key)) continue;
         keys.add(entry.key);
         // A nearer space may override this key even if only the main version matched.
         const best = this.resolve(spaces, entry.key, o.at);
         if (!best || !can.has(best.period.rev.audience)) continue;
         const e = this.present(actor, best, entry.key, o);
-        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(fitting.has(period.rev.id) ? { matched: fitting.get(period.rev.id)!.matched } : {}) });
+        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(fitting.has(slot.rev) ? { matched: fitting.get(slot.rev)!.matched } : {}) });
         if (out.length >= limit) return out;
       }
       if (ask > this.#slots.length || [...found, around, ...near].every((l) => l.length < ask)) return out;
     }
+  }
+  /** Where a match counts: its own document while its version is in force, its successor's once it was replaced, or nowhere. */
+  #shown(doc: number, at: string, can: Set<string>, heirs: Map<string, { doc: number; by: number } | null>, only?: string): { doc: number; by: number } | null {
+    const slot = this.#slots[doc]!, entry = this.byId.get(slot.entry)!, now = this.inForce(entry, at)?.rev;
+    if (now) return now.id === slot.rev && can.has(now.audience) && (!only || entry.kind === only) ? { doc, by: 1 } : null;
+    if (!entry.successor) return null;
+    let heir = heirs.get(slot.rev);
+    if (heir === undefined) {
+      // Only its last words count, not every version it went through.
+      const last = entry.periods.filter((p) => p.to <= at).sort((a, b) => (a.to < b.to ? 1 : -1))[0], to = last?.rev.id === slot.rev ? this.resolve([entry.space], entry.key, at) : undefined;
+      heir = to && can.has(to.period.rev.audience) && (!only || to.entry.kind === only) ? { doc: this.#docs.get(to.period.rev.id)![0]!, by: HEIR } : null;
+      heirs.set(slot.rev, heir);
+    }
+    return heir;
   }
   #weigh(asked: { doc: number; score: number }[], around: { doc: number; score: number }[], fitting: Map<string, { weight: number }>) {
     const score = new Map(asked.map((h) => [h.doc, h.score])), add = (doc: number, s: number) => score.set(doc, (score.get(doc) ?? 0) + s);

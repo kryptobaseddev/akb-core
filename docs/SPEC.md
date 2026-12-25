@@ -98,6 +98,8 @@ Search ranks by words, which is exact, fast and explainable, and misses an entry
 - An embedding model remains optional. We measured six, from 1 MB to 1.1 GB. The two we tried beside other wordings on public data (MiniLM and BGE small) added 0.01 or less in ranking quality, so none ships.
 - With an embedder, the other wordings are compared by meaning too. If the embedder fails, search goes on by words and warns once.
 
+- An entry that replaced another is also found by the words of the one it replaced, at 0.8 of their weight. Whoever still asks in the old words gets the new answer, never the old one. This works only for callers who could read the old entry.
+
 ### When an entry applies
 
 A good lesson is no use if nobody thinks to search for it. An entry can say when it applies, and a caller can say what it is doing.
@@ -118,7 +120,7 @@ triggers:
 
 `search`, `context` and `recall` take a `situation` with `task`, `files`, `commands`, `errors` and `labels`, with or without a question.
 
-- The question leads. The words of a situation add at most 0.35 of the best answer's score and a trigger that fits at most 0.5, so a stale or unrelated situation never beats an exact answer. Without a question, the situation alone decides.
+- The question leads. The words of a situation add at most 0.35 of the best answer's score and a trigger that fits at most 0.5, so a stale or unrelated situation hardly ever beats an exact answer. Without a question, the situation alone decides.
 - A trigger that fires for one entry counts for more than one that fires for many.
 - `matched` on a result says which patterns fitted. Prompt text leaves the patterns out.
 - Audience, space and dates apply as in any search. A trigger the caller may not read never fires for them, and does not change how others count.
@@ -415,7 +417,7 @@ The README has timings. `AGENTS.md` lists what to build next.
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
 - A new process loads everything before its first search: about 0.3 s for 20,000 entries.
 - The current state must fit in memory. 20,000 entries took about 370 MB in all, Node included.
-- Search covers current and scheduled entries. Past versions are read by key.
+- Search returns what is in force on the date asked. Past versions are read by key.
 - Search does not look inside embedded fact values, so "30 days" may miss an answer that says `{{returns.window}}`.
 - An export of an entry whose replacement is scheduled but not yet in force cannot be imported if something embeds it. Export again once the replacement has taken over.
 - Undoing or correcting a period that is over can leave two entries that said the same thing in the past. Only what is in force or scheduled is checked.
