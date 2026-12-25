@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { stringify } from "yaml";
 import { z } from "zod";
-import { Akb, AkbError, Schema, SchemaFile, exportBundle, generateTypes, importBundle, parseSchema, readBundle, writeFolder, type Actor } from "./index.ts";
+import { Akb, AkbError, Schema, SchemaFile, evaluate, exportBundle, generateTypes, importBundle, parseSchema, readBundle, writeFolder, type Actor } from "./index.ts";
 import { connect, findSet, projectName } from "./open.ts";
 
 const HELP = `akb <command>
@@ -17,6 +17,10 @@ const HELP = `akb <command>
                                the same question; all but --task may repeat
   context [words]              the same, as text ready for a prompt
   submit <file.yaml>           a change set: { reason, evidence, ops }
+  eval <cases.yaml> [--with change.yaml|set] [--published] [--all]
+                               ask test questions before and after the changes waiting for review, and
+                               say which change broke which; --with also tries one not submitted yet,
+                               --published leaves waiting changes out, --all lists passing cases too
   pending | approve <id> | reject <id> | undo <id> --reason r | undo-run <run> --reason r
   worklist                     what needs attention
   verify                       recompute every hash
@@ -32,7 +36,7 @@ Options: --db path|postgres-url (or AKB_DB, default akb.db)  --as id  --actor hu
 const { values: o, positionals: [cmd, arg, arg2] } = parseArgs({ allowPositionals: true, options: {
   db: { type: "string" }, as: { type: "string" }, actor: { type: "string" }, role: { type: "string", multiple: true }, audience: { type: "string" }, space: { type: "string", multiple: true },
   "dry-run": { type: "boolean" }, conflicts: { type: "string" }, prune: { type: "boolean" }, prefix: { type: "string" }, into: { type: "string" }, name: { type: "string" }, version: { type: "string" }, lock: { type: "boolean" },
-  at: { type: "string" }, known: { type: "string" }, also: { type: "string", multiple: true }, task: { type: "string" }, file: { type: "string", multiple: true }, command: { type: "string", multiple: true }, error: { type: "string", multiple: true }, label: { type: "string", multiple: true }, reason: { type: "string" }, json: { type: "boolean" }, mcp: { type: "boolean" }, agents: { type: "boolean" }, help: { type: "boolean" } } });
+  at: { type: "string" }, known: { type: "string" }, also: { type: "string", multiple: true }, task: { type: "string" }, file: { type: "string", multiple: true }, command: { type: "string", multiple: true }, error: { type: "string", multiple: true }, label: { type: "string", multiple: true }, reason: { type: "string" }, json: { type: "boolean" }, with: { type: "string", multiple: true }, published: { type: "boolean" }, all: { type: "boolean" }, mcp: { type: "boolean" }, agents: { type: "boolean" }, help: { type: "boolean" } } });
 
 async function main() {
   if (!cmd || o.help) return console.log(HELP);
@@ -70,6 +74,13 @@ async function main() {
       case "list": return print(await kb.list(actor, { prefix: arg }));
       case "history": return print(await kb.history(actor, need(arg, "key"), { space: o.space?.[0] }));
       case "submit": return print(await kb.submit(actor, parseSchema(readFileSync(need(arg, "file"), "utf8")) as any));
+      case "eval": {
+        const file = parseSchema(readFileSync(need(arg, "file"), "utf8")) as any;
+        const changes = (o.with ?? []).map((w) => { const path = findSet(w), one = statSync(path).isDirectory() ? undefined : parseSchema(readFileSync(path, "utf8")) as any; return one?.ops ? one : readBundle(path, kb.schema); });
+        const r = await evaluate(kb, actor, Array.isArray(file) ? file : file?.cases, { pending: !o.published, changes });
+        if (!r.ok) process.exitCode = 1;
+        return print(o.all ? r : { ...r, cases: r.cases.filter((c) => !c.ok || c.before) });
+      }
       case "pending": return print(await kb.pending(actor));
       case "approve": case "reject": return print(await kb.review(actor, need(arg, "id"), cmd, o.reason));
       case "undo": return print({ seq: await kb.undo(actor, need(arg, "id"), need(o.reason, "--reason")) });

@@ -1,3 +1,4 @@
+import { sqlite } from "./driver.ts";
 import type { Driver, Sql, Row } from "./driver.ts";
 import { AkbAgent } from "./agent.ts";
 import { COLUMNS, ddl, FORMAT, TABLE_NAMES } from "./ddl.ts";
@@ -123,7 +124,7 @@ type Alike = { op: Row; hits: Lookalike[]; undeclared: Lookalike[] };
 
 export class Akb<K extends KindMap = CoreKinds> {
   #driver: Driver; #schema!: Schema; #clock: () => Date; #opts: OpenOptions;
-  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #deaf = false; #proven: Proof | undefined;
+  #snap: Snapshot | undefined; #loading: { started: boolean; done: Promise<Snapshot> } | undefined; #coldReads = 0; #wrote = 0; #deaf = false; #rehearsal = false; #proven: Proof | undefined;
   /** The schema last read, by the digest it was stored under. A newer core changes the digest worked out here, not the one stored. */
   #held: { stored: string; schema: Schema } | undefined;
   private constructor(driver: Driver, opts: OpenOptions) { this.#driver = driver; this.#opts = opts; this.#clock = opts.clock ?? (() => new Date()); }
@@ -722,6 +723,23 @@ export class Akb<K extends KindMap = CoreKinds> {
       }
       return out;
     });
+  }
+
+  /** A copy in memory, history and waiting changes included, for trying things out. Nothing done to it reaches this store. Close it after use. */
+  async rehearse(): Promise<Akb<K>> {
+    const copy = await Akb.restore<K>(sqlite(":memory:"), await this.dump(), { clock: this.#opts.clock, embedder: this.#opts.embedder, checkEvidence: this.#opts.checkEvidence });
+    copy.#rehearsal = true;
+    return copy;
+  }
+  /** @internal Publishes a waiting change without its reviewers. Only in a copy made by `rehearse`, where nothing is at stake. */
+  async _publishRehearsal(actor: Actor, id: string): Promise<void> {
+    if (!this.#rehearsal) throw new AkbError("DENIED", "only a rehearsal publishes without reviewers");
+    await this.#write(async (c) => {
+      const [cs] = await c.db.all("SELECT * FROM akb_changeset WHERE id=? AND status='pending'", [id]);
+      if (!cs || !(await this.#sees(c, actor, cs))) throw new AkbError("NOT_FOUND", `no change set ${id}`);
+      await this.#publish(c, cs, actor);
+    });
+    await this.#read(async () => {}); // it may have been a schema
   }
 
   // ---------------------------------------------------------------- publishing

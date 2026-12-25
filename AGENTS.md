@@ -23,6 +23,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/agent.ts` | `learn`, `remember`, `recall`, `promote` |
 | `src/tools.ts`, `src/mcp.ts` | Every agent tool, once, then served over MCP |
 | `src/open.ts` | `openAkb` and knowledge sets |
+| `src/eval.ts` | Test questions asked before and after changes, in a copy in memory |
 | `src/bundle.ts` | Import, export, file formats |
 | `src/ddl.ts`, `src/driver.ts` | Tables and the triggers that protect history; database drivers |
 | `src/cli.ts` | A thin wrapper. No rules live here |
@@ -32,7 +33,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 2. Every write ends with `#consistent`, inside the same transaction.
 3. Revisions, events and reviews are never updated or deleted. Erasure is the only exception, and only in erasable spaces.
 4. Identity comes from the host. No tool argument may name the caller, their audience or their role.
-5. Agents cannot approve, undo or erase, whatever the policy file says. They may propose a schema, never adopt one.
+5. Agents cannot approve, undo or erase, whatever the policy file says. They may propose a schema, never adopt one. Publishing without reviewers works only in a copy made by `rehearse`.
 6. Approval settings only add reviewers, and a change to them is judged by the setting in force.
 7. No name carries a version or a date. One topic has one entry.
 8. Missing and forbidden look the same to the caller, in every message.
@@ -53,9 +54,8 @@ Each item is done when its test exists and passes on both databases.
 
 1. **Public read API.** `GET /entries/:key`, `/search`, `/browse` over a public-only database, with cache headers taken from `context().expires_at` and `head()`. Test: no route returns a field that a public export would not contain.
 2. **Review screen.** React components for pending changes, field-by-field diff, evidence, approve and reject, history, undo. Uses only public methods. Test: an author sees no approve button on their own change, and the server refuses it anyway.
-3. **Rehearse a batch against test questions.** `akb eval cases.yaml` runs questions against a copy of the database with pending change sets applied, and checks the expected key and phrases. Test: a change set that breaks a case is reported with that case.
-4. **Typed relations between entries.** For example `depends_on` and `part_of`, stored like references and listed by `get`. Test: retiring an entry others depend on is refused or warned, as the relation declares.
-5. **Competing topics by meaning.** Use the host's `Embedder` to find entries that say the same thing in different words. Test: "cutoff for UPS" and "last courier collection" are paired.
+3. **Typed relations between entries.** For example `depends_on` and `part_of`, stored like references and listed by `get`. Test: retiring an entry others depend on is refused or warned, as the relation declares.
+4. **Competing topics by meaning.** Use the host's `Embedder` to find entries that say the same thing in different words. Test: "cutoff for UPS" and "last courier collection" are paired.
 
 ## Known limits
 - One writer at a time on both databases, by design.

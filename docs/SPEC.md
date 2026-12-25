@@ -219,6 +219,16 @@ Every change is a change set: one or more operations with a reason and evidence,
 4. **Consistency.** Before anything commits: fields are valid, no name carries a version, no duplicate exists, every embedded fact has a value for the whole period, and nothing leaks to a wider audience.
 5. **Publish.** The versions, search index and log entry commit in one transaction. Changes that wait for each other share a commit, each in a savepoint of its own: one that fails takes nothing else down, and none is reported done before the commit that holds it.
 
+### Trying changes against test questions
+
+The rehearsal in step 3 proves that a change is valid, not that it is good. `evaluate(kb, actor, cases, { changes })`, or `akb eval`, asks a project's own questions and compares the answers before and after.
+
+- A case has a question (`ask`, `also`, `situation`, `at`) and what must hold: `expect` (these entries are in the first `top` results, 5 unless set), `says` (these phrases are in the prompt block) and `never` (these entries are not among the results). An expected entry that was replaced counts as its successor.
+- The changes are those waiting for review that the caller may see, then any passed in: change sets, or knowledge sets. They are applied one at a time, in order, and the report names the one after which each case broke or was fixed. A change that cannot be published is listed with the reason.
+- It works on `kb.rehearse()`, a full copy in memory. That copy alone can publish without reviewers. The store is only read.
+- Cases run with the caller's rights. `audience` may lower them, never raise them.
+- With an embedder, the text of entries that have no vector yet is sent to it, as `embedPending` would.
+
 ### How many people must agree
 
 `approval` in the schema is a floor. It adds reviewers to what the policy asks for and never removes any.

@@ -83,6 +83,24 @@ await agent.context("", { situation: { task: "Ship the fix", commands: ["gh pr m
 
 A trigger lists `files`, `commands`, `errors` or `labels`. Every part of one trigger must match, and any one trigger is enough. From a shell or a hook: `npx akb context --command "gh pr merge 12"`.
 
+### Test a change before it goes live
+
+Write down the questions that matter, and what a good answer holds:
+
+```yaml
+# cases.yaml
+cases:
+  - ask: can I send this back?
+    also: [return window, refund deadline]   # optional: other wordings, as an agent would give them
+    expect: returns.window                   # must be in the first 5 results; set top to change that
+    says: ["30 days"]                        # must be in the text an agent gets
+  - ask: what is our margin floor?
+    audience: public                         # ask as someone who may read less
+    never: margin.floor                      # must not come back
+```
+
+`npx akb eval cases.yaml` asks them before and after the changes waiting for review, and names the change that broke or fixed each one. Add `--with change.yaml` to try a change nobody has submitted yet, or `--with ./my-set` for a knowledge set. It all happens in a copy in memory, so nothing is published. It exits with an error when a case fails or a change cannot be published, so it can guard a build. In code: `await evaluate(kb, actor, cases)`.
+
 ### Give the tools to an agent
 
 ```ts
