@@ -384,6 +384,14 @@ How often it runs is up to the app. The library has no scheduler and never calls
 
 The README shows it in full. In short: `openAkb` opens the store, `kb.as(actor)` is one agent's view of it, `akbTools` hands the tools to any model API, and `akbHttp` serves them as MCP to callers your `authenticate` recognises.
 
+`akbPublic` serves entries, search and browsing to a website, with nobody signed in:
+
+- **Always public.** The audience is fixed in the code and is not an option. Unknown parameters are refused, not ignored. Personal memory spaces cannot be served.
+- **Nothing an export would not hold.** An answer has the key, kind, title, tags, dates and content. It leaves out trust, authors, revision numbers and the fields that only help search.
+- **Missing and forbidden look the same.** An old name leads to its successor only if the public could once read the old entry.
+- **Cached no longer than it is true.** The cache time ends at the next moment something public starts or stops applying, and never exceeds `maxAge`. A correction, or a private version that hides a public one, can take up to `maxAge` to show.
+- With an embedder, visitors' searches are sent to it, like any other search.
+
 Memory becomes shared knowledge through `promote(note, { key, value, source })`. It needs a source beyond the note itself, because a note is only what one agent heard.
 
 ## 10. What is tested, and what is next

@@ -114,6 +114,21 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
 });
 ```
 
+### Show public knowledge on a website
+
+```ts
+import { akbPublic } from "@cleocode/akb-core/public";
+const handler = akbPublic(kb, { base: "/api/knowledge" });   // (Request) => Response, for any fetch-style server
+```
+
+| Route | Answers with |
+| --- | --- |
+| `/entries/returns.window` | One entry. An old name leads to its successor |
+| `/search?q=send it back&also=return window` | The best matches. Takes `kind` and `limit` too |
+| `/browse?prefix=returns` | Keys and titles, page by page: pass `next` back as `after`. Takes `kind`, `tag` and `limit` |
+
+It only reads, and every request reads as the `public` audience. Internal entries, internal fields, reviewers and revision numbers never show. Caches may keep an answer for 60 seconds (`maxAge`), or less when something public is about to start or end. Put your own rate limit in front. For the most separation, serve it from a database that holds only a public export.
+
 ### Meaning search with a model
 
 Worth adding when people type into search directly and no language model is there to reword the question. Any service that speaks the common embeddings format works, hosted or local:

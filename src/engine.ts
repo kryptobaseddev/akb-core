@@ -320,14 +320,16 @@ export class Akb<K extends KindMap = CoreKinds> {
   /** The number of the last change to what the knowledge base says. Use it as a cache key. */
   async head(): Promise<number> { return (await this.#view()).head; }
 
-  async list(actor: Actor, opts: ReadOptions & { kind?: string; prefix?: string; tag?: string; limit?: number } = {}): Promise<{ citation: string; key: string; space: string; kind: string; title: string }[]> {
+  async list(actor: Actor, opts: ReadOptions & { kind?: string; prefix?: string; tag?: string; limit?: number; /** For reading page by page, in key order: the last key of the page before, or "" to start. */ after?: string } = {}): Promise<{ citation: string; key: string; space: string; kind: string; title: string }[]> {
     const { v, spaces, at } = await this.#state(actor, opts), out = [], limit = count(opts.limit, 200, 1_000_000);
-    for (const { entry: e, period: { rev } } of v.each(actor, spaces, at, opts.prefix)) {
-      if (out.length >= limit) break;
+    // Each space is in key order, but several together are not until they are sorted.
+    const mixed = opts.after !== undefined && spaces.length > 1;
+    for (const { entry: e, period: { rev } } of v.each(actor, spaces, at, opts.prefix, opts.after)) {
+      if (out.length >= limit && !mixed) break;
       if (opts.kind && e.kind !== opts.kind || opts.tag && !rev.tags.includes(opts.tag)) continue;
       out.push({ citation: cite(e.space, e.key, rev.rev), key: e.key, space: e.space, kind: e.kind, title: rev.title });
     }
-    return out;
+    return mixed ? out.sort((a, b) => (a.key < b.key ? -1 : 1)).slice(0, limit) : out;
   }
 
   /**

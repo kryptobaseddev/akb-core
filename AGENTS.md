@@ -22,6 +22,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/embedder.ts` | Meaning search through an outside service. The only file that uses the network, and only when a host passes it in |
 | `src/agent.ts` | `learn`, `remember`, `recall`, `promote` |
 | `src/tools.ts`, `src/mcp.ts` | Every agent tool, once, then served over MCP |
+| `src/public.ts` | Public knowledge over plain HTTP: read only, nobody signed in |
 | `src/open.ts` | `openAkb` and knowledge sets |
 | `src/eval.ts` | Test questions asked before and after changes, in a copy in memory |
 | `src/bundle.ts` | Import, export, file formats |
@@ -52,10 +53,9 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 ## What to build next, in order
 Each item is done when its test exists and passes on both databases.
 
-1. **Public read API.** `GET /entries/:key`, `/search`, `/browse` over a public-only database, with cache headers taken from `context().expires_at` and `head()`. Test: no route returns a field that a public export would not contain.
-2. **Review screen.** React components for pending changes, field-by-field diff, evidence, approve and reject, history, undo. Uses only public methods. Test: an author sees no approve button on their own change, and the server refuses it anyway.
-3. **Typed relations between entries.** For example `depends_on` and `part_of`, stored like references and listed by `get`. Test: retiring an entry others depend on is refused or warned, as the relation declares.
-4. **Competing topics by meaning.** Use the host's `Embedder` to find entries that say the same thing in different words. Test: "cutoff for UPS" and "last courier collection" are paired.
+1. **Review screen.** React components for pending changes, field-by-field diff, evidence, approve and reject, history, undo. Uses only public methods. Test: an author sees no approve button on their own change, and the server refuses it anyway.
+2. **Typed relations between entries.** For example `depends_on` and `part_of`, stored like references and listed by `get`. Test: retiring an entry others depend on is refused or warned, as the relation declares.
+3. **Competing topics by meaning.** Use the host's `Embedder` to find entries that say the same thing in different words. Test: "cutoff for UPS" and "last courier collection" are paired.
 
 ## Known limits
 - One writer at a time on both databases, by design.

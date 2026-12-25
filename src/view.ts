@@ -95,12 +95,13 @@ export class View {
     return undefined;
   }
   /** Every readable version in force, most specific space first. A key hidden by a nearer space is left out. */
-  *each(actor: Actor, spaces: string[], at: string, prefix?: string): Generator<Found> {
+  *each(actor: Actor, spaces: string[], at: string, prefix?: string, after?: string): Generator<Found> {
     const can = this.schema.readable(actor.audience), seen = new Set<string>();
     for (const space of spaces) {
       const keys = this.keys(space), rows = this.spaces.get(space)?.rows ?? [], inside = `${prefix}.`;
-      for (let i = prefix ? lowerBound(keys, prefix) : 0; i < keys.length; i++) {
+      for (let i = Math.max(prefix ? lowerBound(keys, prefix) : 0, after ? lowerBound(keys, after) : 0); i < keys.length; i++) {
         const key = keys[i]!;
+        if (key === after) continue;
         // "a-b" sorts between "a" and "a.b", so skip past what only shares letters.
         if (prefix && key !== prefix && !key.startsWith(inside)) { if (key > inside) break; i = lowerBound(keys, inside) - 1; continue; }
         const entry = rows[i]!, period = this.inForce(entry, at);
