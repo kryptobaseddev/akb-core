@@ -23,6 +23,19 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   const open = async (schema?: SchemaFile, clock?: () => Date) => Akb.open<any>(await make(), { ...(schema ? { schema } : {}), ...(clock ? { clock } : {}) });
   const as = (kb: Akb<any>, who: Actor) => (...ops: Op[]) => kb.submit(who, { ops, reason: "test", evidence: [{ type: "document", ref: "memo" }] });
 
+  test("a checkpoint tells a store that moved on from an older copy and from a fork", async () => {
+    const kb = await open(); assert.equal(await kb.checkpoint(), null);
+    await as(kb, olivia)(fact("a.first", 1)); const backup = await kb.rehearse(), first = (await kb.checkpoint())!;
+    assert.deepEqual([await kb.compare(first), await backup.compare(first)], ["held", "held"]);
+    await as(kb, olivia)(fact("a.second", 2)); const second = (await kb.checkpoint())!;
+    assert.equal(second.seq, first.seq + 1); assert.ok(second.at >= first.at);
+    assert.deepEqual([await kb.compare(first), await kb.compare(second), await backup.compare(second)], ["held", "held", "older"]);
+    await as(backup, olivia)(fact("a.other", 3));
+    assert.deepEqual([await backup.compare(second), await kb.compare((await backup.checkpoint())!), await backup.compare(first)], ["forked", "forked", "held"]);
+    for (const bad of [null, {}, { seq: 0, hash: "x" }, { seq: "1", hash: first.hash }, { seq: 1 }]) await fails("INVALID", kb.compare(bad as any));
+    await backup.close(); await kb.close();
+  });
+
   test("only setSchema can carry a schema, and malformed changes are refused before anything runs", async () => {
     const kb = await open(project({ approval: "team" })), digest = kb.schema.digest;
     await as(kb, olivia)(fact("returns.window", 30));

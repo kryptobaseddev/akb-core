@@ -38,6 +38,8 @@ export type Submission<K extends KindMap = CoreKinds> = { ops: Op<K>[]; reason: 
 export type SubmitResult = { id: string; status: "published" | "pending"; seq: number | null; reviews_needed: number; review_by: string[]; citations: string[];
   /** Existing entries that read like what was just written. Worth a look: one topic should have one home. */
   may_compete?: Lookalike[] };
+/** The last event of a store at some moment. */
+export type Checkpoint = { seq: number; hash: string; at: string };
 export type Lookalike = { wrote: string; existing: string; title: string; score: number };
 
 export type Entry<D = Json> = {
@@ -1268,6 +1270,20 @@ export class Akb<K extends KindMap = CoreKinds> {
       for (const [i, h] of p.items) await c.db.all("INSERT INTO akb_package_item (package,item,hash) VALUES (?,?,?)", [p.name, i, h]);
       await this.#event(c, actor, "package.imported", null, { name: p.name, version: p.version, digest: p.digest });
     });
+  }
+  /** Where this store stands: its last event. Keep it somewhere else, and `compare` can tell later whether a file is the same store, moved on. Null when nothing has happened yet. */
+  async checkpoint(): Promise<Checkpoint | null> {
+    const [e] = await this.#driver.read((db) => db.all("SELECT seq, hash, at FROM akb_event ORDER BY seq DESC LIMIT 1"));
+    return e ? { seq: e.seq as number, hash: e.hash as string, at: e.at as string } : null;
+  }
+  /**
+   * Does this store contain that moment? `held`: yes, with everything before it. `older`: it ends earlier, as a backup does.
+   * `forked`: something else happened in that place. An event's hash covers the one before it, so one event speaks for all.
+   */
+  async compare(mark: Pick<Checkpoint, "seq" | "hash">): Promise<"held" | "older" | "forked"> {
+    if (!Number.isSafeInteger(mark?.seq) || mark.seq < 1 || typeof mark.hash !== "string") throw new AkbError("INVALID", "compare needs a checkpoint: { seq, hash }");
+    const [e] = await this.#driver.read((db) => db.all("SELECT hash FROM akb_event WHERE seq=?", [mark.seq]));
+    return !e ? "older" : e.hash === mark.hash ? "held" : "forked";
   }
   /** Complete copy with history, for backup or for moving between SQLite and Postgres. */
   async dump(): Promise<{ akb_dump: 1; tables: Record<string, Row[]> }> {
