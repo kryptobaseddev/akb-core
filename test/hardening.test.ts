@@ -514,6 +514,32 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close(); await was.close();
   });
 
+  test("pairs that compete stay in the worklist however many updates there were", async () => {
+    let t = Date.parse("2026-10-16T17:00:00Z"); const kb = await open(undefined, () => new Date(t += 1000)), put = as(kb, olivia), pairs = async (who = bot) => (await kb.worklist(who)).may_compete.map((p) => p.entries);
+    const twins = [["ups.cutoff-pickup-time@1", "ups.pickup-cutoff@1"]];
+    await put(fact("ups.pickup-cutoff", 1, { title: "UPS pickup cutoff" }), fact("ups.cutoff-pickup-time", 1, { title: "UPS pickup cutoff time" }), fact("zebra.size", 0), fact("zebra.weight", 0));
+    assert.deepEqual(await pairs(), twins);
+    for (let i = 1; i < 25; i++) await put(change("zebra.size", i, { data: { value: i } }));
+    assert.deepEqual(await pairs(), twins);
+    for (let i = 1; i < 25; i++) await put(change("ups.pickup-cutoff", i, { data: { value: i } }));
+    twins[0]![1] = "ups.pickup-cutoff@25"; assert.deepEqual(await pairs(), twins);
+    // A name given up competes with nothing, and going back brings the pair back.
+    const { id } = await put(change("ups.pickup-cutoff", 25, { title: "Zebra giraffe lion tiger okapi" }));
+    assert.deepEqual(await pairs(), []); await kb.undo(olivia, id, "back"); assert.deepEqual(await pairs(), twins);
+    // One that stands for a time counts until it ends, without any change.
+    await put(change("zebra.weight", 1, { title: "Zebra size zebra size" }, { valid: { from: "2026-10-16", to: "2027-01-01" } })); assert.equal((await pairs()).length, 2);
+    t = Date.parse("2027-01-02T00:00:00Z"); assert.deepEqual(await pairs(), twins);
+    await kb.close();
+  });
+
+  test("pairs a caller may not see take nobody's place in the worklist", async () => {
+    const kb = await open(), orders = (w: string[]): string[] => w.length < 2 ? w : w.flatMap((x, i) => orders(w.toSpliced(i, 1)).map((rest) => `${x}.${rest}`));
+    await as(kb, olivia)(...orders(["merger", "price", "plan", "harbour"]).slice(0, 22).map((k) => fact(k, 1, { title: "Merger price plan", audience: "restricted" })), fact("ups.pickup-cutoff", 1, { title: "UPS pickup cutoff" }), fact("ups.cutoff-pickup-time", 1, { title: "UPS pickup cutoff time" }));
+    assert.deepEqual((await kb.worklist(bot)).may_compete.map((p) => p.entries), [["ups.cutoff-pickup-time@1", "ups.pickup-cutoff@1"]]);
+    assert.equal((await kb.worklist(olivia)).may_compete.length, 200);
+    await kb.close();
+  });
+
   test("the worklist misses nothing, whatever the date, and stays right after every change", async () => {
     let now = new Date("2030-01-01T00:00:00Z"), seed = 5; const r = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const d = await make(), clock = () => now, kb = await Akb.open<any>(d, { clock }), words = ["return", "window", "parcel", "refund", "carton", "label"], me = { ...olivia, spaces: ["market:eu", "main"] };
@@ -659,3 +685,14 @@ test("dates that do not exist are refused", async () => {
   for (const from of ["2027-02-30", "2027-13-01", "2027-02-29T00:00:00Z"]) await fails("INVALID_TIME", kb.submit(olivia, { reason: "r", ops: [fact("a.b", 1, { valid: { from } })] }));
   await kb.close();
 });
+
+test("two entries that were each updated hundreds of times are still one pair", async () => {
+  let t = Date.parse("2026-10-16T17:00:00Z"); const kb = await Akb.open<any>(sqlite(":memory:"), { clock: () => new Date(t += 1000) }), put = (...ops: Op[]) => kb.submit(olivia, { ops, reason: "r" }), twins = ["ups.pickup-cutoff", "ups.cutoff-pickup-time"];
+  await put(...twins.map((k) => fact(k, 0, { title: "UPS pickup cutoff" })));
+  // Enough versions that comparing them all would reach the most pairs the kernel keeps.
+  for (let i = 1; i < 330; i++) await put(...twins.map((k) => change(k, i, { data: { value: i } })));
+  await put(fact("fedex.ground-cutoff", 1, { title: "FedEx ground cutoff" }), fact("fedex.cutoff-ground-time", 1, { title: "FedEx ground cutoff time" }));
+  assert.deepEqual((await kb.worklist(bot)).may_compete.map((p) => p.entries), [["fedex.cutoff-ground-time@1", "fedex.ground-cutoff@1"], ["ups.cutoff-pickup-time@330", "ups.pickup-cutoff@330"]]);
+  await kb.close();
+});
+

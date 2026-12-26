@@ -65,8 +65,11 @@ export class Kernel {
   nearest(v: Float32Array, scope: Scope, limit: number, floor: number) { return this.#hits(this.#call(OP.nearest, new Request().num(limit).float(floor).scope(scope).floats(v))); }
   /** Existing entries whose name says the same thing as `claim`. */
   lookalikes(space: number, kind: number, claim: string, threshold: number) { return this.#hits(this.#call(OP.lookalikes, new Request().num(space).num(kind).float(threshold).text(fold(claim)))); }
-  competing(threshold: number, limit: number): [number, number, number][] {
-    const v = this.#call(OP.competing, new Request().float(threshold).num(limit));
+  /** Pairs of names that say the same thing, among documents in force or scheduled. Each comes with a number above 0 for its entry, whose own versions are never paired. */
+  competing(threshold: number, limit: number, standing: [doc: number, entry: number][]): [number, number, number][] {
+    const r = new Request().float(threshold).num(limit).num(standing.length);
+    for (const [doc, entry] of standing) r.num(doc).num(entry);
+    const v = this.#call(OP.competing, r);
     return Array.from({ length: v.getUint32(0, true) }, (_, i) => [v.getUint32(4 + i * 12, true), v.getUint32(8 + i * 12, true), v.getFloat32(12 + i * 12, true)]);
   }
   versioned(name: string, key: boolean, dates: boolean, allowed: string[]): string {

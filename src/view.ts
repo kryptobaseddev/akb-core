@@ -200,7 +200,7 @@ export class Snapshot extends View {
   #docs = new Map<string, number[]>(); #unnamed: number[] = [];
   #spaceIds = new Map<string, number>(); #kindIds: Map<string, number>; #audienceIds: Map<string, number>;
   #model: string | undefined;
-  #edges: [string, Held, Rev][] | null = null; #pairs: { a: Held; b: Held; score: number }[] | null = null;
+  #edges: [string, Held, Rev][] | null = null; #pairs: { from: string; until: string; list: { a: Held; b: Held; score: number }[] } | null = null;
   pinned = new Set<string>();
   /** Each trigger field apart, since a field may be more private than its entry. */
   #triggers = new Triggers(); #triggered = new Map<string, { entry: string; audience: string }>();
@@ -378,20 +378,30 @@ export class Snapshot extends View {
       return h.score >= ALIKE || (kind.inline && value !== undefined && rev.data.value === value) ? [{ entry, rev, score: h.score }] : [];
     });
   }
-  /** Pairs of existing entries that may compete, closest first. */
-  competing(): { a: Held; b: Held; score: number }[] {
-    if (this.#pairs) return this.#pairs;
+  /** Pairs of existing entries that may compete, closest first, as far as the kernel compares: it stops at 100,000 close pairs. Not yet cut to a caller's list, so what a caller may not see can be left out first. */
+  competing(now: string): { a: Held; b: Held; score: number }[] {
+    if (this.#pairs && this.#pairs.from <= now && now < this.#pairs.until) return this.#pairs.list;
     this.#name();
+    const standing: [number, number][] = [];
+    let until = MAX_TIME, n = 0;
+    for (const e of this.byId.values()) {
+      n++;
+      for (const { rev, to } of e.periods) if (to > now) {
+        if (to < until) until = to;
+        for (const doc of this.#docs.get(rev.id)!) if (this.#slots[doc]!.audience === rev.audience) standing.push([doc, n]);
+      }
+    }
     const at = (n: number) => this.byId.get(this.#slots[n]!.entry)!, best = new Map<string, { a: Held; b: Held; score: number }>();
-    for (const [x, y, score] of this.kernel.competing(ALIKE, 200)) {
+    for (const [x, y, score] of this.kernel.competing(ALIKE, LATEST, standing)) {
       let a = at(x), b = at(y);
-      if (a === b) continue;
       if (a.space + a.key > b.space + b.key) [a, b] = [b, a];
       const pair = `${a.space}/${a.key} ${b.space}/${b.key}`;
       if (!best.has(pair)) best.set(pair, { a, b, score });
     }
     // Ties go by name, so two copies of one knowledge base always answer alike.
-    return this.#pairs = [...best].sort(([p, x], [q, y]) => y.score - x.score || (p < q ? -1 : 1)).slice(0, 200).map((x) => x[1]);
+    const list = [...best].sort(([p, x], [q, y]) => y.score - x.score || (p < q ? -1 : 1)).map((x) => x[1]);
+    this.#pairs = { from: now, until, list };
+    return list;
   }
   #wakes(e: Held): number {
     const kind = this.schema.kind(e.kind);

@@ -113,7 +113,8 @@ pub extern "C" fn call(op: u32) -> *const u8 {
             }
             7 => {
                 let (threshold, limit) = (r.float(), r.num() as usize);
-                let pairs = index.competing(threshold, limit);
+                let standing: Vec<_> = (0..r.num()).map(|_| (r.num(), r.num())).collect();
+                let pairs = index.competing(threshold, limit, &standing);
                 put(out, pairs.len() as u32);
                 for (a, b, score) in pairs {
                     put(out, a);

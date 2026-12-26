@@ -1124,7 +1124,7 @@ export class Akb<K extends KindMap = CoreKinds> {
       signals: db.signals.filter((s) => mayKnow(v.schema, actor, s)).map((s) => ({ id: s.id as string, kind: s.kind as string, key: s.key as string | null, note: s.note as string, from: s.actor_id as string })),
       stale_changes: db.stale.map((s) => ({ id: s.id as string, reason: s.reason as string, why: s.stale_why as string | null })),
       /** Pairs that read like one topic with two homes. */
-      may_compete: v.competing().flatMap(({ a, b, score }) => { const x = name(a), y = name(b); return x && y ? [{ entries: [x, y], score: Math.round(score * 100) / 100 }] : []; }),
+      may_compete: v.competing(now).flatMap(({ a, b, score }) => { const x = name(a), y = name(b); return x && y ? [{ entries: [x, y], score: Math.round(score * 100) / 100 }] : []; }).slice(0, 200),
       overdue_review: stale, ending_within_30_days: expiring, public_but_not_human_checked: unchecked, not_cited_in_90_days: unused,
     };
   }

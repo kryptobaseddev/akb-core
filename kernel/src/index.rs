@@ -112,9 +112,9 @@ pub struct Index {
     /// Names held, for weighing the words in them.
     count: u32,
     /// Pairs of names that may be one topic with the best score each could get, best first,
-    /// and the names added since they were last worked out.
+    /// and which names they were worked out for.
     pairs: Vec<(u32, u32, f32)>,
-    unpaired: Vec<u32>,
+    paired: Vec<bool>,
     /// Names not looked at yet.
     waiting: Vec<(u32, u32, String)>,
     // Reused between searches.
@@ -248,7 +248,6 @@ impl Index {
             for &t in telling(&terms, LOOSEST) {
                 self.terms[t as usize].claims.push(doc);
             }
-            self.unpaired.push(doc);
             if let Some(d) = &mut self.docs[doc as usize] {
                 self.gists[doc as usize] = Gist { bits: bits(&terms), words: terms.len() as u32, kind, space: d.space };
                 d.claim = Some(Claim { kind, terms });
@@ -496,20 +495,31 @@ impl Index {
     }
 
     /// Every pair of existing entries that look like the same thing, closest first, for a curator to settle.
-    /// Only names added since the last call are compared, so this costs as much as the change.
+    /// `standing` holds the documents that count, each with a number above 0 for its entry: a version that ended competes
+    /// with nothing, and versions of one entry are not rivals.
+    /// Only names that count since the last call are compared, so this costs as much as the change.
     /// Pairs as close as the last one asked for all come along, so the caller can order ties by name.
-    pub fn competing(&mut self, threshold: f32, limit: usize) -> Vec<(u32, u32, f32)> {
+    pub fn competing(&mut self, threshold: f32, limit: usize, standing: &[(u32, u32)]) -> Vec<(u32, u32, f32)> {
         self.settle();
-        let docs = &self.docs;
-        self.pairs.retain(|&(a, b, _)| docs[a as usize].is_some() && docs[b as usize].is_some());
-        let fresh = std::mem::take(&mut self.unpaired);
-        for (n, &i) in fresh.iter().enumerate() {
+        let mut entry = vec![0; self.docs.len()];
+        for &(doc, of) in standing {
+            entry[doc as usize] = of;
+        }
+        self.pairs.retain(|&(a, b, _)| entry[a as usize] > 0 && entry[b as usize] > 0);
+        self.paired.resize(entry.len(), false);
+        for (paired, of) in self.paired.iter_mut().zip(&entry) {
+            *paired &= *of > 0;
+        }
+        for i in 0..entry.len() as u32 {
+            if entry[i as usize] == 0 || std::mem::replace(&mut self.paired[i as usize], true) {
+                continue;
+            }
             let Some(d) = &self.docs[i as usize] else { continue };
             let Some(c) = &d.claim else { continue };
             let (space, kind, terms) = (d.space, c.kind, c.terms.clone());
             for other in self.near(space, kind, &terms, threshold) {
-                // Two new names meet twice; numbers only go up, so the later one takes the pair.
-                if other >= i {
+                // Two new names meet twice, so the later one takes the pair.
+                if !self.paired[other as usize] || entry[other as usize] == entry[i as usize] {
                     continue;
                 }
                 let Some(o) = self.claim(other) else { continue };
@@ -520,7 +530,6 @@ impl Index {
             }
             // So many near-copies are a problem to fix first. The rest wait their turn.
             if self.pairs.len() >= MOST_PAIRS {
-                self.unpaired = fresh[n + 1..].to_vec();
                 break;
             }
         }
@@ -569,6 +578,10 @@ mod tests {
     use super::*;
     fn all() -> Scope {
         Scope { audiences: vec![0, 1], spaces: vec![0] }
+    }
+    /// Every one of these an entry of its own.
+    fn each(docs: &[u32]) -> Vec<(u32, u32)> {
+        docs.iter().map(|&d| (d, d + 1)).collect()
     }
     fn sample() -> Index {
         let mut x = Index::default();
@@ -626,7 +639,7 @@ mod tests {
         assert!(x.lookalikes(7, 0, "return window", 0.75).is_empty(), "another space");
         x.add(0, 0, "", "", Some((0, "returns window eu")));
         assert!(x.lookalikes(0, 0, "returns window us", 0.75).iter().all(|h| h.doc == 0));
-        let pairs = x.competing(0.75, 10);
+        let pairs = x.competing(0.75, 10, &each(&[0, 1, 2, 3]));
         assert_eq!((pairs[0].0, pairs[0].1), (0, 3));
     }
     #[test]
@@ -686,9 +699,26 @@ mod tests {
                 v
             };
             for limit in [1000, 5] {
-                assert_eq!(told(kept.competing(0.75, limit), &old), told(fresh.competing(0.75, limit), &names));
+                let docs = |by: &HashMap<u32, String>| each(&by.keys().copied().collect::<Vec<_>>());
+                assert_eq!(told(kept.competing(0.75, limit, &docs(&old)), &old), told(fresh.competing(0.75, limit, &docs(&names)), &names));
             }
         }
+    }
+    #[test]
+    fn versions_of_one_entry_and_ended_ones_are_not_rivals() {
+        let mut x = Index::default();
+        for _ in 0..4 {
+            x.add(0, 0, "", "", Some((0, "returns window")));
+        }
+        let mut told = |standing: &[(u32, u32)]| {
+            let mut pairs: Vec<_> = x.competing(0.75, 10, standing).into_iter().map(|p| (p.0, p.1)).collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        assert_eq!(told(&[(0, 1), (1, 1), (2, 2), (3, 1)]), [(0, 2), (1, 2), (2, 3)]);
+        // One ends, and comes back.
+        assert_eq!(told(&[(1, 1), (2, 2), (3, 1)]), [(1, 2), (2, 3)]);
+        assert_eq!(told(&[(0, 1), (2, 2)]), [(2, 0)]);
     }
     #[test]
     fn vectors_rank_by_angle() {
