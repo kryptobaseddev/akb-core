@@ -1,7 +1,7 @@
 import { stripped, type Actor, type Akb, type Checkpoint, type ContentOp, type Evidence, type SubmitResult } from "./engine.ts";
 import { PAGE } from "./limits.ts";
 import { MAIN, around, nameOf, named } from "./names.ts";
-import { textsIn } from "./schema.ts";
+import { textsIn, type Json } from "./schema.ts";
 import { AkbError, allOf, canonical, sha256, tidy } from "./util.ts";
 import { View, refsIn } from "./view.ts";
 
@@ -28,13 +28,34 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
   const { problems, unvouched } = await kb.checkIntegrity();
   if (problems.length || unvouched.length) throw new AkbError("BAD_DIGEST", "a store failed its integrity check");
   const count = await kb._reconcileRange(since), changes: Publication[] = [];
+  const histories = new Map<string, Map<string, Json[]>>();
   let before: number | undefined;
   while (changes.length < count) {
     const page = await kb.published(actor, { before, limit: Math.min(count - changes.length, PAGE.published.most) });
     if (!page.length) throw denied();
     for (const { id, seq, at, author, ops, evidence, reason } of page) {
       if (seq <= since) throw denied();
-      changes.push({ id, at, author, ops: stripped(ops), evidence, reason });
+      const applied = stripped(ops);
+      // A publication may have kept references the author could not see in their submitted patch.
+      const changed = new Set(applied.filter(o => o.op === "update" && o.set.data).map(o => nameOf(o.space ?? MAIN, o.key)));
+      for (const op of applied) {
+        if (op.op === "verify" || op.op === "retire") continue;
+        const space = op.space ?? MAIN, key = nameOf(space, op.key);
+        if (!changed.has(key)) continue;
+        let history = histories.get(key);
+        if (!history) {
+          histories.set(key, history = new Map());
+          for (const row of await kb.history(actor, op.key, { space })) {
+            const list = history.get(row.changeset) ?? [];
+            list.push(row.data);
+            history.set(row.changeset, list);
+          }
+        }
+        const data = history.get(id)?.pop();
+        if (!data) throw denied();
+        if (op.op === "update" && op.set.data) for (const field of Object.keys(op.set.data)) op.set.data[field] = data[field] ?? null;
+      }
+      changes.push({ id, at, author, ops: applied, evidence, reason });
       before = seq;
     }
   }

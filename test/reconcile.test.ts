@@ -11,6 +11,26 @@ const record = (kb: Akb, actor: Actor, reason: string, ...ops: Op[]) =>
   kb.submit(actor, { ops, reason, evidence: [{ type: "document", ref: reason }] });
 
 for (const [name, open] of Object.entries(DRIVERS)) describe(`offline reconciliation on ${name}`, () => {
+  test("replay a published edit with the dependency its author could not see", async () => {
+    const target = await Akb.open(await open());
+    await record(target, owner, "rates", fact("private.rate", 30), fact("local.rate", 5));
+    await record(target, owner, "guide", { op: "create", kind: "article", key: "desk.guide", title: "Guide",
+      data: { body: "Desk", depends_on: ["private.rate", "local.rate"] } });
+    await record(target, owner, "restrict", { op: "update", key: "private.rate", base: 1, set: { audience: "restricted" } });
+    const base = await target.checkpoint(), incoming = await target.rehearse();
+    try {
+      const staff: Actor = { id: "desk", kind: "agent", audience: "internal" };
+      await incoming.as(staff).write({ key: "desk.guide@1", data: { depends_on: null } }, { source: "document:manual" });
+      const expected = (await incoming.get(owner, "desk.guide"))!.data;
+      assert.deepEqual(expected.depends_on, ["private.rate"]);
+      const { plan } = await reconcile(target, incoming, owner, base);
+      assert.equal(plan.ready.length, 1);
+      await reconcile(target, incoming, owner, base, { apply: plan.digest });
+      assert.deepEqual((await target.get(owner, "desk.guide"))!.data, expected);
+      assert.doesNotMatch(JSON.stringify(await target.get(staff, "desk.guide")), /private\.rate/);
+    } finally { await incoming.close(); await target.close(); }
+  });
+
   test("each change stays whole, conflicts retain both sources and a second pass adds nothing", async () => {
     const target = await Akb.open(await open());
     await record(target, owner, "seed", fact("delivery.fee", 5), fact("returns.days", 10));
