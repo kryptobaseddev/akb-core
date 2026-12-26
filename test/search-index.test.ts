@@ -40,3 +40,43 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   ms += 86400000;
   assert.equal(await kb.searchIndex(desk), null);
 });
+
+for (const [name, make] of Object.entries(DRIVERS)) test(name + " puts a project before shared hits without counting another project", async t => {
+  const kb = await Akb.open(await make()), local = "project:shop", other = "project:depot";
+  t.after(() => kb.close());
+  const staff = { ...owner, spaces: [local, other, "main"] }, caller = { ...desk, spaces: [local, "main"] };
+  const shared = [..."abcdefghijklmnopqrstuvwxyz"].map(k => ({ op: "create" as const, kind: "fact" as const,
+    key: "parcel." + k, title: "Parcel express", data: { value: 1 } }));
+  await kb.submit(staff, { reason: "rates", ops: [
+    ...shared,
+    { op: "create", key: "shop.fee", space: local, kind: "fact", title: "Parcel overrides", data: { value: 2 } },
+    { op: "create", key: "depot.only", space: other, kind: "fact", title: "Parcel express", data: { value: 3 }, pinned: true },
+  ] });
+  const index = await kb.searchIndex(caller);
+  assert.ok(index);
+  assert.doesNotMatch(index.content, /depot/);
+  const query = "parcel express", opts = { spaceFirst: true };
+  assert.equal((await kb.search(caller, query, { limit: 1 }))[0]?.space, "main");
+  const hits = await kb.search(caller, query, opts);
+  assert.equal(hits[0]?.space, local);
+  assert.ok(hits.slice(1).every(h => h.space === "main"));
+  assert.deepEqual(await kb.search(caller, query, { ...opts, index }), hits);
+  assert.deepEqual(await kb.search(caller, query, { ...opts, index, limit: 1 }), hits.slice(0, 1));
+  const context = await kb.as(caller).context(query, { ...opts, maxBytes: 0 });
+  assert.equal(context.omitted_count, shared.length + 1);
+  assert.equal(context.left_out[0], hits[0]?.citation);
+  assert.doesNotMatch(JSON.stringify(context), /depot/);
+  await assert.rejects(kb.search(caller, query, { index, spaces: [other] }), { code: "DENIED" });
+  await kb.submit(staff, { reason: "fix", ops: [
+    { op: "update", key: "shop.fee", space: local, base: 1, correct: true, set: { title: "Parcel correction" } },
+  ] });
+  assert.equal((await kb.search(caller, "correction", { ...opts, index }))[0]?.citation, local + "/shop.fee@2");
+  assert.equal((await kb.history(caller, "shop.fee", { space: local }))[1]?.title, "Parcel overrides");
+  await kb.submit(staff, { reason: "replace", ops: [
+    { op: "supersede", key: "shop.price", kind: "fact", space: local, title: "Parcel charge",
+      data: { value: 7 }, replaces: [{ key: "shop.fee", space: local, base: 2 }] },
+  ] });
+  assert.equal(await kb.searchIndex(caller), null);
+  assert.equal((await kb.search(caller, "correction", { ...opts, index }))[0]?.key, "shop.price");
+  assert.equal((await kb.history(caller, "shop.fee", { space: local }))[0]?.title, "Parcel correction");
+});

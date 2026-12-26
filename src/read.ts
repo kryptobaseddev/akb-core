@@ -14,4 +14,4 @@ export const get = (path: string, actor: Actor, key: string) => once(path, actor
 /** Check a citation such as `shipping.price@2` and report changes. */
 export const read = (path: string, actor: Actor, citation: string) => once(path, actor, a => a.read([citation]));
 /** Search visible entries from a fresh SQLite connection. */
-export const search = (path: string, actor: Actor, query: string, index?: SearchIndex | null) => once(path, actor, a => a.search(query, { index }));
+export const search = (path: string, actor: Actor, query: string, index?: SearchIndex | null, opts: { spaceFirst?: boolean; limit?: number } = {}) => once(path, actor, a => a.search(query, { ...opts, index }));

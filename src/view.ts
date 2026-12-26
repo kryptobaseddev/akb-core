@@ -665,14 +665,14 @@ export class Snapshot extends View {
    * that without drowning the question: their words count for less, and an entry whose trigger fits is lifted.
    * `vectors` holds the question first, then its other wordings.
    */
-  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation }): SearchHit[] {
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation; spaceFirst?: boolean }): SearchHit[] {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, PAGE.search);
-    const scope = this.#scope(can, spaces);
+    const scope = this.#scope(can, spaces), grouped = o.spaceFirst && spaces.length > 1;
     const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
     const heirs = new Map<string, { doc: number; by: number } | null>();
     // One list adds up with nothing, so the first that fill the answer will do.
     const alone = !doing && !fitting.size && !o.also?.length && !o.vectors?.length;
-    for (let want = Math.max(limit * RANK.spare + RANK.extra, o.also?.length ? RANK.deep : 0); ; want *= RANK.wider) {
+    for (let want = Math.max(limit * RANK.spare + RANK.extra, o.also?.length ? RANK.deep : 0, grouped ? this.#slots.length + 1 : 0); ; want *= RANK.wider) {
       let more = false;
       // Dates and kinds are checked afterwards, so each list grows until enough of it survives or nothing is left. What was left
       // out must not cost what remains its place in the list, or old versions would decide how the lists add up. What was
@@ -706,8 +706,14 @@ export class Snapshot extends View {
       else for (const l of lists) { let at = 0, last = Infinity; l.forEach((h, i) => { if (h.score !== last) { at = i; last = h.score; } score.set(h.doc, (score.get(h.doc) ?? 0) + 1 / (RANK.places + at)); }); }
       const out: SearchHit[] = [], keys = new Set<string>();
       const keyOf = (doc: number) => this.#of(doc).entry.key;
+      // A weak project match can precede even the strongest shared match. Use the space of the resolved key.
+      const order = new Map<number, number>();
+      if (grouped) for (const doc of score.keys()) {
+        const best = this.resolve(spaces, keyOf(doc), o.at);
+        if (best) order.set(doc, spaces.indexOf(best.entry.space));
+      }
       // Ties go by key, so two copies of one knowledge base always answer alike.
-      for (const [doc, s] of [...score].sort((a, b) => b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
+      for (const [doc, s] of [...score].sort((a, b) => (grouped ? (order.get(a[0]) ?? 0) - (order.get(b[0]) ?? 0) : 0) || b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
         const { slot, entry } = this.#of(doc);
         if (keys.has(entry.key)) continue;
         keys.add(entry.key);
