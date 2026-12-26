@@ -27,6 +27,7 @@ const KEY_SHAPE = "[a-z0-9]+(?:[._-][a-z0-9]+)*", SPACE_SHAPE = "[a-z]+(?::[A-Za
 export const SPACE = new RegExp(`^${SPACE_SHAPE}$`);
 export const KEY_PATTERN = `^${KEY_SHAPE}$`;
 export const KEY = new RegExp(KEY_PATTERN);
+export const SHA256_HEX = /^[a-f0-9]{64}$/;
 /** A fact embedded in text: {{returns.window}}. */
 export const REF = new RegExp(`\\{\\{\\s*(${KEY_SHAPE})\\s*\\}\\}`, "g");
 
