@@ -2,6 +2,8 @@ export * from "./engine.ts";
 export { sqlite, betterSqlite3, postgres, type Driver, type Sql } from "./driver.ts";
 export { Schema, SchemaFile, defineKind, defineSchema, generateTypes, parseSchema } from "./schema.ts";
 export { exportBundle, importBundle, readBundle, writeFolder, bundleDigest, type Bundle, type BundleEntry, type ImportPlan } from "./bundle.ts";
+export { reconcile, type ReconcilePlan } from "./reconcile.ts";
+export { importRecords, type MigrationRecord, type MigrationReceipt } from "./migration.ts";
 export { openAkb, composeSchemas, type AkbConfig } from "./open.ts";
 export { evaluate, type EvalCase, type EvalReport, type EvalResult } from "./eval.ts";
 export { AkbAgent, type Asked, type Learn, type Learned, type Memory, type Write } from "./agent.ts";
