@@ -1,29 +1,34 @@
 import { z } from "zod";
 import { importBundle, type Bundle } from "./bundle.ts";
-import type { Actor, Akb, Submission } from "./engine.ts";
+import type { Actor, Akb, Proposed } from "./engine.ts";
+import { EVAL, MOST } from "./limits.ts";
+import { checked } from "./schema.ts";
+import { SituationShape } from "./triggers.ts";
 import { AkbError } from "./util.ts";
 
-const words = (max: number) => z.string().min(1).max(max), keys = z.union([words(200).transform((k) => [k]), z.array(words(200)).min(1)]);
+const words = (max: number) => z.string().min(1).max(max), keys = z.union([words(MOST.key).transform((k) => [k]), z.array(words(MOST.key)).min(1)]);
 const Case = z.strictObject({
   /** The question, as someone would ask it. */
-  ask: words(10_000).optional(),
-  also: z.array(words(1000)).max(8).optional(),
-  situation: z.record(z.string(), z.unknown()).optional(),
-  at: words(40).optional(),
+  ask: words(MOST.question).optional(),
+  also: z.array(words(MOST.wording)).max(MOST.wordings).optional(),
+  situation: SituationShape.optional(),
+  at: words(MOST.time).optional(),
   /** Ask as someone who may read less, such as public. */
-  audience: words(100).optional(),
+  audience: words(MOST.name).optional(),
   /** Entries that must be among the first `top` results. One that was replaced counts as its successor. */
   expect: keys.optional(),
-  top: z.number().int().min(1).max(100).optional(),
+  top: z.number().int().min(1).max(EVAL.mostTop).optional(),
   /** Phrases the prompt block must hold, whatever their case. */
-  says: z.array(words(1000)).min(1).optional(),
+  says: z.array(words(MOST.wording)).min(1).optional(),
   /** Entries that must not come back at all. */
   never: keys.optional(),
 }).refine((c) => c.ask || c.situation || c.also?.length, "a case needs ask, also or situation").refine((c) => c.expect || c.says || c.never, "a case needs expect, says or never");
-const Cases = z.strictObject({ cases: z.array(Case).min(1).max(10_000) });
+const Cases = z.object({ cases: z.array(Case).min(1).max(MOST.cases) });
 /** One test question, and what a good answer holds. */
 export type EvalCase = z.input<typeof Case>;
 type Read = z.output<typeof Case>;
+/** The cases in a file: a list, or one under `cases`. */
+export const readCases = (given: unknown): EvalCase[] => checked(Cases, Array.isArray(given) ? { cases: given } : given).cases;
 
 export type EvalResult = {
   case: number; ask: string; ok: boolean;
@@ -46,12 +51,11 @@ export type EvalReport = {
 };
 
 /** How many results count as coming back: as many as a prompt block draws on. */
-const SHOWN = 12, TOP = 5;
 const plain = (s: string) => s.replace(/\s+/g, " ").toLowerCase();
 
-async function ask(kb: Akb<any>, actor: Actor, c: Read, i: number): Promise<EvalResult> {
-  const who = c.audience ? { ...actor, audience: c.audience } : actor, top = c.top ?? TOP, how = { also: c.also, situation: c.situation, at: c.at };
-  const found = (await kb.search(who, c.ask ?? "", { ...how, limit: Math.max(SHOWN, top) })).map((h) => h.key), why: string[] = [], ranks: EvalResult["ranks"] = {};
+async function ask<K extends object>(kb: Akb<K>, actor: Actor, c: Read, i: number): Promise<EvalResult> {
+  const who = c.audience ? { ...actor, audience: c.audience } : actor, top = c.top ?? EVAL.top, how = { also: c.also, situation: c.situation, at: c.at };
+  const found = (await kb.search(who, c.ask ?? "", { ...how, limit: Math.max(EVAL.shown, top) })).map((h) => h.key), why: string[] = [], ranks: EvalResult["ranks"] = {};
   for (const key of c.expect ?? []) {
     const now = await kb.get(who, key, { at: c.at }), at = now ? found.indexOf(now.key) + 1 : 0;
     ranks[key] = at || null;
@@ -72,12 +76,11 @@ async function ask(kb: Akb<any>, actor: Actor, c: Read, i: number): Promise<Eval
  * The changes are the ones waiting for review that the caller may see, then any given here: change sets or knowledge sets.
  * They are published only in a copy in memory, so the store itself is never touched.
  */
-export async function evaluate(kb: Akb<any>, actor: Actor, cases: EvalCase[], opts: { pending?: boolean; changes?: (Submission<any> | Bundle)[] } = {}): Promise<EvalReport> {
+export async function evaluate<K extends object>(kb: Akb<K>, actor: Actor, cases: EvalCase[], opts: { pending?: boolean; changes?: (Proposed | Bundle)[] } = {}): Promise<EvalReport> {
   kb.assertActor(actor);
-  const read = Cases.safeParse({ cases });
-  if (!read.success) throw new AkbError("INVALID", z.prettifyError(read.error));
-  for (const [i, c] of read.data.cases.entries()) if (c.audience && !kb.schema.readable(actor.audience).has(c.audience)) throw new AkbError("DENIED", `case ${i + 1}: ${actor.id} may not read as ${c.audience}`);
-  const all = async (on: Akb<any>) => { const out = []; for (const [i, c] of read.data.cases.entries()) out.push(await ask(on, actor, c, i)); return out; };
+  const asked = checked(Cases, { cases }).cases;
+  for (const [i, c] of asked.entries()) if (c.audience && !kb.schema.readable(actor.audience).has(c.audience)) throw new AkbError("DENIED", `case ${i + 1}: ${actor.id} may not read as ${c.audience}`);
+  const all = async (on: Akb<K>) => { const out = []; for (const [i, c] of asked.entries()) out.push(await ask(on, actor, c, i)); return out; };
   const waiting = opts.pending !== false && (await kb.pending(actor)).length > 0;
   const copy = waiting || opts.changes?.length ? await kb.rehearse() : undefined;
   try {
@@ -97,7 +100,7 @@ export async function evaluate(kb: Akb<any>, actor: Actor, cases: EvalCase[], op
       for (const [i, ch] of (opts.changes ?? []).entries()) {
         const set = "entries" in ch;
         await attempt(`change ${i + 1}`, set ? `Import ${ch.package?.name}` : ch.reason, async () => {
-          const r = set ? (await importBundle(copy, actor, ch)).result : await copy.submit(actor, ch);
+          const r = set ? (await importBundle(copy, actor, ch)).result : await copy._submit(actor, ch, {});
           if (r?.status === "pending") await copy._publishRehearsal(actor, r.id);
         });
       }
@@ -106,7 +109,7 @@ export async function evaluate(kb: Akb<any>, actor: Actor, cases: EvalCase[], op
       const was = before[i]!, moved = r.ok !== was.ok || Object.keys(r.ranks).some((k) => r.ranks[k] !== was.ranks[k]);
       return { ...r, ...(moved ? { before: { ok: was.ok, ranks: was.ranks } } : {}), ...(r.ok !== was.ok ? { [r.ok ? "fixed_by" : "broken_by"]: turned.get(i) } : {}) };
     });
-    const count = (f: (r: EvalResult) => unknown) => results.filter(f).length, failed = count((r) => !r.ok);
-    return { ok: !failed && changes.every((c) => c.published), passed: results.length - failed, failed, broken: count((r) => r.broken_by), fixed: count((r) => r.fixed_by), passed_before: before.filter((r) => r.ok).length, changes, cases: results };
+    const tally = (f: (r: EvalResult) => string | boolean | undefined) => results.filter(f).length, failed = tally((r) => !r.ok);
+    return { ok: !failed && changes.every((c) => c.published), passed: results.length - failed, failed, broken: tally((r) => r.broken_by), fixed: tally((r) => r.fixed_by), passed_before: before.filter((r) => r.ok).length, changes, cases: results };
   } finally { await copy?.close(); }
 }

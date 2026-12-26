@@ -62,7 +62,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
 
   test("an agent cannot add a lookalike without saying what sets it apart", async () => {
     const kb = await open(), put = as(kb, olivia), agent = as(kb, bot);
-    await put(fact("ups.pickup-cutoff", "3pm", { title: "UPS pickup cutoff" }), fact("margin.target-floor", 0.4, { audience: "restricted" }));
+    await put(fact("ups.pickup-cutoff", "3pm", { title: "UPS pickup cutoff" }), fact("margin.target-floor", 0.4, { audience: "restricted" }), fact("parcel.weight-limit", 30));
     const near = fact("ups.cutoff-pickup-time", "4pm", { title: "UPS pickup cutoff time" });
     await assert.rejects(agent(near), (e: any) => { assert.equal(e.code, "COMPETING"); assert.equal(e.detail.existing[0].existing, "ups.pickup-cutoff@1"); return true; });
     // Agreeing on the value as well lowers the bar.

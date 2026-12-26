@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { Akb, AkbError, Schema, akbTools, sqlite, type Actor, type SchemaFile, type Situation, type Trigger } from "../src/index.ts";
-import { Triggers, fits, within } from "../src/triggers.ts";
+import { Triggers, fits, triggersIn, within } from "../src/triggers.ts";
 import { DRIVERS } from "./drivers.ts";
 
 const olivia: Actor = { id: "olivia", kind: "human", roles: ["owner"], audience: "restricted", spaces: ["project:shop", "main"] };
@@ -21,6 +21,9 @@ test("path patterns", () => {
   const t = performance.now();
   assert.equal(fits("**/" + "*a".repeat(140) + "b", "a".repeat(1000) + "/" + "a".repeat(1000)), false);
   assert.ok(performance.now() - t < 1000, "no pattern may be slow");
+});
+test("a field that held something else before it became a trigger is read as having none", () => {
+  assert.deepEqual([triggersIn("text"), triggersIn(undefined), triggersIn(["a", { files: ["x", 1], other: 2 }])], [[], [], [{ files: ["x"] }]]);
 });
 test("command patterns are whole words", () => {
   for (const [p, c, yes] of [["gh pr merge", "cd x && gh pr merge 12 --admin", true], ["npm publish", "pnpm publish", false], ["git push", "git push-all", false], ["--admin", "gh pr merge --admin", true], ["new DatabaseSync", "new DatabaseSync(path)", true], ["rm -rf dist/", "rm -rf dist/x", true], ["push", "pushpin push", true]] as const) assert.equal(within(p, c), yes, `${p} in ${c}`);
@@ -130,7 +133,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   });
 
   test("a lesson comes back when the agent does the same thing again", async () => {
-    const kb = await Akb.open(await make()), use = async (tool: string, args: unknown) => await akbTools(kb, bot).find((t) => t.name === tool)!.execute(args) as any;
+    const kb = await Akb.open(await make()), use = async (tool: string, args: unknown) => await akbTools(kb, bot, { tools: "full" }).find((t) => t.name === tool)!.execute(args) as any;
     assert.equal((await use("akb_remember", { memory: { when: "force pushing", do: "ask first", triggers: [{ commands: ["git push --force"] }] } })).ok, true);
     assert.equal((await use("akb_recall", { situation: { commands: ["git push --force origin main"] } })).result[0].data.do, "ask first");
     assert.match((await use("akb_context", { situation: { commands: ["git push --force"] } })).result.text, /ask first/);

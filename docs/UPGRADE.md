@@ -1,0 +1,107 @@
+# From 0.8 to 0.9
+
+For most programs: raise the version, run your type check, and look at the first two points. The tables are the same (format 2), so an existing store opens as it is. Make a copy first all the same: `akb dump before.json`.
+
+What changes, the most likely to matter first.
+
+## Tools and prompts
+
+**Agents get four tools instead of thirteen.** `akbTools`, `akbMcpServer`, `akbHttp` and `akb mcp` now serve `akb_ask`, `akb_read`, `akb_write` and `akb_more`, which answer in short text.
+→ If your prompts name the old tools, or your code reads their JSON, pass `{ tools: "full" }`, or run `akb mcp --tools full`. Otherwise change nothing but the tool names in your prompts and in `AGENTS.md`: `akb init --agents` does not rewrite a note that is already there.
+
+**An answer cut at a limit says so.** The JSON tools add `more` beside `result`.
+→ Nothing, unless your code refuses fields it does not know.
+
+**A refusal names every problem at once,** up to 20. The first gives the error its code, and `detail.problems` has each with its own code and detail. With one problem there is no such list. The texts of many refusals changed.
+→ Go by `code`, not by the text. If one call can fail for several reasons, read `detail.problems`, since the code you look for may not be the first.
+
+**`learn` says more.** Its result also has `audience`, `from`, `until`, `temporary`, `replaced`, the title in `previous`, and a `note` when it replaced other text, with where to see it. It still replaces what an entry says, read or not. The new `write` does not: it replaces only what the caller was shown in full or names by revision. `submit` checks `base`, as before.
+→ Nothing. Show `note` to the agent if you build the answer yourself.
+
+## Your schema
+
+**The core schema is 1.4.0.** Most core kinds gain `depends_on` and `part_of`, so the digest of every schema that extends the core changes once.
+→ Nothing for a store: it opens without a migration or an approval, under `team` as well. If you keep a digest elsewhere, take the new one.
+
+**A field of your own may have one of those names.** If your schema adds `depends_on` or `part_of` to a core kind that now has it, or to a kind that extends such a kind, it is refused with `INVALID_SCHEMA`, and a store that uses it does not open. The one exception is a list of keys with `x-akb-audience: internal`. In a kind of your own that extends none of these the names are free.
+→ Rename the field while you still run 0.8.
+
+**Some schemas are no longer accepted:** one with a space that no kind may live in or whose name is not lower-case letters only, such as `team2`, and one that lets entries rest on something that is gone. As in 0.8.1, a core audience cannot be made to read another one.
+→ Follow the message, which names the place. A store that already has such a space opens with its old schema, but a later schema change is refused until that space is taken out. One that has such an audience opens too, is read as the core allows, and warns.
+
+## Values and types
+
+**What JSON cannot hold is refused.** `NaN`, a `Map`, a `Set` or `undefined` inside a list now gives `INVALID`. 0.8 stored `null` or `{}`. A date becomes text, and a field set to `undefined` is left out.
+→ Convert such values before you write them. Entries that 0.8 stored that way stay as they are: look for empty values where you expected one.
+
+**Types are narrower.** These may stop a type check:
+
+| Where | Now |
+| --- | --- |
+| `status` in the result of `submit` | Any of `pending`, `published`, `rejected`, `stale`, `withdrawn`. A repeated call always could give them |
+| Data of an entry whose kind is not known | `unknown` per field, no longer `any` |
+| `BundleEntry.data` | JSON. A `Record<string, unknown>` needs a check first |
+| Cells of a dump | Text, number or `null` |
+| `unresolved` on an entry | `true`, no longer a list of names, since those may be hidden |
+| `execute` of a tool | `result` is text or an object, and `detail` is JSON |
+| `AkbError` | `detail` is JSON, in the constructor as well. A `Record<string, unknown>` needs a check first |
+
+## Erasing and reports
+
+**`forget` answers with an object.** `{ erased, still_in }` instead of a number. `still_in` names entries that still hold the erased name.
+→ Read `.erased`.
+
+**`forget(actor, space, undefined)` is refused.** It used to erase the whole space.
+→ To erase the space, leave the third argument out.
+
+**Only a person settles what a person reported.** That includes every report made by 0.8, whose log does not say who made it. An agent gets `DENIED`.
+→ Close those on the review screen, or with `closeSignal` as a person.
+
+**Ids of reports are longer and hold a dot,** and events about reports have no `object_id`.
+→ Take ids from `worklist`, and do not read them from the log.
+
+## What readers see
+
+- **Who may read the past is decided today.** Once an entry is restricted, its earlier versions are too, in `at`, `known` and history.
+- **An old name leads to its successor only for those who could once read the old entry.** For others it does not exist.
+- **Names of hidden entries never show.** A fact with a hidden name reads `[unavailable …]` in raw text. When you edit such text, leave the mark where it is.
+- **`main/key` always means the shared space** in the tools, on the command line, and in `check`, `read` and `write`. The library's `get` and `history` take the key alone and the space as an option, as before. `key` alone means the first of the caller's spaces that has it. A name and a `space` field that disagree are refused.
+- **Entries carry `marks`,** such as `overdue` or `reported wrong`, also in lists and search results.
+- **Search scores shift a little** in a store with history, since versions that ended no longer count.
+
+→ If you compare whole answers in tests, expect to update them.
+
+## Writing and importing
+
+- **More waits for review.** A new entry in a nearer space that would cover one in `main` its author may not read waits for a person, and the answer does not say why.
+- **An import that depends on something found nowhere is refused.** → Add the entry, or list the key under `package.needs`.
+- **A package whose schema has the wrong shape is refused,** naming the file and the field. 0.8 imported its entries anyway.
+- **`distinct_from` with a space in it** counts only for a change in that space.
+
+## The log
+
+The log now covers every field of a change, review, report and package. `akb verify` therefore finds more, and says under `written_with_less_in_the_log` how much 0.8 wrote with less. That is no damage. `verifyIntegrity()` still gives the list of problems, and `checkIntegrity()` gives all of it. The reason of an undo is no longer in the log, only its hash.
+
+Some calls are slower than in 0.8.1, because reads carry warnings and the log covers more. Measured with 20,000 entries: `get` 0.006 ms (was 0.004), `list` 0.159 ms (0.084), `context` 0.322 ms (0.258), `verifyIntegrity` 342 ms (215), `verifyChanges` 0.77 ms (0.32), and 441 MB of memory (378). The worklist became faster: 38.7 ms the first time (496) and 0.56 ms after a change (5.69). The [README](../README.md#speed) has the whole table.
+
+## Going back to 0.8
+
+Checked with the npm packages 0.8.0 and 0.8.1 on SQLite. **Copy the store first,** the file together with its `-wal` file, or with `akb dump`, before 0.9 opens it.
+
+| Store | Opens again in 0.8 |
+| --- | --- |
+| Made by 0.8, then used by 0.9 | Yes, unless its schema now uses `x-akb-relation` |
+| Made by 0.9 with a schema of its own | Yes, unless that schema uses `x-akb-relation` |
+| Made by 0.9 with the core schema alone | No: `INVALID_SCHEMA`. Its dump cannot be restored there either |
+
+- 0.8 reads entries that use `depends_on` or `part_of`, but refuses to change one until the field is taken out. While such entries exist, it cannot change the schema either.
+- When you return to 0.9, `checkIntegrity()` lists under `unvouched` what 0.8 did meanwhile and the log cannot tell from a change by hand, such as a report. That is no damage. It is no proof that there is none either: if in doubt, compare with your copy.
+- If 0.9 was the first to write in a store that 0.8 created with the core schema alone, `verifyIntegrity` of 0.8 reports `schema 1` and 0.8 refuses its dump, until 0.8 publishes something there.
+- 0.8 writes the reason of an undo into the log, where `forget` does not reach it.
+
+## Known limits
+
+- The words of an entry that was retired or hidden can still affect the scores of others for up to 60 seconds. The entry itself is gone from results at once.
+- `forget` does not reach what reviewers wrote. A hash of the idempotency key stays too, or the key itself if its call also wrote something that stays. Put no personal data in either.
+- Whoever may write in a space can find out that an exact name they guess is taken, even if they may not read the entry.
+- The search for entries that read alike stops at 100,000 pairs of candidates. The worklist then says `may_compete_at_least`.

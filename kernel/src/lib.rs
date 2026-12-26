@@ -109,14 +109,16 @@ pub extern "C" fn call(op: u32) -> *const u8 {
             }
             6 => {
                 let (space, kind, threshold) = (r.num(), r.num(), r.float());
-                put_hits(out, &index.lookalikes(space, kind, r.text(), threshold));
+                let scope = r.scope();
+                put_hits(out, &index.lookalikes(&scope, space, kind, r.text(), threshold));
             }
             7 => {
                 let (threshold, limit) = (r.float(), r.num() as usize);
-                let standing: Vec<_> = (0..r.num()).map(|_| (r.num(), r.num())).collect();
-                let pairs = index.competing(threshold, limit, &standing);
-                put(out, pairs.len() as u32);
-                for (a, b, score) in pairs {
+                let found = index.competing(&r.scope(), threshold, limit);
+                put(out, found.total);
+                put(out, u32::from(found.stopped));
+                put(out, found.pairs.len() as u32);
+                for (a, b, score) in found.pairs {
                     put(out, a);
                     put(out, b);
                     put(out, score.to_bits());
@@ -140,8 +142,8 @@ pub extern "C" fn call(op: u32) -> *const u8 {
             }
             10 => {
                 for _ in 0..r.num() {
-                    let (doc, kind) = (r.num(), r.num());
-                    index.name(doc, kind, r.text());
+                    let (doc, kind, entry, shown) = (r.num(), r.num(), r.num(), r.num());
+                    index.name(doc, kind, entry, shown, r.text());
                 }
             }
             _ => {}

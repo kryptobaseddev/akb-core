@@ -56,7 +56,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.equal((await ask(h, "/api/kb/entries/returns.window")).h.get("etag"), tag, "a private change does not show");
     await kb.submit(olivia, { reason: "r", ops: [entry("flash.sale", "fact", "Flash sale", { value: "5%" }, { valid: { to: at(100_000) } })] });
     const age = Number(/max-age=(\d+)/.exec((await ask(h, "/api/kb/browse")).h.get("cache-control")!)![1]);
-    assert.ok(age > 50 && age < 100, `${age}`);
+    assert.ok(age > 50 && age <= 100, `${age}`); // 100 when no millisecond has passed yet
     await kb.submit(olivia, { reason: "r", ops: [{ op: "update", key: "returns.window", base: 1, set: { data: { value: 45 } } }] });
     const next = await ask(h, "/api/kb/entries/returns.window", { headers: { "if-none-match": tag } });
     assert.deepEqual([next.status, next.body.data.value], [200, 45]);
@@ -81,6 +81,40 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual((await ask(h, "/browse?prefix=returns&after=returns.how-long&limit=1")).body, { entries: [all[1]], next: "returns.period" });
     await kb.close();
   });
+});
+
+for (const [name, make] of Object.entries(DRIVERS)) test(`to someone who could never read an old entry its name does not exist, on ${name}`, async () => {
+  const driver = await make(), kb = await Akb.open(driver), ed: Actor = { id: "ed", kind: "human", roles: ["editor"], audience: "internal" }, both = ["shut", "open", "once"];
+  await kb.submit(olivia, { reason: "r", ops: both.map((k) => entry(`fee.${k}`, "fact", k, { value: 1 }, { audience: k === "shut" ? "restricted" : "internal" })) });
+  // What this one said last is not for everyone who could read it before.
+  await kb.submit(olivia, { reason: "r", ops: [{ op: "update", key: "fee.once", base: 1, set: { audience: "restricted", data: { value: 2 } } }] });
+  await kb.submit(olivia, { reason: "r", ops: both.map((k) => ({ ...entry(`cost.${k}`, "fact", k, { value: 3 }), op: "supersede", replaces: [{ key: `fee.${k}`, base: k === "once" ? 2 : 1 }] })) });
+  await kb.submit(olivia, { reason: "r", ops: both.map((k) => entry(`note.${k}`, "article", `Note ${k}`, { body: "x", depends_on: [`fee.${k}`] }, { audience: "internal" })) });
+  await kb.submit(olivia, { reason: "r", ops: both.map((k) => ({ op: "update", key: `cost.${k}`, base: 1, set: { data: { value: 4 } } })) });
+  const fresh = await Akb.open(driver);
+  /** Every answer about a key, with the key itself taken out, so that two keys can be compared. */
+  const about = async (key: string) => {
+    const said = async (f: () => Promise<unknown>) => { try { return await f(); } catch (e) { if (!(e instanceof AkbError)) throw e; return [e.code, e.message, e.detail]; } }, out: unknown[] = [];
+    // Straight from the database, then from the copy in memory.
+    for (const known of [1e9, undefined]) out.push(await said(() => fresh.get(ed, key, { known })));
+    out.push(await said(() => fresh.trace(ed, key)), await said(() => fresh.check(ed, { citations: [`${key}@1`], reference: "q" })), await said(() => fresh.as(ed).read([key])));
+    for (const op of [{ op: "update", key, base: 1, set: { title: "T" } }, { op: "retire", key, base: 1 }, { op: "verify", key, base: 1 }] as const) out.push(await said(() => fresh.submit(ed, { reason: "r", ops: [op] })));
+    return JSON.parse(JSON.stringify(out).replaceAll(key, "KEY"));
+  };
+  await fresh.warm();
+  assert.deepEqual(await about("fee.shut"), await about("fee.never"));
+  // A change needs its last words to be readable; following the name only needs that some once were.
+  for (const k of ["open", "once"]) {
+    const [stored, held, trace, check, , update] = await about(`fee.${k}`), now = `cost.${k}@2`;
+    assert.deepEqual([stored.citation, stored.redirected_from, held.citation, trace.citation, check.replaced[0].now, update[0]], [now, "KEY", now, now, now, k === "open" ? "SUPERSEDED" : "NOT_FOUND"], k);
+  }
+  // What rests on it is told that something is missing, and not what took its place.
+  for (const known of [1e9, undefined]) {
+    const [shut, open] = await Promise.all(["note.shut", "note.open"].map((k) => fresh.get(ed, k, { known })));
+    assert.deepEqual([shut!.basis_missing, shut!.basis_changed, open!.basis_missing, open!.basis_changed], [true, undefined, undefined, ["cost.open@2"]]);
+  }
+  assert.equal((await fresh.get(olivia, "fee.shut"))!.citation, "cost.shut@2");
+  await fresh.close();
 });
 
 test("the public API only reads, and refuses what it does not understand", async () => {

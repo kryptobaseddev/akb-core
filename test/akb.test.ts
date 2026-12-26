@@ -25,6 +25,21 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   const window30: Op = { op: "create", key: "returns.window", kind: "fact", title: "Return window", audience: "public", data: { value: 30, unit: "days", subject: "returns", attribute: "window" } };
   const answer: Op = { op: "create", key: "returns.how-long", kind: "qa", title: "How long to return", audience: "public", data: { question: "How long do I have to return an item?", answer: "You have {{returns.window}} from delivery.", notes: "Managers may extend this." } };
 
+  test("an update reads the versions in force once, and again after its own change set replaced them", async () => {
+    let reads = 0;
+    const driver = await make(), kb = await Akb.open({ ...driver, write: (fn) => driver.write((db) => fn({ ...db, all: (q, p) => { if (q.includes("p.layer AS pl")) reads++; return db.all(q, p); } })) });
+    const value = (base: number, n: number): Op => ({ op: "update", key: "returns.window", base, set: { data: { value: n } } }), now = async () => (await kb.get(web, "returns.window"))!;
+    await kb.submit(owner, { ops: [window30], reason: "r" });
+    reads = 0; await kb.submit(owner, { ops: [value(1, 31)], reason: "r" });
+    assert.equal(reads, 1);
+    // The second builds on what the first left, and a temporary version sees the standing one just written.
+    await kb.submit(owner, { ops: [value(2, 32), { op: "update", key: "returns.window", base: 2, set: { title: "Return time" } }], reason: "r" });
+    assert.deepEqual([(await now()).data.value, (await now()).title, (await now()).citation], [32, "Return time", "returns.window@4"]);
+    await kb.submit(owner, { ops: [value(4, 33), { op: "retire", key: "returns.window", base: 4 }], reason: "r" });
+    assert.equal(await now(), null);
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
   test("a fact is stored once and every answer that embeds it follows it", async () => {
     const { kb, put, tick } = await fresh();
     await put(window30, answer);
@@ -204,7 +219,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.signal(sms, { kind: "unclear", space: "user:42", key: "health.note", note: secret });
     await fails("DENIED", kb.forget(sms, "user:42"));
     await fails("DENIED", kb.forget(owner, "main"));
-    assert.equal(await kb.forget(owner, "user:42"), 1);
+    assert.equal((await kb.forget(owner, "user:42")).erased, 1);
     assert.equal(await kb.get(sms, "health.note"), null);
     assert.ok(!JSON.stringify(await kb.dump()).includes("xylophone"));
     assert.ok(!JSON.stringify(await kb.dump()).includes("health.note"));

@@ -1,5 +1,10 @@
+import { z } from "zod";
 import type { Embedder } from "./engine.ts";
+import { EMBED_PATIENCE } from "./limits.ts";
+import { readJson } from "./util.ts";
 
+/** The answer of an embedding service. Those that give no index answer in order. */
+const Answer = z.object({ data: z.array(z.object({ index: z.number().int().min(0).nullish(), embedding: z.array(z.number()).min(1) })) });
 export type ApiEmbedder = {
   /** The address that takes the texts, such as "https://api.openai.com/v1/embeddings" or a local server's "/v1/embeddings". */
   url: string;
@@ -27,15 +32,14 @@ export function apiEmbedder(o: ApiEmbedder): Embedder {
     async embed(texts, use) {
       const input = use === "question" && o.questionPrefix ? texts.map((t) => o.questionPrefix + t) : texts;
       const r = await fetch(o.url, {
-        method: "POST", signal: AbortSignal.timeout(o.timeoutMs ?? 10_000),
+        method: "POST", signal: AbortSignal.timeout(o.timeoutMs ?? EMBED_PATIENCE),
         headers: { "content-type": "application/json", ...(o.key ? { authorization: `Bearer ${o.key}` } : {}), ...o.headers },
         body: JSON.stringify({ model: o.model, input, ...(o.dimensions ? { dimensions: o.dimensions } : {}) }),
       });
       if (!r.ok) throw new Error(`the embedding service answered ${r.status}`);
-      const { data } = await r.json() as { data?: { index?: number; embedding: number[] }[] };
-      const out: number[][] = [];
-      data?.forEach((d, i) => { out[d.index ?? i] = d.embedding; });
-      if (out.length !== texts.length || texts.some((_, i) => !Array.isArray(out[i]) || !out[i]!.length)) throw new Error("the embedding service did not return one vector per text");
+      const answer = Answer.safeParse(readJson(await r.text())), out: number[][] = [];
+      if (answer.success) for (const [i, d] of answer.data.data.entries()) out[d.index ?? i] = d.embedding;
+      if (out.length !== texts.length || texts.some((_, i) => !out[i])) throw new Error("the embedding service did not return one vector per text");
       return out;
     },
   };

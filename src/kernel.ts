@@ -2,7 +2,10 @@ import { WASM } from "./kernel-wasm.ts";
 
 /** Operation numbers; they match `call` in kernel/src/lib.rs. */
 const OP = { add: 1, remove: 2, vector: 3, search: 4, nearest: 5, lookalikes: 6, competing: 7, versioned: 8, topic: 9, name: 10 } as const;
+/** The audience of an entry with nothing in force, as in kernel/src/index.rs. */
+const NOBODY = 2 ** 32 - 1;
 type Exports = { memory: WebAssembly.Memory; reserve(n: number): number; call(op: number): number; reply_len(): number };
+const isKernel = (x: WebAssembly.Exports): x is WebAssembly.Exports & Exports => x.memory instanceof WebAssembly.Memory && ["reserve", "call", "reply_len"].every((f) => typeof x[f] === "function");
 export type Doc = { audience: number; space: number; kind: number; head: string; body: string; claim?: string };
 export type Scope = { audiences: number[]; spaces: number[] };
 export type Hit = { doc: number; score: number };
@@ -15,9 +18,11 @@ const digitOf = (d: string) => { const c = d.codePointAt(0)!; let z = c; while (
 /** One form for text that looks the same: no accents, invisible characters, full-width letters or other scripts' digits. */
 const fold = (s: string) => /^[\x00-\x7f]*$/.test(s) ? s : s.normalize("NFKD").replace(/[\u0300-\u036f\p{Default_Ignorable_Code_Point}]+/gu, "").replace(/(?![0-9])\p{Nd}/gu, digitOf).normalize("NFC");
 
+/** Where a request starts. Shared, since each is copied into the kernel before the next is written; one that outgrows it gets its own. */
+const START = new Uint8Array(1024);
 /** A request being written: little-endian numbers and length-prefixed text. */
 class Request {
-  buf = new Uint8Array(1024); at = 0; #view = new DataView(this.buf.buffer);
+  buf = START; at = 0; #view = new DataView(this.buf.buffer);
   #room(n: number) { if (this.at + n > this.buf.length) { const b = new Uint8Array(Math.max(this.buf.length * 2, this.at + n)); b.set(this.buf); this.buf = b; this.#view = new DataView(b.buffer); } }
   num(n: number) { this.#room(4); this.#view.setUint32(this.at, n, true); this.at += 4; return this; }
   float(n: number) { this.#room(4); this.#view.setFloat32(this.at, n, true); this.at += 4; return this; }
@@ -34,7 +39,9 @@ export class Kernel {
   dead = false;
   constructor() {
     compiled ??= new WebAssembly.Module(Uint8Array.from(atob(WASM), (c) => c.charCodeAt(0)));
-    this.#x = new WebAssembly.Instance(compiled).exports as unknown as Exports;
+    const x = new WebAssembly.Instance(compiled).exports;
+    if (!isKernel(x)) throw new Error("the compiled kernel does not fit this code; run npm run build:kernel");
+    this.#x = x;
   }
   #call(op: number, r: Request): DataView {
     try {
@@ -53,24 +60,22 @@ export class Kernel {
     const v = this.#call(OP.add, r);
     return docs.map((_, i) => v.getUint32(i * 4, true));
   }
-  /** What documents are about, for `lookalikes` and `competing`. May come any time after they were added. */
-  name(docs: { doc: number; kind: number; claim: string }[]) {
+  /** What documents are about, for `lookalikes` and `competing`, the number of the entry each belongs to, and the audience of what that entry says now (none before it starts). May come any time after they were added. No claim takes the name away. */
+  name(docs: { doc: number; kind: number; entry: number; shown?: number; claim: string }[]) {
     const r = new Request().num(docs.length);
-    for (const d of docs) r.num(d.doc).num(d.kind).text(fold(d.claim));
+    for (const d of docs) r.num(d.doc).num(d.kind).num(d.entry).num(d.shown ?? NOBODY).text(fold(d.claim));
     this.#call(OP.name, r);
   }
   remove(docs: number[]) { this.#call(OP.remove, new Request().nums(docs)); }
   setVector(doc: number, v: Float32Array) { this.#call(OP.vector, new Request().num(doc).floats(v)); }
   search(query: string, scope: Scope, limit: number) { return this.#hits(this.#call(OP.search, new Request().num(limit).scope(scope).text(fold(query)))); }
   nearest(v: Float32Array, scope: Scope, limit: number, floor: number) { return this.#hits(this.#call(OP.nearest, new Request().num(limit).float(floor).scope(scope).floats(v))); }
-  /** Existing entries whose name says the same thing as `claim`, closest first. All of them, so leave out what does not count before stopping at a few. */
-  lookalikes(space: number, kind: number, claim: string, threshold: number) { return this.#hits(this.#call(OP.lookalikes, new Request().num(space).num(kind).float(threshold).text(fold(claim)))); }
-  /** Pairs of names that say the same thing, among documents in force or scheduled. Each comes with a number above 0 for its entry, whose own versions are never paired. */
-  competing(threshold: number, limit: number, standing: [doc: number, entry: number][]): [number, number, number][] {
-    const r = new Request().float(threshold).num(limit).num(standing.length);
-    for (const [doc, entry] of standing) r.num(doc).num(entry);
-    const v = this.#call(OP.competing, r);
-    return Array.from({ length: v.getUint32(0, true) }, (_, i) => [v.getUint32(4 + i * 12, true), v.getUint32(8 + i * 12, true), v.getFloat32(12 + i * 12, true)]);
+  /** Existing entries whose name says the same thing as `claim`, closest first: all that `scope` may read, so leave out what does not count before stopping at a few. How rare a word is counts the names in `scope` alone. */
+  lookalikes(scope: Scope, space: number, kind: number, claim: string, threshold: number) { return this.#hits(this.#call(OP.lookalikes, new Request().num(space).num(kind).float(threshold).scope(scope).text(fold(claim)))); }
+  /** Pairs of entries that say the same thing to `scope`, closest first: `limit` of them and all that tie with the last. `stopped` means there are more than `total`. */
+  competing(scope: Scope, threshold: number, limit: number): { total: number; stopped: boolean; pairs: [number, number, number][] } {
+    const v = this.#call(OP.competing, new Request().float(threshold).num(limit).scope(scope));
+    return { total: v.getUint32(0, true), stopped: v.getUint32(4, true) === 1, pairs: Array.from({ length: v.getUint32(8, true) }, (_, i) => [v.getUint32(12 + i * 12, true), v.getUint32(16 + i * 12, true), v.getFloat32(20 + i * 12, true)]) };
   }
   versioned(name: string, key: boolean, dates: boolean, allowed: string[]): string {
     const r = new Request().num(key ? 1 : 0).num(dates ? 1 : 0).text(fold(name)).num(allowed.length);

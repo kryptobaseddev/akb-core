@@ -2,8 +2,7 @@
 //! Text is ranked by BM25 with misspelling repair, vectors by cosine, and new names are compared with existing ones.
 
 use crate::text::{distance, is_filler, is_question, is_stop, stem, words};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 const HEAD_WEIGHT: f32 = 4.0;
@@ -22,9 +21,10 @@ struct Term {
     postings: Vec<Posting>,
     /// Postings of documents since removed. Searches skip them, and they are cleared once they are half the list.
     dead: usize,
-    /// How many names use this word, and those for which it is one of the rarer ones.
-    named: u32,
+    /// The names for which this word is one of the rarer ones.
     claims: Vec<u32>,
+    /// Made from the word alone, to order words that are used equally often.
+    place: u64,
 }
 struct Doc {
     audience: u32,
@@ -36,8 +36,9 @@ struct Doc {
 }
 /// What an entry says it is about.
 struct Claim {
-    kind: u32,
     terms: Vec<u32>,
+    /// Made from the text alone, so names can be visited in an order that does not depend on what happened before.
+    place: u64,
 }
 /// A claim in one cache line, enough to rule out most candidates without looking further.
 #[derive(Clone, Copy, Default)]
@@ -46,11 +47,26 @@ struct Gist {
     words: u32,
     kind: u32,
     space: u32,
+    /// The entry it names. Versions of one entry are not rivals.
+    entry: u32,
+    /// Who may read what that entry says now, which may be less than who may read this name. NOBODY while it says nothing yet.
+    shown: u32,
+}
+impl Gist {
+    /// Whether two names may be this close.
+    fn may_be(&self, o: &Gist, threshold: f32) -> bool {
+        // Each bit only this name has stands for at least one word the other lacks.
+        let shared = self.words - (self.bits & !o.bits).count_ones();
+        o.kind == self.kind && o.space == self.space && 2.0 * shared as f32 >= threshold * (self.words + o.words) as f32
+    }
 }
 fn bits(terms: &[u32]) -> u64 {
     terms.iter().fold(0, |b, t| b | 1 << (t.wrapping_mul(0x9E37_79B1) >> 26))
 }
+/// The audience of an entry with nothing in force.
+pub const NOBODY: u32 = u32::MAX;
 /// Which documents a caller may see.
+#[derive(Clone, PartialEq, Default)]
 pub struct Scope {
     pub audiences: Vec<u32>,
     pub spaces: Vec<u32>,
@@ -59,6 +75,39 @@ impl Scope {
     fn sees(&self, d: &Doc) -> bool {
         self.audiences.contains(&d.audience) && self.spaces.contains(&d.space)
     }
+}
+/// The names one kind of caller may read. How rare a word is counts these alone, or a score would tell of the others.
+#[derive(Default)]
+struct Caller {
+    scope: Scope,
+    names: u32,
+    /// How many of them use each word.
+    named: Vec<u32>,
+    /// The last answer, with the names, the threshold and the limit it was for.
+    rivals: Option<(u64, (f32, usize), Rivals)>,
+}
+impl Caller {
+    fn rarity(&self, term: u32) -> f32 {
+        idf(self.names, self.named.get(term as usize).map_or(0, |&n| n as usize))
+    }
+    fn count(&mut self, terms: &[u32], more: bool) {
+        let by = |n: &mut u32| *n = if more { *n + 1 } else { *n - 1 };
+        by(&mut self.names);
+        for &t in terms {
+            if self.named.len() <= t as usize {
+                self.named.resize(t as usize + 1, 0);
+            }
+            by(&mut self.named[t as usize]);
+        }
+    }
+}
+/// Entries that read alike, closest first.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Rivals {
+    pub pairs: Vec<(u32, u32, f32)>,
+    /// How many there are, or at least this many when the search stopped early.
+    pub total: u32,
+    pub stopped: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
@@ -93,6 +142,11 @@ impl Hasher for Quick {
         self.0
     }
 }
+fn hash(text: &[u8]) -> u64 {
+    let mut h = Quick::default();
+    h.write(text);
+    h.finish()
+}
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
 
 #[derive(Default)]
@@ -109,30 +163,33 @@ pub struct Index {
     gists: Vec<Gist>,
     /// How many documents each audience and space holds, and their length.
     sizes: HashMap<(u32, u32), (u32, f64)>,
-    /// Names held, for weighing the words in them.
-    count: u32,
-    /// Pairs of names that may be one topic with the best score each could get, best first,
-    /// and which names they were worked out for.
-    pairs: Vec<(u32, u32, f32)>,
-    paired: Vec<bool>,
-    /// Names not looked at yet.
-    waiting: Vec<(u32, u32, String)>,
+    /// Changes with the names held and with nothing else, so an entry that changes but keeps its name leaves it as it was.
+    state: u64,
+    /// The callers asked for last.
+    callers: Vec<Caller>,
+    /// Names not looked at yet: document, kind, entry, who may read what that says now, and text.
+    waiting: Vec<(u32, u32, u32, u32, String)>,
     // Reused between searches.
     scores: Vec<f32>,
     touched: Vec<u32>,
     seen: Vec<bool>,
 }
 
-/// Close pairs kept at once.
+/// So many close pairs are a problem to fix first, and a comparison that looks at so many names for them is one no one waits for.
 const MOST_PAIRS: usize = 100_000;
+const MOST_LOOKS: usize = 100_000_000;
+/// Callers remembered at once. Most stores have a few, one for each audience.
+const MOST_CALLERS: usize = 16;
 /// The lowest threshold `lookalikes` answers for.
 const LOOSEST: f32 = 0.5;
 /// The words of a name that any close match must share one of. Two names this close have at least `need` words in
 /// common, so with all words in one fixed order the last one they share is among the last `len - need + 1` of each.
 /// New words get higher numbers, so the last ones are the rarer ones and few names need comparing.
 fn telling(terms: &[u32], threshold: f32) -> &[u32] {
-    let need = (threshold / (2.0 - threshold) * terms.len() as f32 - 1e-4).ceil() as usize;
-    &terms[need.max(1).min(terms.len().max(1)) - 1..]
+    &terms[terms.len().min(need(terms.len(), threshold) - 1)..]
+}
+fn need(words: usize, threshold: f32) -> usize {
+    ((threshold / (2.0 - threshold) * words as f32 - 1e-4).ceil() as usize).max(1)
 }
 
 /// How many words two sorted names have in common.
@@ -176,7 +233,7 @@ impl Index {
             return id;
         }
         let id = self.terms.len() as u32;
-        self.terms.push(Term { chars: w.chars().collect(), postings: Vec::new(), dead: 0, named: 0, claims: Vec::new() });
+        self.terms.push(Term { chars: w.chars().collect(), postings: Vec::new(), dead: 0, claims: Vec::new(), place: hash(w.as_bytes()) });
         self.ids.insert(w.to_string(), id);
         id
     }
@@ -221,36 +278,52 @@ impl Index {
             self.terms[t as usize].postings.push(Posting { doc, weight });
         }
         if let Some((kind, text)) = claim {
-            self.name(doc, kind, text);
+            self.name(doc, kind, doc, audience, text);
         }
         self.gists.push(Gist::default());
         self.docs.push(Some(Doc { audience, space, length, terms: found.into_iter().map(|x| x.0).collect(), claim: None, vector: None }));
-        self.count += 1;
         let size = self.sizes.entry((audience, space)).or_default();
         size.0 += 1;
         size.1 += f64::from(length);
         doc
     }
-    /// Says what a document is about, so it can be compared with others of its kind.
-    pub fn name(&mut self, doc: u32, kind: u32, text: &str) {
-        self.waiting.push((doc, kind, text.to_string()));
+    /// Says what a document is about, so it can be compared with those of other entries of its kind. No text takes its name away.
+    pub fn name(&mut self, doc: u32, kind: u32, entry: u32, shown: u32, text: &str) {
+        self.waiting.push((doc, kind, entry, shown, text.to_string()));
     }
     /// Only comparing names needs them split and listed, so a program that just reads never pays for it.
     fn settle(&mut self) {
-        for (doc, kind, text) in std::mem::take(&mut self.waiting) {
-            if self.docs.get(doc as usize).is_none_or(Option::is_none) {
+        for (doc, kind, entry, shown, text) in std::mem::take(&mut self.waiting) {
+            self.forget(doc);
+            if text.is_empty() || self.docs.get(doc as usize).is_none_or(Option::is_none) {
                 continue;
             }
             let terms = self.claim_terms(&text);
-            for &t in &terms {
-                self.terms[t as usize].named += 1;
-            }
             for &t in telling(&terms, LOOSEST) {
-                self.terms[t as usize].claims.push(doc);
+                let c = &mut self.terms[t as usize].claims;
+                c.insert(c.partition_point(|&d| d < doc), doc);
             }
             if let Some(d) = &mut self.docs[doc as usize] {
-                self.gists[doc as usize] = Gist { bits: bits(&terms), words: terms.len() as u32, kind, space: d.space };
-                d.claim = Some(Claim { kind, terms });
+                self.gists[doc as usize] = Gist { bits: bits(&terms), words: terms.len() as u32, kind, space: d.space, entry, shown };
+                d.claim = Some(Claim { terms, place: hash(text.as_bytes()) });
+            }
+            self.counted(doc, true);
+        }
+    }
+    /// Keeps up what is known about all names when one comes or goes.
+    fn counted(&mut self, doc: u32, more: bool) {
+        let Some(d) = &self.docs[doc as usize] else { return };
+        let Some(c) = &d.claim else { return };
+        let (g, mut mark) = (self.gists[doc as usize], Quick::default());
+        for x in [d.audience, g.shown, g.space, g.kind, g.entry].iter().chain(&c.terms) {
+            mark.write_u32(*x);
+        }
+        // Where it is visited too, or a name that only puts its words in another order would keep an answer that a fresh copy does not give.
+        mark.write(&c.place.to_le_bytes());
+        self.state = if more { self.state.wrapping_add(mark.finish()) } else { self.state.wrapping_sub(mark.finish()) };
+        for r in &mut self.callers {
+            if r.scope.sees(d) {
+                r.count(&c.terms, more);
             }
         }
     }
@@ -266,7 +339,21 @@ impl Index {
         terms
     }
 
+    fn forget(&mut self, doc: u32) {
+        if self.docs.get(doc as usize).is_none_or(Option::is_none) {
+            return;
+        }
+        self.counted(doc, false);
+        let Some(claim) = self.docs[doc as usize].as_mut().and_then(|d| d.claim.take()) else { return };
+        for &t in telling(&claim.terms, LOOSEST) {
+            let c = &mut self.terms[t as usize].claims;
+            if let Ok(i) = c.binary_search(&doc) {
+                c.remove(i);
+            }
+        }
+    }
     pub fn remove(&mut self, doc: u32) {
+        self.forget(doc);
         let Some(d) = self.docs.get_mut(doc as usize).and_then(Option::take) else { return };
         for t in d.terms {
             let term = &mut self.terms[t as usize];
@@ -277,17 +364,6 @@ impl Index {
                 term.dead = 0;
             }
         }
-        let claimed = d.claim.map(|c| c.terms).unwrap_or_default();
-        for &t in &claimed {
-            self.terms[t as usize].named -= 1;
-        }
-        for &t in telling(&claimed, LOOSEST) {
-            let c = &mut self.terms[t as usize].claims;
-            if let Ok(i) = c.binary_search(&doc) {
-                c.remove(i);
-            }
-        }
-        self.count -= 1;
         if let Some(size) = self.sizes.get_mut(&(d.audience, d.space)) {
             size.0 -= 1;
             size.1 -= f64::from(d.length);
@@ -418,10 +494,27 @@ impl Index {
         top(hits, limit)
     }
 
-    /// Entries of the same kind and space whose name covers the same ground as `text`, closest first. All of them: the
-    /// caller knows which ones count, and can only stop at a few once the others are gone.
-    pub fn lookalikes(&mut self, space: u32, kind: u32, text: &str, threshold: f32) -> Vec<Hit> {
+    /// The names this caller may read. Kept up to date from here on, last in line to be forgotten.
+    fn caller(&mut self, scope: &Scope) -> Caller {
         self.settle();
+        if let Some(at) = self.callers.iter().position(|r| r.scope == *scope) {
+            return self.callers.remove(at);
+        }
+        let mut r = Caller { scope: scope.clone(), ..Caller::default() };
+        for d in self.docs.iter().flatten() {
+            if let Some(c) = d.claim.as_ref().filter(|_| scope.sees(d)) {
+                r.count(&c.terms, true);
+            }
+        }
+        if self.callers.len() >= MOST_CALLERS {
+            self.callers.remove(0);
+        }
+        r
+    }
+    /// Entries of the same kind and space whose name covers the same ground as `text`, closest first. All that this caller may
+    /// read: only the caller knows which ones count, and can stop at a few once the others are gone.
+    pub fn lookalikes(&mut self, scope: &Scope, space: u32, kind: u32, text: &str, threshold: f32) -> Vec<Hit> {
+        let caller = self.caller(scope);
         // A question leaves nothing behind: words not seen before get numbers past the end of the list.
         let mut unseen: HashMap<String, usize> = HashMap::new();
         let mut terms = Vec::new();
@@ -438,40 +531,27 @@ impl Index {
         });
         terms.sort_unstable();
         terms.dedup();
-        self.alike(space, kind, &terms, threshold)
-    }
-    fn rarity(&self, term: u32) -> f32 {
-        idf(self.count, self.terms.get(term as usize).map_or(0, |t| t.named as usize))
-    }
-    fn alike(&mut self, space: u32, kind: u32, terms: &[u32], threshold: f32) -> Vec<Hit> {
         let mut hits = Vec::new();
-        for doc in self.near(space, kind, terms, threshold) {
-            let Some(c) = self.claim(doc) else { continue };
-            let score = self.sameness(terms, &c.terms, threshold);
+        for doc in self.near(space, kind, &terms, threshold) {
+            let Some(d) = self.docs[doc as usize].as_ref().filter(|d| scope.sees(d)) else { continue };
+            let Some(c) = &d.claim else { continue };
+            let score = sameness(&caller, &terms, &c.terms, threshold);
             if score >= threshold {
                 hits.push(Hit { doc, score });
             }
         }
-        top(hits, usize::MAX)
+        self.callers.push(caller);
+        hits.sort_unstable_by(best_first);
+        hits
     }
-    fn claim(&self, doc: u32) -> Option<&Claim> {
-        self.docs[doc as usize].as_ref().and_then(|d| d.claim.as_ref())
-    }
-    /// Names that may be this close. How rare a word is plays no part, so a name leaves or joins only when it changes.
+    /// Names that may be this close.
     fn near(&mut self, space: u32, kind: u32, terms: &[u32], threshold: f32) -> Vec<u32> {
-        let mine = bits(terms);
+        let like = Gist { bits: bits(terms), words: terms.len() as u32, kind, space, ..Gist::default() };
         let mut found = Vec::new();
         self.seen.resize(self.docs.len(), false);
         for &t in telling(terms, threshold) {
-            let Some(term) = self.terms.get(t as usize) else { continue };
-            for &d in &term.claims {
-                let g = self.gists[d as usize];
-                // Each bit only this name has stands for at least one word the other lacks.
-                let shared = terms.len() as u32 - (mine & !g.bits).count_ones();
-                if g.kind != kind || g.space != space || 2.0 * (shared as f32) < threshold * (terms.len() as u32 + g.words) as f32 {
-                    continue;
-                }
-                if !std::mem::replace(&mut self.seen[d as usize], true) {
+            for &d in self.terms.get(t as usize).map(|x| &x.claims).into_iter().flatten() {
+                if like.may_be(&self.gists[d as usize], threshold) && !std::mem::replace(&mut self.seen[d as usize], true) {
                     found.push(d);
                 }
             }
@@ -481,84 +561,123 @@ impl Index {
         }
         found
     }
-    /// 0 to 1. When each name has a word the other lacks they may be siblings ("EU window", "US window"),
-    /// so rarer words count for more. When one name contains the other, every word counts the same.
-    fn sameness(&self, a: &[u32], b: &[u32], threshold: f32) -> f32 {
-        let both = shared(a, b);
-        let plain = overlap(both, a, b);
-        // Rare words usually differ and common ones match, so weighing them hardly ever raises a poor score.
-        if both == a.len() || both == b.len() || plain < threshold {
-            return plain;
-        }
-        let weigh = |list: &[u32]| list.iter().map(|&t| self.rarity(t)).sum::<f32>();
-        let shared: f32 = a.iter().filter(|t| b.binary_search(t).is_ok()).map(|&t| self.rarity(t)).sum();
-        plain.min(2.0 * shared / (weigh(a) + weigh(b)))
-    }
 
-    /// Every pair of existing entries that look like the same thing, closest first, for a curator to settle.
-    /// `standing` holds the documents that count, each with a number above 0 for its entry: a version that ended competes
-    /// with nothing, and versions of one entry are not rivals.
-    /// Only names that count since the last call are compared, so this costs as much as the change.
-    /// Pairs as close as the last one asked for all come along, so the caller can order ties by name.
-    pub fn competing(&mut self, threshold: f32, limit: usize, standing: &[(u32, u32)]) -> Vec<(u32, u32, f32)> {
-        self.settle();
-        let mut entry = vec![0; self.docs.len()];
-        for &(doc, of) in standing {
-            entry[doc as usize] = of;
-        }
-        self.pairs.retain(|&(a, b, _)| entry[a as usize] > 0 && entry[b as usize] > 0);
-        self.paired.resize(entry.len(), false);
-        for (paired, of) in self.paired.iter_mut().zip(&entry) {
-            *paired &= *of > 0;
-        }
-        for i in 0..entry.len() as u32 {
-            if entry[i as usize] == 0 || std::mem::replace(&mut self.paired[i as usize], true) {
-                continue;
+    /// Every pair of entries that look like the same thing to this caller, closest first, for a curator to settle: the first
+    /// `limit`, with all that are as close as the last of them, so the caller can order ties by name.
+    pub fn competing(&mut self, scope: &Scope, threshold: f32, limit: usize) -> Rivals {
+        let mut caller = self.caller(scope);
+        let found = match caller.rivals.take() {
+            Some((state, asked, found)) if state == self.state && asked == (threshold, limit) => found,
+            _ => {
+                // Which names are visited first only matters to a search that stops early. Whether it does is the same in any order.
+                let found = self.rivals(&caller, threshold, limit, false);
+                if found.stopped { self.rivals(&caller, threshold, limit, true) } else { found }
             }
-            let Some(d) = &self.docs[i as usize] else { continue };
-            let Some(c) = &d.claim else { continue };
-            let (space, kind, terms) = (d.space, c.kind, c.terms.clone());
-            for other in self.near(space, kind, &terms, threshold) {
-                // Two new names meet twice, so the later one takes the pair.
-                if !self.paired[other as usize] || entry[other as usize] == entry[i as usize] {
+        };
+        caller.rivals = Some((self.state, (threshold, limit), found.clone()));
+        self.callers.push(caller);
+        found
+    }
+    /// With the words of every name in one order, rarest first, two names that are close share one near the start of both. How near
+    /// follows from their number for a name inside another, and else from their weight too. So a family of siblings, each with a rare
+    /// word of its own, is hardly looked at, however large it is: "Glove powder free S", "Glove powder free M".
+    /// With `placed` it does not follow the order in which names were first met, which is slower: two copies that hold the same names
+    /// stop at the same one.
+    fn rivals(&mut self, caller: &Caller, threshold: f32, limit: usize, placed: bool) -> Rivals {
+        let mut order: Vec<u32> = (0..caller.named.len() as u32).filter(|&t| caller.named[t as usize] > 0).collect();
+        order.sort_by_cached_key(|&t| (caller.named[t as usize], self.terms[t as usize].place));
+        let mut ranks = vec![0u32; caller.named.len()];
+        for (&t, rank) in order.iter().zip(0..) {
+            ranks[t as usize] = rank;
+        }
+        let weights: Vec<f32> = order.iter().map(|&t| caller.rarity(t)).collect();
+        // The names met so far under their first word, under the others that weigh enough, and under the rest that count for a name inside another.
+        let mut lists: [Vec<Vec<u32>>; 3] = std::array::from_fn(|_| vec![Vec::new(); order.len()]);
+        let (mut pairs, mut looks, mut stopped) = (Vec::new(), 0, false);
+        let (mut mine, mut found) = (Vec::<u32>::new(), Vec::<u32>::new());
+        // What each name weighs, and each word of the name at hand.
+        let (mut totals, mut own) = (vec![0f32; self.docs.len()], vec![0f32; ranks.len()]);
+        self.seen.resize(self.docs.len(), false);
+        let mut names: Vec<(u64, u32, &Claim)> = (0u32..)
+            .zip(&self.docs)
+            .filter_map(|(doc, d)| d.as_ref().filter(|d| caller.scope.sees(d) && caller.scope.audiences.contains(&self.gists[doc as usize].shown)).and_then(|d| d.claim.as_ref()).map(|c| (c.place, doc, c)))
+            .filter(|(.., c)| !c.terms.is_empty())
+            .collect();
+        if placed {
+            names.sort_unstable_by_key(|n| (n.0, n.1));
+        }
+        for (n, &(place, doc, c)) in names.iter().enumerate() {
+            let g = self.gists[doc as usize];
+            mine.clear();
+            mine.extend(c.terms.iter().map(|&t| ranks[t as usize]));
+            mine.sort_unstable();
+            let inside = mine.len() + 1 - need(mine.len(), threshold);
+            let total: f32 = mine.iter().map(|&r| weights[r as usize]).sum();
+            totals[doc as usize] = total;
+            c.terms.iter().for_each(|&t| own[t as usize] = weights[ranks[t as usize] as usize]);
+            let (mut left, mut heavy) = (total, 0);
+            while heavy < inside && (heavy == 0 || left >= threshold / (2.0 - threshold) * total * 0.999) {
+                left -= weights[mine[heavy] as usize];
+                heavy += 1;
+            }
+            for (at, &r) in mine[..inside].iter().enumerate() {
+                for list in &lists[..if at == 0 { 3 } else if at < heavy { 2 } else { 1 }] {
+                    let list = &list[r as usize];
+                    looks += list.len();
+                    for &other in list {
+                        let o = &self.gists[other as usize];
+                        if o.entry != g.entry && g.may_be(o, threshold) && !std::mem::replace(&mut self.seen[other as usize], true) {
+                            found.push(other);
+                        }
+                    }
+                }
+                lists[if at == 0 { 0 } else if at < heavy { 1 } else { 2 }][r as usize].push(doc);
+            }
+            for other in found.drain(..) {
+                self.seen[other as usize] = false;
+                let Some(o) = self.docs[other as usize].as_ref().and_then(|d| d.claim.as_ref()) else { continue };
+                // Most are not close, which takes far less to see than how close they are.
+                let (both, weight) = o.terms.iter().map(|&t| own[t as usize]).fold((0, 0.0), |(n, sum), w| (n + usize::from(w > 0.0), sum + w));
+                if both < c.terms.len().min(o.terms.len()) && 2.0 * weight < threshold * 0.999 * (total + totals[other as usize]) {
                     continue;
                 }
-                let Some(o) = self.claim(other) else { continue };
-                let most = overlap(shared(&terms, &o.terms), &terms, &o.terms);
-                if most >= threshold {
-                    self.pairs.push((other, i, most));
+                let score = sameness(caller, &c.terms, &o.terms, threshold);
+                if score >= threshold {
+                    let e = self.gists[other as usize].entry;
+                    pairs.push((e.min(g.entry), e.max(g.entry), score));
                 }
             }
-            // So many near-copies are a problem to fix first. The rest wait their turn.
-            if self.pairs.len() >= MOST_PAIRS {
+            c.terms.iter().for_each(|&t| own[t as usize] = 0.0);
+            // Names that read the same in two spaces have one place, so they go together.
+            if (pairs.len() >= MOST_PAIRS || looks >= MOST_LOOKS) && names.get(n + 1).is_none_or(|next| next.0 != place) {
+                stopped = true;
                 break;
             }
         }
-        // Already in order but for the new ones at the end.
-        self.pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let mut out: Vec<(u32, u32, f32)> = Vec::new();
-        // The scores that make the list so far, worst on top. Scores are positive, so their bits sort as they do.
-        let mut best = BinaryHeap::new();
-        for &(a, b, most) in &self.pairs {
-            if best.len() >= limit && best.peek().is_some_and(|w: &Reverse<u32>| most.to_bits() < w.0) {
-                break;
-            }
-            let (Some(x), Some(y)) = (self.claim(a), self.claim(b)) else { continue };
-            let score = self.sameness(&x.terms, &y.terms, threshold);
-            if score >= threshold {
-                out.push((a, b, score));
-                best.push(Reverse(score.to_bits()));
-                if best.len() > limit {
-                    best.pop();
-                }
-            }
+        // Two entries may pair through more than one version.
+        pairs.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.total_cmp(&a.2)));
+        pairs.dedup_by_key(|p| (p.0, p.1));
+        pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let total = pairs.len() as u32;
+        if let Some(last) = pairs.get(limit.saturating_sub(1)).map(|p| p.2) {
+            pairs.truncate(pairs.partition_point(|p| p.2 >= last));
         }
-        out.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
-        if let Some(last) = out.get(limit.saturating_sub(1)).map(|p| p.2) {
-            out.truncate(out.partition_point(|p| p.2 >= last));
-        }
-        out
+        Rivals { pairs, total, stopped }
     }
+}
+/// 0 to 1. When each name has a word the other lacks they may be siblings ("EU window", "US window"),
+/// so rarer words count for more. When one name contains the other, every word counts the same.
+fn sameness(caller: &Caller, a: &[u32], b: &[u32], threshold: f32) -> f32 {
+    let both = shared(a, b);
+    let plain = overlap(both, a, b);
+    // Rare words usually differ and common ones match, so weighing them hardly ever raises a poor score.
+    if both == a.len() || both == b.len() || plain < threshold {
+        return plain;
+    }
+    let weigh = |list: &[u32]| list.iter().map(|&t| f64::from(caller.rarity(t))).sum::<f64>();
+    let shared: f64 = a.iter().filter(|t| b.binary_search(t).is_ok()).map(|&t| f64::from(caller.rarity(t))).sum();
+    // Rounded, so the order in which words were first met never shows.
+    plain.min(((2.0 * shared / (weigh(a) + weigh(b)) * 1e6).round() / 1e6) as f32)
 }
 
 /// Written in lanes so the compiler can use SIMD.
@@ -579,10 +698,6 @@ mod tests {
     use super::*;
     fn all() -> Scope {
         Scope { audiences: vec![0, 1], spaces: vec![0] }
-    }
-    /// Every one of these an entry of its own.
-    fn each(docs: &[u32]) -> Vec<(u32, u32)> {
-        docs.iter().map(|&d| (d, d + 1)).collect()
     }
     fn sample() -> Index {
         let mut x = Index::default();
@@ -620,7 +735,7 @@ mod tests {
             assert_eq!(a.search(q, &all(), 10), b.search(q, &all(), 10), "{q}");
         }
         assert!(b.nearest(vec![1.0, 0.0], &all(), 5, 0.0).is_empty());
-        assert!(b.lookalikes(0, 0, "return parcel", 0.75).is_empty());
+        assert!(b.lookalikes(&all(), 0, 0, "return parcel", 0.75).is_empty());
     }
     #[test]
     fn ranking_a_few_agrees_with_ranking_all() {
@@ -635,12 +750,12 @@ mod tests {
     #[test]
     fn lookalikes_are_rewordings_not_siblings() {
         let mut x = sample();
-        assert_eq!(x.lookalikes(0, 0, "return window days Return window days", 0.75)[0].doc, 0);
-        assert!(x.lookalikes(0, 1, "return window", 0.75).is_empty(), "another kind");
-        assert!(x.lookalikes(7, 0, "return window", 0.75).is_empty(), "another space");
+        assert_eq!(x.lookalikes(&all(), 0, 0, "return window days Return window days", 0.75)[0].doc, 0);
+        assert!(x.lookalikes(&all(), 0, 1, "return window", 0.75).is_empty(), "another kind");
+        assert!(x.lookalikes(&Scope { audiences: vec![0], spaces: vec![7] }, 7, 0, "return window", 0.75).is_empty(), "another space");
         x.add(0, 0, "", "", Some((0, "returns window eu")));
-        assert!(x.lookalikes(0, 0, "returns window us", 0.75).iter().all(|h| h.doc == 0));
-        let pairs = x.competing(0.75, 10, &each(&[0, 1, 2, 3]));
+        assert!(x.lookalikes(&all(), 0, 0, "returns window us", 0.75).iter().all(|h| h.doc == 0));
+        let pairs = x.competing(&all(), 0.75, 10).pairs;
         assert_eq!((pairs[0].0, pairs[0].1), (0, 3));
     }
     #[test]
@@ -660,15 +775,15 @@ mod tests {
             x.add(0, 0, "", "", Some((0, &name.join(" "))));
             names.push(name.join(" "));
         }
-        x.settle();
+        let caller = x.caller(&all());
         for threshold in [0.5, 0.75] {
             for n in &names {
                 let terms = x.claim_terms(n);
-                let all: Vec<Hit> = (0..300)
-                    .map(|doc| Hit { doc, score: x.sameness(&terms, &x.docs[doc as usize].as_ref().unwrap().claim.as_ref().unwrap().terms, threshold) })
+                let want: Vec<Hit> = (0..300)
+                    .map(|doc| Hit { doc, score: sameness(&caller, &terms, &x.docs[doc as usize].as_ref().unwrap().claim.as_ref().unwrap().terms, threshold) })
                     .filter(|h| h.score >= threshold)
                     .collect();
-                assert_eq!(x.lookalikes(0, 0, n, threshold), top(all, usize::MAX), "{n}");
+                assert_eq!(x.lookalikes(&all(), 0, 0, n, threshold), top(want, usize::MAX), "{n}");
             }
         }
     }
@@ -699,27 +814,163 @@ mod tests {
                 v.sort();
                 v
             };
-            for limit in [1000, 5] {
-                let docs = |by: &HashMap<u32, String>| each(&by.keys().copied().collect::<Vec<_>>());
-                assert_eq!(told(kept.competing(0.75, limit, &docs(&old)), &old), told(fresh.competing(0.75, limit, &docs(&names)), &names));
+            assert_eq!(told(kept.competing(&all(), 0.75, usize::MAX).pairs, &old), told(fresh.competing(&all(), 0.75, usize::MAX).pairs, &names));
+            // A name may go and come back, before or after anyone looks.
+            if let Some((doc, name)) = held.first() {
+                kept.name(*doc, 0, *doc, 0, "");
+                if next(2) == 0 {
+                    assert!(kept.competing(&all(), 0.75, 10).pairs.iter().all(|p| p.0 != *doc && p.1 != *doc));
+                }
+                kept.name(*doc, 0, *doc, 0, name);
+                assert_eq!(told(kept.competing(&all(), 0.75, usize::MAX).pairs, &old), told(fresh.competing(&all(), 0.75, usize::MAX).pairs, &names));
             }
         }
     }
     #[test]
+    fn rivals_are_those_found_by_comparing_every_two_names() {
+        let mut seed = 5u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let mut compared = 0;
+        // Few words make many close names, and many words make few.
+        for (words, names) in [(6, 200), (12, 400), (60, 600), (400, 600)] {
+            let mut x = Index::default();
+            for i in 0..names as u32 {
+                // The smaller of two draws, so some words are common and some rare.
+                let name = (0..next(8) + 1).map(|_| format!("w{}", next(words).min(next(words)))).collect::<Vec<_>>().join(" ");
+                let doc = x.add(next(3) as u32, next(4) as u32 / 3, "", "", None);
+                x.name(doc, next(4) as u32 / 3, i - i % 7 % 2, if next(9) == 0 { 2 } else { 0 }, &name);
+            }
+            for scope in [all(), Scope { audiences: vec![0, 1, 2], spaces: vec![0, 1] }] {
+                let caller = x.caller(&scope);
+                let may = |d: usize| scope.sees(x.docs[d].as_ref().unwrap()) && scope.audiences.contains(&x.gists[d].shown);
+                let terms = |d: usize| &x.docs[d].as_ref().unwrap().claim.as_ref().unwrap().terms;
+                let mut want = std::collections::BTreeMap::new();
+                for a in (0..names).filter(|&d| may(d)) {
+                    for b in (0..a).filter(|&d| may(d)) {
+                        let (g, o) = (x.gists[a], x.gists[b]);
+                        let score = sameness(&caller, terms(a), terms(b), 0.75);
+                        if (g.space, g.kind) == (o.space, o.kind) && g.entry != o.entry && score >= 0.75 {
+                            let best = want.entry((g.entry.min(o.entry), g.entry.max(o.entry))).or_insert(score);
+                            *best = best.max(score);
+                        }
+                    }
+                }
+                x.callers.push(caller);
+                let found = x.competing(&scope, 0.75, usize::MAX);
+                assert!(!found.stopped);
+                compared += want.len();
+                assert_eq!(found.total as usize, want.len());
+                assert!(found.pairs.is_sorted_by(|a, b| a.2 >= b.2));
+                assert_eq!(found.pairs.iter().map(|p| ((p.0, p.1), p.2)).collect::<std::collections::BTreeMap<_, _>>(), want, "{words} words");
+                // The first few come with all that tie with the last of them.
+                let few = x.competing(&scope, 0.75, 3);
+                assert_eq!((few.total, &few.pairs[..]), (found.total, &found.pairs[..found.pairs.partition_point(|p| p.2 >= found.pairs.get(2).map_or(0.0, |x| x.2))]));
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+    #[test]
+    fn siblings_and_hidden_names_never_crowd_out_a_rival() {
+        let everyone = Scope { audiences: vec![0, 1], spaces: vec![0] };
+        let public = Scope { audiences: vec![0], spaces: vec![0] };
+        for audience in [0, 1] {
+            let mut x = Index::default();
+            for i in 0..3000 {
+                x.add(audience, 0, "", "", Some((0, &format!("nitrile examination glove powder free x{i}"))));
+            }
+            // Many names that do compete, which only some may see.
+            for _ in 0..500 {
+                x.add(1, 0, "", "", Some((0, "merger price plan")));
+            }
+            let (a, b) = (x.add(0, 0, "", "", Some((0, "ups pickup cutoff"))), x.add(0, 0, "", "", Some((0, "ups pickup cutoff time"))));
+            assert_eq!(x.competing(&public, 0.75, 10), Rivals { pairs: vec![(a, b, 6.0 / 7.0)], total: 1, stopped: false });
+            assert!(x.competing(&everyone, 0.75, 10).stopped);
+        }
+    }
+    #[test]
+    fn a_search_that_stops_early_does_not_depend_on_what_happened_before() {
+        let mut seed = 3u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let scope = Scope { audiences: vec![0], spaces: vec![0, 1] };
+        let name = |i: usize, turn: usize| format!("acme nitrile examination glove powder free textured blue disposable box hundred count x{i} y{}", turn % 7);
+        // Among many others, or the words the family shares would be too common to count.
+        let others = |x: &mut Index| (0..10_000).for_each(|i| { x.add(0, 0, "", "", Some((1, &format!("z{i}")))); });
+        let mut kept = Index::default();
+        let mut held: Vec<(u32, usize)> = (0..700).map(|i| (kept.add(0, i as u32 % 2, "", "", None), 0)).collect();
+        for (i, h) in held.iter().enumerate() {
+            kept.name(h.0, 0, i as u32, 0, &name(i / 2, 0));
+        }
+        others(&mut kept);
+        for _ in 0..3 {
+            for _ in 0..100 {
+                let i = next(held.len());
+                kept.remove(held[i].0);
+                held[i] = (kept.add(0, i as u32 % 2, "", "", None), next(100));
+                kept.name(held[i].0, 0, i as u32, 0, &name(i / 2, held[i].1));
+            }
+            let mut fresh = Index::default();
+            others(&mut fresh);
+            for i in (0..held.len()).rev() {
+                // Another order, and other numbers for the spaces.
+                let doc = fresh.add(0, 1 - i as u32 % 2, "", "", None);
+                fresh.name(doc, 0, i as u32, 0, &name(i / 2, held[i].1));
+            }
+            let (a, b) = (kept.competing(&scope, 0.5, usize::MAX), fresh.competing(&scope, 0.5, usize::MAX));
+            assert!(a.stopped);
+            assert_eq!(a, b);
+        }
+    }
+    #[test]
+    fn a_score_says_nothing_about_names_the_caller_may_not_read() {
+        let public = Scope { audiences: vec![0], spaces: vec![0] };
+        let (mut with, mut without) = (Index::default(), Index::default());
+        for x in [&mut with, &mut without] {
+            for name in ["courier pickup hours monday", "courier pickup hours friday", "ups cutoff", "fedex cutoff"] {
+                x.add(0, 0, "", "", Some((0, name)));
+            }
+        }
+        for asked in [false, true] {
+            for i in 0..60 {
+                with.add(1, i % 2, "", "", Some((0, &format!("monday friday deal{i} {asked}"))));
+            }
+            assert_eq!(with.competing(&public, 0.1, 10), without.competing(&public, 0.1, 10));
+            assert_eq!(with.lookalikes(&public, 0, 0, "courier pickup hours sunday", 0.5), without.lookalikes(&public, 0, 0, "courier pickup hours sunday", 0.5));
+        }
+    }
+    #[test]
+    fn versions_of_one_entry_are_not_rivals() {
+        let mut x = Index::default();
+        for entry in [0, 0, 1, 0] {
+            let doc = x.add(0, 0, "", "", None);
+            x.name(doc, 0, entry, 0, "returns window");
+        }
+        assert_eq!(x.competing(&all(), 0.75, 10), Rivals { pairs: vec![(0, 1, 1.0)], total: 1, stopped: false });
+    }
+    #[test]
     fn versions_of_one_entry_and_ended_ones_are_not_rivals() {
         let mut x = Index::default();
-        for _ in 0..4 {
-            x.add(0, 0, "", "", Some((0, "returns window")));
+        let of = [1, 1, 2, 1];
+        for _ in of {
+            x.add(0, 0, "", "", None);
         }
-        let mut told = |standing: &[(u32, u32)]| {
-            let mut pairs: Vec<_> = x.competing(0.75, 10, standing).into_iter().map(|p| (p.0, p.1)).collect();
-            pairs.sort_unstable();
-            pairs
+        // Each document is a version of an entry; those not named have ended.
+        let mut told = |standing: &[u32]| {
+            for (doc, entry) in (0..).zip(of) {
+                x.name(doc, 0, entry, 0, if standing.contains(&doc) { "returns window" } else { "" });
+            }
+            x.competing(&all(), 0.75, 10).pairs
         };
-        assert_eq!(told(&[(0, 1), (1, 1), (2, 2), (3, 1)]), [(0, 2), (1, 2), (2, 3)]);
+        assert_eq!(told(&[0, 1, 2, 3]), [(1, 2, 1.0)]);
         // One ends, and comes back.
-        assert_eq!(told(&[(1, 1), (2, 2), (3, 1)]), [(1, 2), (2, 3)]);
-        assert_eq!(told(&[(0, 1), (2, 2)]), [(2, 0)]);
+        assert_eq!(told(&[1, 2, 3]), [(1, 2, 1.0)]);
+        assert_eq!(told(&[0, 1, 3]), []);
+        assert_eq!(told(&[0, 2]), [(1, 2, 1.0)]);
     }
     #[test]
     fn vectors_rank_by_angle() {

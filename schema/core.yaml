@@ -2,7 +2,7 @@
 # A project adds kinds or fields with its own file: `extends: akb-core`.
 akb: "1.0"
 name: akb-core
-version: 1.3.0
+version: 1.4.0
 
 # Who may read. A reader sees its own audience plus everything it includes.
 # This is a graph, not a ladder: two audiences can both include `public`
@@ -30,6 +30,8 @@ spaces:
 #   governed     a rule others rely on; `approval.policy` decides how many people must agree
 # Field option `x-akb-name: true`: the field names something, so it may not hold a version.
 # Field option `x-akb-trigger: true`: the field says when the entry applies (files, commands, error codes, labels).
+# Field option `x-akb-relation: requires` (or `link`): the field lists keys of other entries. `requires` means this one rests on them:
+#   they cannot be retired while it stands, and it is marked when one of them changes. `link` only ties them together.
 #   spaces       space types it may live in (default: main, market, project)
 kinds:
   fact:
@@ -46,6 +48,8 @@ kinds:
       subject: { type: string, x-akb-name: true }
       attribute: { type: string, x-akb-name: true }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   qa:
     description: A question with one approved answer.
     identity: [question]
@@ -58,6 +62,8 @@ kinds:
       short_answer: { type: string, maxLength: 480, description: For SMS or voice }
       use: { enum: [verbatim, guidance], default: verbatim }
       notes: { type: string, x-akb-audience: internal, description: For agents only }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   policy:
     description: A rule the business commits to.
     governed: true
@@ -70,6 +76,8 @@ kinds:
       notes: { type: string, x-akb-audience: internal }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   procedure:
     description: Steps to follow, in order.
     review_days: 180
@@ -80,6 +88,8 @@ kinds:
       escalate_when: { type: array, items: { type: string } }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   decision:
     description: What was decided and why.
     governed: true
@@ -91,6 +101,8 @@ kinds:
       decided_by: { type: string }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   term:
     description: What a word means here.
     identity: [term]
@@ -99,6 +111,7 @@ kinds:
       term: { type: string, x-akb-name: true }
       definition: { type: string }
       aliases: { type: array, items: { type: string } }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
   article:
     description: Longer reference text in Markdown.
     review_days: 365
@@ -107,6 +120,8 @@ kinds:
       summary: { type: string }
       body: { type: string }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
+      part_of: { x-akb-relation: link, x-akb-audience: internal, description: "Keys of the larger things this belongs to" }
 
   # Memory: same engine, lower trust, private spaces.
   preference:
@@ -143,6 +158,7 @@ kinds:
       because: { type: string }
       phrasings: { type: array, items: { type: string }, description: "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts" }
       triggers: { x-akb-trigger: true }
+      depends_on: { x-akb-relation: requires, x-akb-audience: internal, description: "Keys of entries this rests on. When one changes, this is marked for another look" }
 
 # How many people must agree before a change counts, whoever wrote it. These only ever add
 # reviewers to what the policy below asks for. `solo` means one owner may act alone; `team` means

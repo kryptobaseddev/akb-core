@@ -1,8 +1,9 @@
 // Generated from schema/core.yaml by npm run generate. Do not edit.
-export const CORE_SCHEMA = {
+import type { SchemaFile } from "./schema.ts";
+export const CORE_SCHEMA: SchemaFile = {
   "akb": "1.0",
   "name": "akb-core",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "audiences": {
     "public": {},
     "internal": {
@@ -77,6 +78,16 @@ export const CORE_SCHEMA = {
             "type": "string"
           },
           "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -122,6 +133,16 @@ export const CORE_SCHEMA = {
           "type": "string",
           "x-akb-audience": "internal",
           "description": "For agents only"
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -165,6 +186,16 @@ export const CORE_SCHEMA = {
         },
         "triggers": {
           "x-akb-trigger": true
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -200,6 +231,16 @@ export const CORE_SCHEMA = {
         },
         "triggers": {
           "x-akb-trigger": true
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -235,6 +276,16 @@ export const CORE_SCHEMA = {
         },
         "triggers": {
           "x-akb-trigger": true
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -260,6 +311,11 @@ export const CORE_SCHEMA = {
           "items": {
             "type": "string"
           }
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -282,6 +338,16 @@ export const CORE_SCHEMA = {
             "type": "string"
           },
           "description": "Other ways people ask for this, in words the entry does not use. Helps search; left out of prompts"
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
+        },
+        "part_of": {
+          "x-akb-relation": "link",
+          "x-akb-audience": "internal",
+          "description": "Keys of the larger things this belongs to"
         }
       }
     },
@@ -375,6 +441,11 @@ export const CORE_SCHEMA = {
         },
         "triggers": {
           "x-akb-trigger": true
+        },
+        "depends_on": {
+          "x-akb-relation": "requires",
+          "x-akb-audience": "internal",
+          "description": "Keys of entries this rests on. When one changes, this is marked for another look"
         }
       }
     }

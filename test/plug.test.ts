@@ -43,7 +43,7 @@ test("one call opens a project with its schema and knowledge sets, and starting 
 });
 
 test("the same tools work with any model API, and refusals come back as data", async () => {
-  const kb = await Akb.open(sqlite(":memory:")), tools = akbTools(kb, bot), use = (name: string, args: unknown) => tools.find((t) => t.name === name)!.execute(args) as Promise<any>;
+  const kb = await Akb.open(sqlite(":memory:")), tools = akbTools(kb, bot, { tools: "full" }), use = (name: string, args: unknown) => tools.find((t) => t.name === name)!.execute(args) as Promise<any>;
   for (const t of tools) { assert.match(t.name, /^akb_[a-z]+$/); assert.equal(t.input_schema.type, "object"); }
   const learned = await use("akb_learn", { key: "ups.cutoff", value: "3pm", source: [{ type: "document", ref: "memo" }], reason: "ops memo" });
   assert.deepEqual([learned.ok, learned.result.status], [true, "published"]);
@@ -61,7 +61,7 @@ test("MCP over HTTP: each token gets its own answers, and a bad one gets nothing
   const kb = await Akb.open(sqlite(":memory:"));
   await kb.submit(owner, { reason: "x", ops: [{ op: "create", key: "returns.window", kind: "fact", title: "Return window", audience: "public", data: { value: 30 } }, { op: "create", key: "margin.target", kind: "fact", title: "Margin target", audience: "restricted", data: { value: 0.4 } }] });
   const who: Record<string, Actor> = { site: { id: "site", kind: "agent", audience: "public" }, boss: { ...owner } };
-  const handler = akbHttp(kb, { authenticate: (r) => { const t = r.headers.get("authorization")?.replace("Bearer ", ""); if (t === "crash") throw new Error("token service down"); return who[t ?? ""] ?? null; } });
+  const handler = akbHttp(kb, { tools: "full", authenticate: (r) => { const t = r.headers.get("authorization")?.replace("Bearer ", ""); if (t === "crash") throw new Error("token service down"); return who[t ?? ""] ?? null; } });
   const get = async (token: string, key: string) => {
     const c = new Client({ name: "t", version: "1" });
     await c.connect(new StreamableHTTPClientTransport(new URL("http://kb.test/mcp"), { fetch: (u, i) => handler(new Request(u, i)), requestInit: { headers: { authorization: `Bearer ${token}` } } }));

@@ -1,3 +1,7 @@
+import { z } from "zod";
+import { LABEL_TELLS, MOST, SITUATION } from "./limits.ts";
+import { isJson, textsIn, type JsonValue } from "./schema.ts";
+
 /** What someone is doing right now, for finding entries that say when they apply. */
 export type Situation = {
   /** The task in a few words. */
@@ -11,15 +15,20 @@ export type Situation = {
   /** Any other marks the host uses, such as "ci", "stage:release" or "role:reviewer". */
   labels?: string[];
 };
+const few = (n: number, each: number) => z.array(z.string().max(each)).max(n).optional();
+/** A situation as a host or a file gives it. */
+export const SituationShape = z.strictObject({ task: z.string().max(MOST.question).optional(), files: few(MOST.files, MOST.path), commands: few(MOST.commands, MOST.command), errors: few(MOST.errors, MOST.label), labels: few(MOST.labels, MOST.label) });
 /** One way an entry can apply. Every part named must match; within a part, any one value is enough. */
 export type Trigger = { files?: string[]; commands?: string[]; errors?: string[]; labels?: string[] };
 const PARTS = ["files", "commands", "errors", "labels"] as const;
 type Part = (typeof PARTS)[number];
+/** The triggers a field holds. An old version may hold something else, from before its schema marked the field. */
+export const triggersIn = (v: JsonValue | undefined): Trigger[] => Array.isArray(v) ? v.filter(isJson).map((t): Trigger => Object.fromEntries(PARTS.filter((p) => t[p] !== undefined).map((p) => [p, textsIn(t[p])]))) : [];
 
-const patterns = (description: string, more: object = {}) => ({ type: "array", minItems: 1, maxItems: 50, description, items: { type: "string", minLength: 1, maxLength: 300, ...more } });
+const patterns = (description: string, more: object = {}) => ({ type: "array", minItems: 1, maxItems: MOST.patterns, description, items: { type: "string", minLength: 1, maxLength: MOST.pattern, ...more } });
 /** The shape of a field marked `x-akb-trigger`. */
 export const TRIGGER_FIELD = {
-  type: "array", maxItems: 20,
+  type: "array", maxItems: MOST.triggers,
   description: "When this applies. Any one of these is enough; inside one, every part given must match",
   items: { type: "object", minProperties: 1, additionalProperties: false, properties: {
     files: patterns("Paths inside the project. * stays within a folder, ** crosses folders, and a name without a slash matches anywhere", { pattern: "^(?=.*[\\p{L}\\p{N}])[^{}]*$" }),
@@ -71,7 +80,7 @@ export function within(pattern: string, command: string): boolean {
 /** A trigger that fires for one entry says more than one that fires for fifty. */
 const telling = (n: number) => 1 / (1 + Math.log(n) / 2);
 /** Everything a situation says, as one line to search with. Long commands are cut, since their first words say what they do. */
-export const wordsOf = (s: Situation): string => [s.task ?? "", ...(s.errors ?? []), ...(s.labels ?? []), ...(s.commands ?? []).map((c) => c.slice(0, 300)), ...(s.files ?? [])].join(" ").slice(0, 4000).trim();
+export const wordsOf = (s: Situation): string => [s.task ?? "", ...(s.errors ?? []), ...(s.labels ?? []), ...(s.commands ?? []).map((c) => c.slice(0, SITUATION.command)), ...(s.files ?? [])].join(" ").slice(0, SITUATION.all).trim();
 
 /** Patterns by something their match must contain, so that most are never tried. */
 class Shelf {
@@ -81,10 +90,11 @@ class Shelf {
   remove(p: string) { const m = this.#mark(p), s = this.#at.get(m); if (s?.delete(p) && !s.size) this.#at.delete(m); }
   under(marks: Iterable<string>): string[] { return [...new Set(marks)].flatMap((m) => [...this.#at.get(m) ?? []]); }
 }
+const none = () => new Map<string, Set<string>>();
 /** Which versions ask to be shown when. */
 export class Triggers {
   #of = new Map<string, Trigger[]>();
-  #by: Record<Part, Map<string, Set<string>>> = { files: new Map(), commands: new Map(), errors: new Map(), labels: new Map() };
+  #by: Record<Part, Map<string, Set<string>>> = { files: none(), commands: none(), errors: none(), labels: none() };
   #shelves: { [P in Part]?: Shelf } = { files: new Shelf(rootOf), commands: new Shelf((p) => p.match(WORD)?.[0] ?? "") };
 
   add(rev: string, list: Trigger[]) {
@@ -105,7 +115,7 @@ export class Triggers {
   /** Versions whose trigger fits, how much that says (about 0 to 3), and what fitted. `may` leaves out what the caller may not see, before anything is counted. */
   match(s: Situation, may: (rev: string) => boolean): Map<string, { weight: number; matched: string[] }> {
     const hit = { files: new Set<string>(), commands: new Set<string>(), errors: new Set<string>(), labels: new Set<string>() }, revs = new Set<string>();
-    if (!this.#of.size) return new Map();
+    if (!this.#of.size) return new Map<string, { weight: number; matched: string[] }>();
     const commands = (s.commands ?? []).map(tight);
     const look = (part: Part, found: Iterable<string>) => { for (const p of found) { const at = this.#by[part].get(p); if (at && !hit[part].has(p)) { hit[part].add(p); for (const r of at) revs.add(r); } } };
     for (const f of s.files ?? []) look("files", this.#shelves.files!.under(upward(f)).filter((p) => fits(p, f)));
@@ -122,7 +132,7 @@ export class Triggers {
       if (why.size) { fired.set(r, why); for (const p of why.keys()) shown[p]++; }
     }
     return new Map([...fired].map(([r, why]) => [r, {
-      weight: [...why.keys()].reduce((sum, p) => sum + telling(shown[p]) * (p === "labels" ? 0.25 : 1), 0),
+      weight: [...why.keys()].reduce((sum, p) => sum + telling(shown[p]) * (p === "labels" ? LABEL_TELLS : 1), 0),
       matched: [...why].flatMap(([p, list]) => [...new Set(list)].map((x) => `${p.replace(/s$/, "")} ${x}`)),
     }]));
   }

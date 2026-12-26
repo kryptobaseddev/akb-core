@@ -1,28 +1,27 @@
 # akb-core
 
-Knowledge and memory for AI agents, as one TypeScript package. Agents read, correct and add to it on their own. The library keeps every fact in one place, dated, sourced, reviewed where you ask for it, and possible to undo.
+A knowledge base that AI agents read, correct and add to themselves, as one TypeScript package. Every fact stands in one place, with its date, its source and its history. People approve what you want them to approve, and any change can be undone.
 
-- **Drops in.** One `npm install`, no service to run, no native binary, no install script. One SQLite file by default, Postgres when several servers write.
-- **Agent first.** Ready-made tools for any model API or MCP. Every refusal says how to fix it.
-- **One topic, one home.** Duplicates are refused. A new entry that reads like an old one must say what sets it apart.
-- **Names never carry a version.** `returns.window.v2` is refused. Revisions are counted for you, and dates belong in `valid`.
-- **Approval is a setting.** `solo` lets one owner act alone; `team` needs two more owners to agree on any policy or rule change.
-- **Fast.** Search runs in a Rust kernel compiled to WebAssembly: well under a millisecond over 20,000 entries.
+What an agent gets:
 
-It never calls a model or the network by itself, and ships no model. [You can plug one in.](#meaning-search-with-a-model)
+- **Short answers with a citation.** `[returns.window@3, checked] 30 days`, not a page of JSON. Of a long text, only the part that answers.
+- **A warning where one is due.** An entry that is reported wrong, overdue, temporary, or rests on something that changed says so wherever it is read.
+- **Safe edits.** Two agents can change one entry. Changes to different parts are both kept. A clash is refused with both texts. `write` replaces only what the caller was shown in full or names by revision.
+- **Refusals it can act on.** Each has a code and says what to do instead.
+- **Memory of its own.** Private notes, lessons that come up when the situation fits, and a way to turn a note into shared knowledge.
 
-## Install
+What you get: one `npm install`, no service to run, no native binary, no install script. One SQLite file, or Postgres when several servers write. The library never calls a model or the network by itself.
+
+## Try it
 
 Needs Node 22.18 or later.
 
 ```bash
+npm init -y && npm pkg set type=module   # only in an empty folder
 npm install @cleocode/akb-core
-npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 ```
 
-CI installs the packed file into an empty project on Linux, macOS and Windows and asks it a question: one install, seven lines, no configuration. The answer comes about 0.3 s after the script starts.
-
-## Use
+Save this as `app.ts` and run `node app.ts`. There is no build step.
 
 ```ts
 import { openAkb, type Actor } from "@cleocode/akb-core";
@@ -33,43 +32,181 @@ const kb = await openAkb({ db: "akb.db" });   // or a postgres:// address
 const support: Actor = { id: "support-chat", kind: "agent", audience: "internal", spaces: ["user:42", "agent:support-chat", "main"] };
 const agent = kb.as(support);
 
-await agent.learn({ key: "returns.window", value: 30, unit: "days", source: "returns memo, 2 Jan" });
+await agent.write({ key: "returns.window", value: 30, unit: "days" }, { source: "document:returns memo" });
 await agent.remember({ topic: "contact", value: "text, not email" });      // private to user 42
 
-const { text, citations } = await agent.context("can I return this?");     // goes in the prompt
+const { text, citations } = await agent.ask("can I return this?", { also: ["return window"] });   // goes in the prompt
 const { ok, replaced } = await agent.check(citations, "message-1");        // before the reply is sent
+console.log(text);
+// [returns.window@1] 30 days
+// #2
 ```
 
-`learn` creates the entry, updates it, or confirms it if it already says this. Internal facts publish at once. Anything public waits for a person:
+`returns.window@1` is the citation. `#2` is the number of the last change, for catching up later with `agent.changes(2)`.
+
+## Plug it in
+
+| Way in | How |
+| --- | --- |
+| [Library](#what-one-caller-can-do) | `kb.as(actor)`: `ask`, `read`, `write`, `changes`, `todo`, `kinds` |
+| [Any model API](#give-the-tools-to-an-agent) | `akbTools(kb, actor)`: four tools with name, description, JSON schema and `execute` |
+| [MCP](#give-the-tools-to-an-agent) | `npx akb init --mcp --agents` writes `.mcp.json` and a note in `AGENTS.md`. In a server: `akbMcpServer`, `akbHttp` |
+| Command line | `npx akb ask`, `read`, `write`, `changes --since`, `todo`, `kinds`, `report`. `npx akb --help` lists all |
+| [HTTP for a website](#show-public-knowledge-on-a-website) | `akbPublic(kb)`: public entries only, read only |
+| [Review screen](#let-people-review) | `npx akb review`, or `akbReview` and `<akb-review>` in your app |
+
+```bash
+npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
+npx akb write '{"key": "shipping.cutoff", "value": "4 pm"}' --source "document:courier memo"
+npx akb ask when is the last pickup --also "shipping cutoff"
+```
+
+A change that needs a person waits on the review screen, field by field, with its source and what else it touches:
+
+![A waiting change on the review screen: 30 becomes 45, with its source, two other changes to the same entry, and buttons to approve or reject](docs/review.webp)
+
+## What was measured
+
+### What it costs an agent
+
+The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with the four of 0.9.0: look up a fact, find a detail in a manual, correct an entry, catch up on changes and so on. Code checked each answer and what was left in the store. Means per job:
+
+| | Haiku, 0.8.0 | Haiku, 0.9.0 | Sonnet, 0.8.0 | Sonnet, 0.9.0 |
+| --- | --- | --- | --- | --- |
+| Jobs done right | 51 of 54 | 54 of 54 | 36 of 36 | 36 of 36 |
+| Tool calls | 6.8 | 2.3 | 8.3 | 2.4 |
+| Tokens in tool answers | 2,110 | 274 | 3,779 | 311 |
+| Tokens read by the model, in all | 48,403 | 11,874 | 48,085 | 11,892 |
+| Tokens written by the model | 1,163 | 680 | 1,076 | 585 |
+| Cost at list price | $0.0021 | $0.0008 | $0.0463 | $0.0140 |
+| Tokens of the tool definitions | 3,968 | 1,219 | 3,968 | 1,219 |
+
+- Claude Haiku 5.5 did each job three times and Claude Sonnet 5.6 twice, on December 26, 2026, with the last candidate for 0.9.0, before three small fixes. Tool answers and definitions are counted with the `o200k_base` tokenizer, the rest as the model reports it.
+- We wrote the jobs ourselves, with this version in mind. Expect less on yours.
+- Two heavy jobs lift the means of Sonnet. By the median it made 1.5 times fewer calls, and its tool answers were 6.5 times shorter.
+- This does not show that more jobs are done right. Two answers of Haiku on 0.9.0 counted as right left a flawed text in the store.
+- One result passes a factor of 100: when Sonnet was asked what changed, tool answers took 144 tokens instead of 25,812, since 0.8.0 has no tool for that.
+
+`npm run bench:agents` runs the jobs again. It needs the `claude` command, signed in, and spends that account's usage.
+
+### Finding what was written in other words
+
+Search goes by words. The one who asks is usually a language model, so it can say the same thing several ways. Ranking quality (nDCG@10, higher is better), 150 questions each, from public data sets that people wrote:
+
+| Data set | Words alone | Words + Qwen3-Embedding-0.6B (1.1 GB) | Words + 3 or 4 other wordings |
+| --- | --- | --- | --- |
+| Science claims (SciFact) | 0.71 | 0.76 | 0.81 |
+| Nutrition questions (NFCorpus) | 0.33 | 0.37 | 0.40 |
+| Finance forum (FiQA) | 0.25 | not run | 0.34 |
+
+Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
+
+### Speed
+
+Milliseconds with 20,000 entries on SQLite, Node 26, Apple M5 Pro. The median of three runs:
+
+| Job | 0.8.1 | 0.9.0 |
+| --- | --- | --- |
+| Read one entry | 0.004 | 0.006 |
+| List by prefix | 0.084 | 0.159 |
+| Search, common words | 0.588 | 0.526 |
+| Search, a rare word | 0.010 | 0.013 |
+| Search, misspelled | 0.167 | 0.186 |
+| Build a prompt block | 0.258 | 0.322 |
+| Check a citation and record it | 0.160 | 0.160 |
+| Update an entry, one by one | 0.549 | 0.469 |
+| Update an entry, 640 at once, each | 0.477 | 0.412 |
+| Worklist, the first time | 496 | 38.7 |
+| Worklist after a change | 5.69 | 0.56 |
+| Write all 20,000, 1,000 at a time | 2,059 | 2,135 |
+| Recheck all of history | 215 | 342 |
+| Recheck after a change | 0.32 | 0.77 |
+| Memory at the end, Node included | 378 MB | 441 MB |
+
+Reads and rechecks became slower, since entries now carry warnings and the log covers more. The worklist became faster. `npm run bench` times this version on your machine.
+
+A new process reads everything in force into memory first. Every write is checked, logged and committed before it returns, and writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
+
+## Guide
+
+### What one caller can do
+
+A `source` starts with what it is: `document:`, `human:`, `system:`, `web:` or `conversation:`. An agent's internal facts publish at once. What it makes public waits for a person, unless it only confirms that an entry still holds. Approve on [a screen](#let-people-review) or in code:
 
 ```ts
 const boss: Actor = { id: "olivia", kind: "human", roles: ["owner"], audience: "restricted" };
 for (const change of await kb.pending(boss)) await kb.review(boss, change.id, "approve");
 ```
 
-### Find what was written in other words
+All in short text:
 
-Search goes by words, and people rarely ask in the words an entry uses. Whoever asks is usually a language model, so let it say the same thing several ways. The agent tools ask for this on their own; in code, pass `also`:
+| Call | What it does |
+| --- | --- |
+| `ask(question, { also, situation, at })` | The few entries that match, only the parts of long ones that matter, and the others by name |
+| `read(["returns.window"])` | All it says. `returns.window@3`: whether 3 still stands, or what changed since. `returns.*`: what is under a name. `*`: a map of everything |
+| `read(["returns.window"], { why: true })` | Also its sources, history, open reports and what rests on it |
+| `write(change, { source, why })` | Creates, changes, confirms, replaces or ends entries. Several at once succeed or fail together |
+| `changes(since)` | What is different since a `#` number or a date |
+| `todo()` | What needs attention, the caller's own waiting and rejected changes included |
+| `kinds()`, `kinds("policy")` | What can be written, and the fields of one kind |
+
+For code that wants objects, `get`, `search`, `context`, `list`, `history`, `learn` and `submit` return them. Only `write` stops a caller who has not read what it would replace. `learn` replaces it and says so, with what it said before. `submit` checks that `base` is the current revision, not that anyone read it.
+
+### When two agents edit one entry
+
+`key@rev` says "I read that revision, and this is my change". A key alone says "this is new", or builds on what this caller was last shown in full in the same session: one `kb.as(actor)`, one `akbTools` or one MCP server over stdio. Over `akbHttp` and in the shell every call starts fresh, so use `key@rev` there. A list, a passage or a text cut short does not count as shown. A change to something the caller has not read is refused with what it says now.
+
+```ts
+const memo = { source: "document:returns memo" };
+await agent.write({ key: "returns.check", data: { steps: ["Look at the item", "Refund the card"] } }, memo);
+await agent.write({ key: "returns.check@1", data: { goal: "Refund within a day" } }, memo);
+await agent.write({ key: "returns.check@1", data: { steps: ["Look at the item and its box", "Refund the card"] } }, memo);
+// Published returns.check@3 (was @2).
+// Kept a change made since you read returns.check@1: goal: Refund within a day
+
+await agent.write({ key: "returns.check", add: { steps: ["Print the label"] } }, memo);   // appends to a list
+await agent.write({ key: "returns.check@4", restore: 1 }, memo);                          // back to what revision 1 said
+```
+
+The third change was written for revision 1, but touched another part than the second, so both stand. Had they changed the same part, it would be refused with both texts side by side. Two additions to one list never clash.
+
+### Tie entries together
+
+`{{returns.window}}` in a text shows that fact's value and follows it. Where one entry only rests on another, say so:
+
+```ts
+await agent.write({ key: "returns.staffing", data: { body: "Two people handle returns.", depends_on: ["returns.window"] } }, { source: "document:staffing plan" });
+```
+
+When `returns.window` changes, `returns.staffing` is marked `basis changed` until someone changes or confirms it, and `returns.window` cannot be ended while something rests on it. `part_of` only ties entries together. Your own kinds can have such fields: `x-akb-relation: requires` or `link`.
+
+### Marks that say when to look twice
+
+An answer carries a mark only where something is unusual:
+
+| Mark | Means |
+| --- | --- |
+| `checked` | A person wrote or confirmed it |
+| `reported outdated` | Someone reported a problem since it was last written or confirmed. Also `wrong`, `conflict` and `unclear` |
+| `basis changed: returns.window@2` | Something it rests on has changed |
+| `overdue` | Its review date has passed |
+| `temporary`, `until 2026-12-31` | It will stop applying |
+
+`npx akb report returns.window --problem outdated --note "The leaflet says 45 days"` puts the mark on. What the note says is a claim, so `ask` leaves it out. `why`, `todo` and the refusal of an unread change show it, with who said it.
+
+### Help others find it
+
+In code, pass other wordings as `also`. The agent tools ask for them on their own:
 
 ```ts
 await agent.search("items I removed keep coming back", { also: ["deleted rows resurrected after sync", "tombstones missing in a replica"] });
 ```
 
-The author of an entry can help from the other side, with `phrasings`: how someone who has never seen it would ask. They make it findable and stay out of prompts.
+The author of an entry can help from the other side, with `asked_as`: how someone who has never seen it would ask. They make it findable and stay out of prompts.
 
 ```ts
-await agent.learn({ key: "returns.window", phrasings: ["can I send it back", "changed my mind about the order"] });
+await agent.write({ key: "returns.window", asked_as: ["can I send it back", "changed my mind about the order"] }, { source: "document:returns memo" });
 ```
-
-This needs no embedding model, and on these public test sets it beat every one we tried. Ranking quality (nDCG@10, higher is better), 150 questions each:
-
-| Data set, written by people | Words alone | Words + Qwen3-Embedding-0.6B (1.1 GB) | Words + 3 or 4 other wordings |
-| --- | --- | --- | --- |
-| Science claims (SciFact) | 0.71 | 0.76 | **0.81** |
-| Nutrition questions (NFCorpus) | 0.33 | 0.37 | **0.40** |
-| Finance forum (FiQA) | 0.25 | not run | **0.34** |
-
-Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
 
 ### Bring up the right lesson at the right moment
 
@@ -93,7 +230,7 @@ cases:
   - ask: can I send this back?
     also: [return window, refund deadline]   # optional: other wordings, as an agent would give them
     expect: returns.window                   # must be in the first 5 results; set top to change that
-    says: ["30 days"]                        # must be in the text an agent gets
+    says: ["30"]                             # must be in the text `context` gives
   - ask: what is our margin floor?
     audience: public                         # ask as someone who may read less
     never: margin.floor                      # must not come back
@@ -113,6 +250,41 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
   authenticate: async (request) => actorFor(request.headers.get("authorization")),   // null means 401
 });
 ```
+
+| Tool | For |
+| --- | --- |
+| `akb_ask` | Looking something up, by question or by what the agent is doing. It says when nothing in force mentions a word of the question |
+| `akb_read` | Reading by name, checking citations, history and sources, listing |
+| `akb_write` | Recording or fixing knowledge, and private notes |
+| `akb_more` | Catching up on changes, reports, what needs attention, taking a change back, kinds |
+
+They answer in plain text, because every word costs the model context. The thirteen older tools, which answer in JSON, are there for code that reads them or prompts that name them: pass `{ tools: "full" }` to `akbTools`, `akbMcpServer` or `akbHttp`, or run `akb mcp --tools full`. They were the default up to 0.8.
+
+### Let people review
+
+`npx akb review` opens a page on your own machine to approve, reject, look back and undo. In your app, it is one more handler:
+
+```ts
+import { akbReview } from "@cleocode/akb-core/review";
+const handler = akbReview(kb, {               // (Request) => Response, for any fetch-style server
+  base: "/knowledge",
+  authenticate: async (request) => personFor(request.headers.get("cookie")),   // null means 401
+});
+```
+
+`/knowledge` is then a whole page. To put the screen inside a page of your own on the same site, use the element it serves, or the React component. With a bundler, `import "@cleocode/akb-core/review/element"` defines the element too.
+
+```html
+<script type="module" src="/knowledge/ui.js"></script>
+<akb-review src="/knowledge"></akb-review>
+```
+
+```tsx
+import { AkbReview } from "@cleocode/akb-core/review/react";
+export const Knowledge = () => <AkbReview src="/knowledge" />;
+```
+
+A reviewer sees each change field by field, its sources, what else it affects and which waiting changes touch the same entry. Nobody can approve their own. The screen adds no rules: the library decides, and the screen shows its answer.
 
 ### Show public knowledge on a website
 
@@ -155,7 +327,7 @@ await openAkb({ db: postgres(new pg.Pool({ connectionString })) });   // our tab
 
 Give AKB a SQLite connection of its own. If your app also writes to SQLite in the same process, give AKB its own file too: a better-sqlite3 write waits without letting anything else run, so it would block the very AKB write it is waiting for, and end in `SQLITE_BUSY`. Other processes can share the file safely. Never open one file with both `better-sqlite3` and Node's built-in SQLite in the same process: they cannot see each other's locks, which can corrupt it.
 
-## Your own kinds and rules
+### Your own kinds and rules
 
 ```yaml
 # akb.schema.yaml
@@ -173,7 +345,7 @@ kinds:
       sku: { type: string }
 ```
 
-`npx akb types` turns it into TypeScript types. To let agents publish everything on their own, add this rule:
+`npx akb types` turns it into TypeScript types. To let agents publish without a reviewer, public entries included, add this rule:
 
 ```yaml
 policy:
@@ -181,9 +353,11 @@ policy:
     then: { auto: true }
 ```
 
-Showing an existing entry to a wider audience still needs a person. An agent may propose a schema change; only owners can put it in force.
+They still have to name a source, though with this rule any will do, a conversation included. Showing an existing entry to a wider audience still needs a person, and under `team` policies and decisions still wait for two owners.
 
-## Knowledge sets
+**Who may change this file matters.** Under `solo`, the app adopts a changed `akb.schema.yaml` when it starts, so whoever can edit the file is trusted. An agent that can write to it can loosen the policy. Under `team`, a change to the file waits for two owners, the approval setting itself included, and the app does not start with the new file until they agree.
+
+### Knowledge sets
 
 A set is a folder, a file or an npm package that holds an `akb.yaml` and entries. A project lists the ones it wants:
 
@@ -193,33 +367,9 @@ await openAkb({ db: "akb.db", sets: ["./knowledge", "@acme/returns-kb"] });
 
 Sets install once and update when their content changes. Entries your project edited stay as you left them. A set can add kinds but never loosen your rules. Make one with `npx akb export ./my-set --name my-set --version 1.0.0`.
 
-## Speed
+### Is the history intact?
 
-20,000 entries on SQLite, Apple silicon, Node 26. Both versions ran the same jobs in turn, five times each, on a busy machine; these are the medians.
-
-| Job | 0.1.0 | 0.3.1 | Times faster |
-| --- | --- | --- | --- |
-| List by prefix | 184 ms | 0.12 ms | 1,520 |
-| Build a prompt block | 201 ms | 0.31 ms | 640 |
-| Prove history is intact after a change | 124 ms | 0.21 ms | 580 |
-| Search, misspelled | 67 ms | 0.17 ms | 390 |
-| Worklist after a change | 348 ms | 0.96 ms | 360 |
-| Search, common words | 113 ms | 0.64 ms | 180 |
-| Read one entry | 0.091 ms | 0.005 ms | 18 |
-| Check a citation and record it | 1.9 ms | 0.16 ms | 12 |
-| Update an entry, 64 at once (each) | 3.6 ms | 0.51 ms | 7.1 |
-| Update an entry, one by one | 2.6 ms | 0.59 ms | 4.3 |
-| Load all 20,000 | 8.1 s | 2.1 s | 3.9 |
-| Start a new process and answer | 224 ms | 288 ms | 0.8 |
-| Recheck all of history | 120 ms | 223 ms | 0.5 |
-
-Two jobs are slower. A new process reads everything into memory first, which every later question gains from. A full recheck also covers names, dates and successors, which 0.1.0 did not. After one full recheck, `kb.verifyChanges()` gives the same answer for the price of what changed. It rechecks everything whenever another connection has written, and always on Postgres. It cannot see damage on disk that SQLite has not read again; `akb verify` can.
-
-Every write is still checked, logged and committed before it returns. Writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
-
-Each other wording costs one more search: with four, about 2 ms instead of 0.5 ms over 20,000 entries.
-
-`npm run bench` times this version.
+`npx akb verify` recomputes every hash and says what does not fit. In code, `kb.checkIntegrity()` does the same, and `kb.verifyChanges()` looks only at what changed since the last check that found nothing wrong. It rechecks everything whenever another connection has written, and always on Postgres. Damage on disk that SQLite has not read again shows only in a new process.
 
 ## Security
 
@@ -227,7 +377,8 @@ The library enforces identity, audience, spaces and policy. The database does no
 
 ## More
 
-- [docs/SPEC.md](docs/SPEC.md): the design and the reasons for it
+- [docs/UPGRADE.md](docs/UPGRADE.md): coming from 0.8, and going back
+- [docs/SPEC.md](docs/SPEC.md): the design, the reasons for it and the known limits
 - [AGENTS.md](AGENTS.md): how to work on this code
 - [schema/core.yaml](schema/core.yaml): every core kind, audience, space and rule
 

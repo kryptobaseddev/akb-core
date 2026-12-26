@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/akb-core",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
   "keywords": [
     "ai",
@@ -42,6 +42,18 @@
       "types": "./dist/public.d.ts",
       "default": "./dist/public.js"
     },
+    "./review": {
+      "types": "./dist/review.d.ts",
+      "default": "./dist/review.js"
+    },
+    "./review/element": {
+      "types": "./ui/review.d.ts",
+      "default": "./ui/review.js"
+    },
+    "./review/react": {
+      "types": "./ui/react.d.ts",
+      "default": "./ui/react.js"
+    },
     "./embedder": {
       "types": "./dist/embedder.d.ts",
       "default": "./dist/embedder.js"
@@ -50,6 +62,7 @@
   },
   "files": [
     "dist",
+    "ui",
     "schema",
     "docs",
     "README.md",
@@ -64,6 +77,7 @@
     "test:kernel": "cargo test --locked --manifest-path kernel/Cargo.toml",
     "bench": "node --no-warnings bench/speed.ts",
     "bench:recall": "node --no-warnings bench/recall.ts",
+    "bench:agents": "node --no-warnings bench/agents.ts",
     "try": "node --no-warnings scripts/try.ts",
     "prepack": "npm run build"
   },
@@ -74,10 +88,14 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "pg": "^8.0.0"
+    "pg": "^8.0.0",
+    "react": ">=19"
   },
   "peerDependenciesMeta": {
     "pg": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },

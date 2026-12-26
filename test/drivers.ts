@@ -15,7 +15,7 @@ async function pglite(): Promise<Driver> {
   await db.waitReady;
   let busy: Promise<void> = Promise.resolve();
   return postgres({
-    async connect() { const before = busy; let free!: () => void; busy = new Promise((r) => { free = r; }); await before; return { query: async (q, p) => p?.length ? db.query(q, p) as any : ((await db.exec(q)).at(-1) ?? { rows: [] }) as any, release: free }; },
+    async connect() { const before = busy; let free!: () => void; busy = new Promise((r) => { free = r; }); await before; return { query: async (q, p) => p?.length ? db.query(q, [...p]) as any : ((await db.exec(q)).at(-1) ?? { rows: [] }) as any, release: free }; },
     end: () => db.close(),
   });
 }

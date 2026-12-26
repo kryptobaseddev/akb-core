@@ -108,8 +108,9 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const bad: any[] = [{ op: "update", key: "returns.window", base: 1 }, { ...fact("a.b", 1), title: 5 }, { ...fact("a.b", 1), tags: [null] }, { op: "drop", key: "a.b" }, { ...fact("a.b", "x\0y") }, { ...fact("a.b", 1), title: "t".repeat(501) }, { ...fact("a.b", "x".repeat(1_000_001)) }, { op: "retire", key: "returns.window", base: 99999999999 }, null];
     for (const op of bad) await fails("INVALID", as(kb, olivia)(op));
     await fails("INVALID", kb.submit(olivia, { reason: "r", ops: [JSON.parse('{"op":"create","key":"a.b","kind":"fact","title":"x","data":{"value":1,"__proto__":{"value":2}}}')] }));
+    await fails("INVALID", kb.submit(olivia, { reason: "r", ops: [{ op: "create", key: "a.b", kind: "fact", title: "x", data: { value: 1, "a\0b": 2 } }] } as any));
     for (const kind of ["constructor", "__proto__", "toString"]) await fails("INVALID", as(kb, olivia)({ ...fact("a.b", 1), kind } as any));
-    for (const t of akbTools(kb, bot).filter((t) => ["akb_get", "akb_history", "akb_check", "akb_signal"].includes(t.name))) for (const key of ["a\0b", "a.b@99999999999"]) await t.execute({ key, note: key, kind: "gap", citations: [key], reference: "r" });
+    for (const t of akbTools(kb, bot, { tools: "full" }).filter((t) => ["akb_get", "akb_history", "akb_check", "akb_signal"].includes(t.name))) for (const key of ["a\0b", "a.b@99999999999"]) await t.execute({ key, note: key, kind: "gap", citations: [key], reference: "r" });
     await kb.close();
   });
 
@@ -234,7 +235,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   test("an empty key never erases a whole space", async () => {
     const kb = await open(), space = "user:9", keys = async () => (await kb.list(olivia, { spaces: [space] })).map((e) => e.key);
     await as(kb, olivia)(...["tea", "music", "light"].map((topic) => ({ op: "create", space, key: `${topic}.choice`, kind: "preference", title: topic, data: { topic, value: "some" } }) as Op));
-    for (const key of ["", "  ", null]) await fails("INVALID", kb.forget(olivia, space, key as string));
+    for (const key of ["", "  ", null, undefined]) await fails("INVALID", kb.forget(olivia, space, key as string));
     assert.equal((await keys()).length, 3);
     await kb.forget(olivia, space, "tea.choice"); assert.deepEqual(await keys(), ["light.choice", "music.choice"]);
     await kb.forget(olivia, space); assert.deepEqual(await keys(), []);
@@ -269,7 +270,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   });
 
   test("odd limits and huge entries cannot stop the server", async () => {
-    const kb = await open(), search = akbTools(kb, bot).find((t) => t.name === "akb_search")!;
+    const kb = await open(), search = akbTools(kb, bot, { tools: "full" }).find((t) => t.name === "akb_search")!;
     await as(kb, olivia)(fact("ups.cutoff", "3pm"));
     for (const limit of [-5, 0, NaN, Infinity, 0.5]) { await kb.search(bot, "zzzz", { limit }); assert.equal((await kb.search(bot, "cutoff", { limit })).length, 1); await kb.list(bot, { limit }); }
     assert.equal((await search.execute({ query: "x", limit: -5 }) as any).error.code, "INVALID");
@@ -534,7 +535,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     // Public reads internal through a new audience, and a public page embeds an internal fact.
     const chain = { audiences: { public: { includes: ["guest"] }, guest: { includes: ["internal"] } } }, fixed = (more: object = {}) => project({ version: "1.0.1", audiences: { public: { includes: ["guest"] }, guest: {} }, ...more });
     const old = async (more = {}) => wideStore(await make(), project({ ...chain, ...more }));
-    const narrow = async (kb: Akb<any>, page = "It is [unavailable: a.pub].") => { assert.equal((await kb.get(visitor, "a.page"))!.data.body, page); assert.deepEqual((await kb.list(visitor)).map((e) => e.key), ["a.page"]); assert.equal(await kb.get(visitor, "a.one"), null); assert.deepEqual(await kb.search(visitor, "a one"), []); assert.deepEqual(await kb.history(visitor, "a.one"), []); };
+    const narrow = async (kb: Akb<any>, page = "It is [unavailable].") => { assert.equal((await kb.get(visitor, "a.page"))!.data.body, page); assert.deepEqual((await kb.list(visitor)).map((e) => e.key), ["a.page"]); assert.equal(await kb.get(visitor, "a.one"), null); assert.deepEqual(await kb.search(visitor, "a one"), []); assert.deepEqual(await kb.history(visitor, "a.one"), []); };
     // Every way of opening it, by the program that wrote it too.
     const a = await old(), plain = await Akb.open<any>(a.driver), same = await Akb.open<any>(a.driver, { schema: project(chain) });
     for (const kb of [a.kb, plain, same]) await narrow(kb);
@@ -617,6 +618,15 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual((await kb.worklist(bot)).may_compete.map((p) => p.entries), [["ups.cutoff-pickup-time@1", "ups.pickup-cutoff@1"]]);
     assert.equal((await kb.worklist(olivia)).may_compete.length, 200);
     await kb.close();
+  });
+
+  test("a pair goes by the versions the caller may read, for as long as they stand", async () => {
+    let t = Date.parse("2026-10-16T17:00:00Z"); const kb = await open(undefined, () => new Date(t += 1000)), at = (h: number) => new Date(t + h * 3_600_000).toISOString(), pairs = async (who: Actor) => (await kb.worklist(who)).may_compete.map((p) => p.entries);
+    await as(kb, olivia)(fact("ups.pickup-cutoff", 1, { title: "UPS pickup cutoff" }), fact("ups.time", 2, { title: "Hours" }));
+    // What is to come reads like the other, and only the owner knows.
+    await as(kb, olivia)({ op: "update", key: "ups.time", base: 1, valid: { from: at(10), to: at(20) }, distinct_from: ["ups.pickup-cutoff"], set: { title: "UPS pickup cutoff time", audience: "restricted" } } as Op);
+    assert.deepEqual([await pairs(bot), await pairs(olivia)], [[], [["ups.pickup-cutoff@1", "ups.time@1"]]]);
+    t += 21 * 3_600_000; assert.deepEqual(await pairs(olivia), [], "it is over, and nothing was written"); await kb.close();
   });
 
   test("the worklist misses nothing, whatever the date, and stays right after every change", async () => {

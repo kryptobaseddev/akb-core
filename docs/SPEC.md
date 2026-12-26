@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Version 0.2 · December 2026
+Describes release 0.9 · December 2026
 
 ## 1. What AKB is
 
@@ -15,7 +15,7 @@ The model does the judgement; the library does the enforcement. An agent decides
 | [Open Knowledge Format](https://cloud.google.com/blog/products/data-analytics/introducing-okf-v0-3) (Google, v0.3) | Knowledge as Markdown files with front matter; only `type` is required | Reads and writes that file style, and adds the strict typing it leaves out |
 | [Graphiti](https://github.com/getzep/graphiti) (Zep) | Old facts are ended, not deleted | Same, without needing a graph database or a model call to write |
 | [MemoryPatch](https://github.com/applelamps/memorypatch) | Version guards and safe retries on every agent write | `base` revision and `idempotency_key` on every change |
-| [MemFabric](https://pypi.org/project/memfabric/) | Scoped memory and a prompt block with a token budget, in SQLite | Spaces and `akb_context`, with access actually enforced |
+| [MemFabric](https://pypi.org/project/memfabric/) | Scoped memory and a prompt block with a token budget, in SQLite | Spaces and short answers within a token budget (`ask`, `context`), with access actually enforced |
 | [Letta](https://docs.letta.com/letta-agent/concepts/memfs) | Memory people can open and edit as files | Export to a folder, edit, import back |
 | [Hindsight](https://arxiv.org/abs/2512.12818) | Separates facts from beliefs | Every entry shows whether a person or an agent stands behind it |
 | [AIMEM draft](https://ftp.kaist.ac.kr/ietf/draft-vu-aimem-bundle-00.xml) | Checksummed bundles and real erasure | Sealed bundles, and `forget` for personal memory |
@@ -25,8 +25,8 @@ As far as we found, none of these combines typed schemas, enforced approval, dat
 ## 2. How it fits together
 
 ```text
-your app (library, akbTools)     MCP server (stdio, HTTP)     command line
-                    \                    |                    /
+your app (library, akbTools)   review screen   MCP server (stdio, HTTP)   command line
+                    \                \            /                    /
                      engine: schema, policy, naming, time, undo
                       |                                    |
    copy in memory + Rust kernel (reads)        database (writes, history)
@@ -34,10 +34,10 @@ your app (library, akbTools)     MCP server (stdio, HTTP)     command line
 ```
 
 - **Writes** run in one database transaction, under every rule, and end in a tamper-evident log.
-- **Reads** come from a copy of the current state in memory. The log says which entries each change touched, so the copy refreshes only those. On SQLite a read notices another process's commit without a query. On Postgres it asks for the last change number, or skips that for `maxStaleMs` if you allow it.
+- **Reads** come from a copy of the current state in memory. The log says which entries each change touched, so the copy refreshes only those. On SQLite a read notices another process's commit without a query. On Postgres it asks for the last change number, or skips that for `maxStaleMs` if you allow it. Versions that are over stay in the database, so a long history does not slow reads down. The first search or list of the past loads a second copy that has them.
 - **The kernel** is Rust with no dependencies, compiled to WebAssembly and carried inside the package as text. It holds the search index, compares names and finds lookalikes. No binary per platform, no install script.
 
-The rules sit in the engine, so an agent gets the same answer and the same limits through any of the three ways in.
+The rules sit in the engine, so an agent gets the same answer and the same limits through any way in.
 
 ## 3. The core schema
 
@@ -82,7 +82,32 @@ answer: "You have {{returns.window}} from delivery."   # reads: You have 30 days
 - Change the fact and every answer that uses it changes at once.
 - A fact in use cannot be retired, even from a future date, until something replaces it.
 - A public answer cannot embed an internal fact. The change is refused.
-- Citations include the embedded facts, so a reply built on an old value is caught before it is sent.
+- Citations include the embedded facts, so a reply built on an old value is caught before it is sent. An answer cited without them counts as current only if no fact in it has read differently since it was written; otherwise `read` shows it anew with what changed, and `check` names the fact under `moved`.
+
+### Relations between entries
+
+An embedded fact is one tie. A field that names other entries is another, and the kind says what it means:
+
+| Relation | Core field | What follows from it |
+| --- | --- | --- |
+| `requires` | `depends_on` | This entry rests on those. When one says something else to the reader than it did when this was last written or confirmed, this is marked `basis_changed` and listed on the worklist, until someone changes or confirms it. A new tag or other wordings for search do not count |
+| `link` | `part_of` | They belong together. Nothing is marked |
+
+A project gives its own kinds such fields with `x-akb-relation`:
+
+```yaml
+kinds:
+  recipe:
+    required: [text]
+    fields:
+      text: { type: string }
+      needs: { x-akb-relation: requires }
+```
+
+- A field holds up to 100 keys, looked up in the entry's own space and then in `main`. A key that names nothing is refused, and so is one that names the entry itself.
+- An entry others rest on cannot be ended while they stand. Replace it, change them first, or end them in the same change set.
+- The core fields are for `internal` readers, so public readers never see them. A name the entry's readers may not know is refused with `AUDIENCE_LEAK`. If it is hidden or gone later, it drops out of the answer and the entry says `basis_missing`, the same in both cases.
+- Packages carry relations, and a prefix renames them. A package may leave out what an entry rests on; the entry says so when it is read.
 
 ### Finding what was written in other words
 
@@ -99,6 +124,7 @@ Search ranks by words, which is exact, fast and explainable, and misses an entry
 - With an embedder, the other wordings are compared by meaning too. If the embedder fails, search goes on by words and warns once.
 
 - An entry that replaced another is also found by the words of the one it replaced, at 0.8 of their weight. Whoever still asks in the old words gets the new answer, never the old one. This works only for callers who could read the old entry.
+- `ask` says when a word of the question is in no entry in force that its caller may read: `Nothing in force mentions: drone.` Where nothing at all is found, it says only `Nothing found.` Other forms and slips of a word count as that word, common English words are never named, and neither is one that all the other wordings do without. What is hidden makes no difference to the line.
 
 ### When an entry applies
 
@@ -144,7 +170,7 @@ Notes that expire describe a moment, so their titles may hold a date. A project 
 | Same identity fields | Two facts about the subject "returns" and attribute "window" | Refused for everyone |
 | Reads alike | "UPS pickup cutoff" and "UPS pickup cutoff time" | An agent must update the first, or name it in `distinct_from`. People are told |
 
-`competing` sets what happens in the last case: `declare` (default), `review` (a person must agree too) or `refuse`. The worklist keeps listing close pairs. An agent is never shown a lookalike it may not read. The comparison is on words, so two entries that say the same thing in different words are not caught.
+`competing` sets what happens in the last case: `declare` (default), `review` (a person must agree too) or `refuse`. Naming the first few that a refusal shows is not enough when there are more: the next answer names the rest. The worklist keeps listing close pairs, closest first, up to 200, and `may_compete_total` says how many there are. With 100,000 pairs, or too many names made of the same few words, the search stops, and `may_compete_at_least` says that there may be more. Only what the caller may read counts, in versions that are in force or still to come, also when telling a rare word from a common one: two callers may see different scores for one pair, and neither score tells of entries hidden from them. An agent is never shown a lookalike it may not read. The comparison is on words, so two entries that say the same thing in different words are not caught.
 
 ### Spaces and audiences
 
@@ -195,9 +221,11 @@ Projects that prefer YAML run `akb types` to generate the same TypeScript types.
 
 ### How a schema grows safely
 
-- An extension can add kinds, fields, spaces and audiences. It cannot change a core field’s type or who may read it. A core audience may include new audiences, but never another core audience the core does not already give it, directly or through a new one: to let some readers see more, define a new audience for them. A store whose schema was adopted before this rule and breaks it still opens, is read as the core allows, and warns what to correct.
-- The active schema is stored in the database. If the code expects a different one, startup stops instead of guessing.
-- A new schema is checked against everything in force. If any entry would stop being valid, repeat another, or expose a fact it embeds, it is refused with the list.
+- An extension can add kinds, fields, spaces and audiences. It cannot change a core field’s type, or the audience of a field the core restricts, such as `notes`. It can restrict a field the core leaves open: `answer` with `x-akb-audience: internal` is hidden from public readers.
+- A core audience may include new audiences, but never another core audience the core does not already give it, directly or through a new one: to let some readers see more, define a new audience for them. A store whose schema was adopted before this rule and breaks it still opens, is read as the core allows, and warns what to correct.
+- A new space needs a name of lower-case letters only and at least one kind that may live in it. Otherwise the schema is refused, since no entry could use the space.
+- The active schema is stored in the database. `Akb.open` with a different one stops with `SCHEMA_DRIFT` instead of guessing. `openAkb`, which reads `akb.schema.yaml`, submits the changed file on the app's behalf: see [How many people must agree](#how-many-people-must-agree).
+- A new schema is checked against everything in force. If any entry would stop being valid, repeat another, expose a fact it embeds, or rest on something that is gone, it is refused with the list.
 - To add a required field: add it as optional, fill it in, then make it required.
 
 ## 5. How agents update and supersede knowledge
@@ -215,11 +243,43 @@ Every change is a change set: one or more operations with a reason and evidence,
 
 ### What happens to a change set
 
-1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again.
-2. **Policy.** The first matching rule says publish now, wait for reviewers, or refuse. The strictest answer across the set wins, and a stricter `approval` also applies to changes already waiting. Every version a change replaces or hides must meet the rule for that version, scheduled and temporary ones included. A fact that a policy or decision embeds is judged as part of it.
+1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again. An entry that has ended comes back with the text that is named: the newest, scheduled and temporary ones included, or what it said last. Where the change leaves the choice between the two open, `write` and `learn` show both with their dates and ask. To take the older one, name it in `write` and put the newer in `replaces`. A text that was undone does not come back.
+2. **Policy.** The first matching rule says publish now, wait for reviewers, or refuse. The strictest answer across the set wins, and a stricter `approval` also applies to changes already waiting. Every version a change replaces or hides must meet the rule for that version, scheduled and temporary ones included. One that would hide an entry in `main` its author may not read always waits, for whoever could judge any entry there, and the answer does not say why. A fact that a policy or decision embeds is judged as part of it.
 3. **Rehearsal.** A change that needs review is fully tried and rolled back first, so a broken one fails for its author and not the reviewer.
-4. **Consistency.** Before anything commits: fields are valid, no name carries a version, no duplicate exists, every embedded fact has a value for the whole period, and nothing leaks to a wider audience.
+4. **Consistency.** Before anything commits: fields are valid, no name carries a version, no duplicate exists, every embedded fact has a value for the whole period, everything an entry rests on (`depends_on`) is there for as long as the entry is, and nothing leaks to a wider audience. A tie that was already broken, as an erasure can leave it, or a package that says it needs something from elsewhere, does not stop an unrelated edit.
 5. **Publish.** The versions, search index and log entry commit in one transaction. Changes that wait for each other share a commit, each in a savepoint of its own: one that fails takes nothing else down, and none is reported done before the commit that holds it.
+
+A refusal names every problem of the call, up to 20, so that one corrected try can be the last. The first gives the error its code; `detail.problems` has each with its own code and detail. `write` also looks at what the caller would send next, as the refusal tells them to. A change to something the caller may not read or write is refused for that alone, and nothing more is said of it.
+
+### When two agents change one entry
+
+The read guard refuses a change set built on a revision that has been overtaken. `kb.as(actor).write` works out the change set for the caller, and settles what can be settled without a decision:
+
+| Since the revision the caller read | What `write` does |
+| --- | --- |
+| Nothing changed | Publishes, or files it for review |
+| Someone changed other parts | Keeps both, and says what the other change was |
+| Someone changed the same part | Refuses with `CONFLICT`, and shows what it says now and what the caller's text would make of it |
+| The caller names no revision and was not shown the entry in full in this session | Refuses to change what an entry says without the caller knowing. It shows the text, who wrote it and from what source |
+
+- A session is one `kb.as(actor)`, one `akbTools` or one MCP server over stdio. With `akbHttp` and on the command line every call starts fresh, so name the revision: `key@rev`.
+- A list, a passage, one part or a text cut short does not count as shown. A caller that keeps no session names what it takes over in `replaces`, as the refusal says.
+- An edit that starts today or earlier builds on the text of now. Two changes in one call for overlapping dates are refused.
+- `add` appends to a list, and needs nothing read. Additions from several callers are all kept.
+- The value, unit and wording of a fact are one part, so half of one is never joined to half of another.
+- A value written back in words where the entry embeds a fact keeps the tie to that fact. An edit that would lose the tie is refused, unless `distinct_from` names the fact.
+- A call repeated under its `idempotency_key` answers as it did the first time, and says what became of it since.
+- This holds for `write`, `akb_write` and `akb write`: they replace only what the caller was shown in full or names by revision, and naming a revision counts as having read it. `learn` replaces what the entry says, read or not, and says so. `submit` checks that `base` is the current revision, not that anyone read it.
+- After a change, `write` names the entries that show the new value, those that rest on it, and those whose text still says the old one.
+- `restore` writes what an earlier revision said as a new one. It is judged like any change.
+- If the caller's own older proposal for the same entries still waits, the newer one takes its place.
+
+### What a caller may not know
+
+- No read, history, change list, export or review names an entry that is hidden from the reader. One that is gone counts by who could read it last. An old name leads to what replaced it only for someone who could read something under it once; if that is closed to them now, the replacement appears under its own name. For anyone else the old name reads like any hidden one.
+- An embedded fact whose name is hidden reads `[unavailable eu.note@3 #1]` in raw text and history: the version it was read in, and its place there. In the data of an edit of that same entry the mark stands for the fact of exactly that version, and leaving it out drops the fact; `write` refuses that until the mark is named in `distinct_from`. Anywhere else a mark is refused, also one typed by hand, though old text that only looks like one stays editable. When two edits meet, versions are compared by what is stored, and someone who cannot see the difference is only told that there is one.
+- The plan of an import leaves out entries of the package that its caller may not read. They stay the package's, and an import that would retire one with `prune` is refused.
+- An edit never drops a hidden name from `depends_on` or another relation, not even `null` does. It is not reported, since saying so would give the name's existence away.
 
 ### Trying changes against test questions
 
@@ -247,7 +307,38 @@ approval:
   memory:    { approvers: 0 }                        # user, session and agent spaces
 ```
 
-A schema change is a change set like any other, judged by the setting already in force. So nobody can switch `team` off alone, by editing the file, importing a package or starting the app with a looser one.
+A schema change is a change set like any other, judged by the `approval.policy` already in force. What happens when the app starts with a changed `akb.schema.yaml` depends on it:
+
+| In force | `openAkb` with a changed file |
+| --- | --- |
+| `solo`, or no `approval.policy` | Adopts it at once, as the app and not as a person. **Whoever can edit the file is trusted with it.** An agent that can write to `akb.schema.yaml` can loosen the policy, and then publish what used to wait |
+| `team`, or an `approval.policy` of one or more | The change waits for those people. The app does not start with the new file until they agree, and the old rules stay in force |
+
+So nobody can switch `team` off alone, by editing the file, importing a package or starting the app with a looser one: lowering the setting waits like any other change. Where agents can write to the project's files, use `team` or keep the schema file out of their reach.
+
+### The review screen
+
+`akbReview(kb, { authenticate, base })` is one `(Request) => Response` function: a page at `base`, and the JSON it reads under `base/api`. The page is one custom element, `<akb-review>`, which any page of the same site can hold, with a React component around it. `akb review` serves it on one machine, at an address with a secret that only the person who started it has.
+
+| View | Shows |
+| --- | --- |
+| Waiting | Each change field by field, its sources, what else it affects, and other waiting changes to the same entries. Approve, reject with a reason, or take back your own |
+| Published | What was published, by whom and who approved. Owners and editors can undo |
+| Needs attention | Reports, entries whose basis changed, overdue ones and the rest of the worklist. A report can be settled |
+| Look up | One entry with its sources, reports and every version compared with the one before |
+
+- **It adds no rules.** `pending` says why this caller cannot review a change (`barred`), and `review` refuses for the same reason. An author sees no approve button on their own change, and a request sent past the screen is refused too.
+- **Only the page can act.** A change needs a JSON request from the same origin, so another site cannot make a signed-in browser send one. The page runs no script but its own, cannot be framed, and shows stored text as text, never as markup.
+- **A rejection reaches its author.** `worklist` and `todo` show it with the reviewer's reason for 30 days.
+
+### Looking back and taking back
+
+| Call | What it gives |
+| --- | --- |
+| `changes(actor, { since })` | What is new, changed, ended or scheduled since a change number or a time, with each entry before and after. Versions that started or ended by their dates count too. The cost follows what changed, not what was read |
+| `trace(actor, key)` | Where the version in force comes from: sources, author, approvals, confirmations, open reports, and what embeds it or rests on it. Who and why are for staff |
+| `published(actor, { before })` | Published change sets, newest first, page by page. Agents see only their own |
+| `withdraw(actor, id)` | Takes back a change of the caller's own that still waits |
 
 ### Policy that ships
 
@@ -256,17 +347,19 @@ A schema change is a change set like any other, judged by the setting already in
 | Owner | Publishes |
 | Agent, internal facts, answers, terms, articles, procedures | Publishes, with a document, human or system source |
 | Agent, anything public | One reviewer |
-| Agent or editor, policies and decisions | One owner |
+| Agent, confirming that an entry still holds | Publishes, with such a source, for public entries too: it changes no content |
+| Agent or editor, policies and decisions, confirming included | One owner |
 | Agent, its own or a user’s memory | Publishes |
 | Editor, everything else | Publishes |
 
-A customer conversation alone is never enough evidence to change shared knowledge on the agent’s own authority. This limits [memory poisoning](https://arxiv.org/abs/2606.04329), where text planted in one conversation steers later ones.
+Under these rules a customer conversation alone is never enough evidence for an agent to change shared knowledge on its own. A project's own rule decides that for itself: one without `evidence` takes any source, a conversation included. This limits [memory poisoning](https://arxiv.org/abs/2606.04329), where text planted in one conversation steers later ones.
 
 ### Limits no policy file can loosen
 
 - Only people approve, and never their own change. An agent cannot hold an approval right.
 - An agent widening an audience always needs a person.
-- Agents cannot undo or erase. They may propose a schema; only owners can put it in force.
+- An agent's change to shared knowledge always names a source.
+- Agents cannot undo or erase. An agent may propose a schema, and an owner has to agree. The schema file is another way in: see [How many people must agree](#how-many-people-must-agree).
 - The caller’s identity comes from the host app, never from a tool argument.
 
 ## 6. Time, history and undo
@@ -278,16 +371,24 @@ await kb.get(actor, "returns.window", { at: "2026-12-10" });               // th
 await kb.get(actor, "returns.window", { at: "2026-12-10", known: 412 });   // as the KB stood after change 412
 ```
 
+- **Who may read the past is decided today.** Once an entry is restricted, its earlier versions are too, in `at`, `known`, history and `changes`.
+- **A past version speaks for its own time.** With `known`, its source, author, confirmations, reports and marks, and what rests on it, are those of that moment. `trace` and `history` take `known` too.
 - **Scheduled changes need no timer.** A holiday policy is published early and takes effect by its dates.
+- **What is to come is told.** `ask` and `read` add a line to an entry with a scheduled change, `From 2027-03-01 fee.cod@2: 1 eur → 2 eur`, and nothing to any other. One too long for a line is cut, has no revision number and says how to read it. A version the reader may not see is not mentioned.
+- **Only what was not shown is protected.** `write` refuses to replace a version that its caller was neither shown in full nor names by revision. `learn` and `submit` do not ask. What the caller wrote themselves, by `write` or `learn`, counts as shown, and a scheduled version that says the same as the new one loses nothing. To confirm a version after only its tags or phrasings changed goes through, and the reply tells of the change.
 - **An edit without dates changes what applies now.** It leaves scheduled versions alone. `correct` changes every period the wrong text covered.
-- **Undo is exact.** `undo` puts back what one change set replaced. If changing that entry needs approval, so does going back: submit the earlier text as a change. `undoRun` reverses a whole night’s agent work, newest first, and reports anything it skipped because later work depends on it.
+- **A warning shows wherever the entry does.** An entry that is temporary, not yet or not for long in force, overdue, reported, or resting on something that changed carries the same `marks` in every read, listing, search and prompt block. Text also carries those of the facts it shows, such as `returns.window reported wrong`.
+- **Catching up covers every date.** `changes` tells what differs now, what is planned or no longer planned, and which part of the past was rewritten. It also tells which reports were made or settled, to those who may know of them.
+- **Nothing is left out in silence.** An answer cut to a budget or a limit says so, and how to get the rest. Token counts are estimates that allow for the script, so that a budget holds in Chinese or Arabic as well.
+- **Every name in an answer can be used.** `market:eu/returns.window@3` and `market:eu/returns.*` are taken back by the tools and the command line as they are. Reading a name that no longer applies says when it ended, to those who could read it.
+- **Undo is exact.** `undo` puts back what one change set replaced. If changing that entry needs approval, so does going back: submit the earlier text as a change. A report that was open when the change was made and has been settled since counts again, because the text it was about is back. `undoRun` goes back on an agent run, newest change first, and reports what it skipped because later work depends on it. Undoes the changes in this run that you may see in full. Others are neither undone nor listed, so this cannot confirm that the whole run is undone. To be sure, use access to every audience and space.
 - **History cannot be edited.** Database triggers refuse updates and deletes on versions and the log.
-- **Tampering shows.** Each log row includes the hash of the row before it, and `akb verify` recomputes them all, along with each entry's name, dates and successor. A running program can call `verifyChanges` instead: it starts from the last check that found nothing wrong and looks only at entries changed since. That is sound only while nobody else writes, so if another connection has, or on Postgres, where the database cannot tell, it checks everything. Damage on disk that the database has not read again shows only in a new process. A restored copy that fails is refused. Someone who controls the file could rebuild the whole chain, so keep a checkpoint somewhere else if that matters.
-- **An old copy shows too.** `await kb.checkpoint()` gives the last event as `{ seq, hash, at }`. Keep it outside the database, and `await kb.compare(mark)` says later whether a file is `held` (the same store, at that point or further), `older` (a backup from before) or `forked` (it went another way). It costs one lookup and writes nothing, and trusts the hashes stored in the file; `akb verify` recomputes them. Opening a file can still change it, so to judge a strange one untouched, copy it to an empty folder together with its `-wal` file and open the copy. Do not use `shipped` for this: it skips the `-wal`, where the newest changes are after a crash.
+- **Tampering shows.** Each log row includes the hash of the row before it, and `akb verify` recomputes them all, along with each entry's name, dates and successor. The log also holds a salted hash of every change set as filed, review, report and package, so a field changed, a row added or a row taken out is found. Not covered: the notes of what was asked and cited (`akb_use`, `akb_cited`), stored vectors, and the internal id of a publication. Releases up to 0.8.0 logged less; `await kb.checkIntegrity()` gives the problems and, in `older`, how much of the history has that narrower cover, and `akb verify` prints it. Release 0.8 can go on in a store that a newer one has used. What it does then is no problem, but where the log cannot tell it from a change by hand, such as a report it filed or a change set it erased, `checkIntegrity` lists it under `unvouched`. That does not prove damage, nor that there is none: compare with a backup, or ask who ran the older release. Releases up to 0.8.1 cannot open a store whose schema gives a field of its own `x-akb-relation`. A store with only the core schema has two limits on the way back to 0.8.0: it cannot open one that a newer release created, and it refuses the dump of one of its own after a newer release published there, until 0.8.0 publishes in that store again. A running program can call `verifyChanges` instead: it starts from the last check that found nothing wrong and looks only at entries changed since. That is sound only while nobody else writes, so if another connection has, or on Postgres, where the database cannot tell, it checks everything. Damage on disk that the database has not read again shows only in a new process. A restored copy that fails is refused. Whoever can write to the database and also recompute the log can forge a consistent history, which no check of the file itself can find: only a checkpoint kept elsewhere shows it.
+- **An old copy shows too.** `await kb.checkpoint()` gives the last event as `{ seq, hash, at }`. Keep it outside the database, and `await kb.compare(mark)` says later whether a file is `held` (the same store, at that point or further), `older` (a backup from before) or `forked` (it went another way, or something was erased from a space where nothing can be). It costs one lookup, or a read of the log if something was erased since, writes nothing, and trusts the hashes stored in the file; `akb verify` recomputes them. Opening a file can still change it, so to judge a strange one untouched, copy it to an empty folder together with its `-wal` file and open the copy. Do not use `shipped` for this: it skips the `-wal`, where the newest changes are after a crash.
 
 ### Erasing personal memory
 
-`forget` is the one exception to permanent history, and it works only in `user` and `session` spaces. It removes the text from versions, proposals, evidence, signals and the search index, and keeps a salted hash as proof that something existed. On SQLite, a test confirms that the text is gone from the files on disk. If another connection still holds old pages open, `forget` says so and asks to be called again. Backups and earlier exports are outside its reach.
+`forget` is the one exception to permanent history, and it works only in `user` and `session` spaces. Called without a key it erases the whole space; a key that is empty or `undefined` is refused. It removes the text from versions, proposals, evidence, signals and the search index, along with the plain hashes a package kept of it. A salted hash stays as proof that something existed, and its salt is erased. A plain hash of the `idempotency_key` it was sent under stays too, so that a late retry does not store the text again: do not put personal data in such a key. On SQLite, a test confirms that the text is gone from the files on disk. If another connection still holds old pages open, `forget` says so and asks to be called again. Backups and earlier exports are outside its reach. So is what reviewers wrote: their comments and reasons stay as they are, so do not write personal data there. The reason of an undo is kept with the change set and goes with it, but release 0.8.0 and earlier wrote it in the log, where it stays. If 0.8.0 closes a report that a newer release filed, it writes the report's salt in the log, so a guess of that report can still be confirmed after it is erased. The digest of a package that 0.8.0 imported stays in its log too, and can confirm a guess of the whole package. It is never refused because something rests on what is erased: those entries stay, and read as `basis missing`. A key can itself name a person, and other entries may hold it in their text or history. So `forget` returns `still_in`, the keys of the entries and proposals in that space that still hold the erased name, as far as the caller may read them, and to anyone who does not see everything the same `note` that there may be more. A call that finds nothing to erase lists them only for someone who sees everything, or it would confirm a guess at a hidden name. An edit leaves the name in their history: erase them too, or choose keys that say nothing personal.
 
 ## 7. Packages: importing and exporting knowledge
 
@@ -324,6 +425,7 @@ An import is an ordinary change set, so it passes the same policy and checks. `-
 
 - **Sealed.** JSON exports carry a digest, and an altered file is refused. The same content always gives the same digest.
 - **Kept installed.** `openAkb({ sets: [...] })` installs folders, files or npm packages at startup and updates them when they change. Kinds a set brings join the schema. Policy, approval and naming come only from the project.
+- **Nothing goes missing unsaid.** An import whose entries depend on or link to something that is neither in the package nor in the store is refused, in a dry run too. A package that means to rest on something from elsewhere lists those keys under `package.needs`: then it is let in, those entries read as `basis missing`, and the plan of every import lists under `missing` what is still absent. An export fills in `needs` itself. An embedded fact can never be missing.
 - **Locked packages** give data one home. A script can export the product catalog as facts, and only the next import, run by a person or the app, can change them.
 - **Prefixes** let two packages share a database. References inside the package are renamed to match.
 - **Exports respect the reader.** A public export holds no internal entries or fields, so importing it into a second SQLite file gives the website a copy that never contained private content.
@@ -353,17 +455,30 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 ## 9. Agent tools and self-maintenance
 
-The same engine is reachable three ways: as a library, a command line and an MCP server. The app creates one MCP server per caller, with that caller’s identity fixed inside it.
+The same engine is reachable as a library, a command line and an MCP server. The app creates one MCP server per caller, with that caller’s identity fixed inside it.
+
+An agent pays for every word a tool says, in its description and in its answers, so there are four tools and they answer in plain text:
+
+| Tool | What it does | In code |
+| --- | --- | --- |
+| `akb_ask` | Must-know entries, the few that match a question or what the agent is doing, and what the best one rests on. Of a long text, only the parts that answer. Says when nothing in force mentions a word of the question. `doing` takes a text or a list | `ask` |
+| `akb_read` | Reads by name. `key`: all it says. `key@3`: whether 3 still stands, or what changed since. `prefix.*`: what is under a name. `*`: a map. Also history, past dates, sources (of a past version, as they stood then), and the check of citations before a reply | `read` |
+| `akb_write` | Creates, changes, confirms, adds to, replaces, restores or ends entries, and keeps private notes. All changes in a call succeed or fail together | `write` |
+| `akb_more` | `changes`, `report`, `todo`, `close`, `withdraw` and `kinds` | `changes`, `signal`, `todo`, `kinds` |
+
+Each result starts with its citation and, only where something is unusual, a mark: `checked` (a person wrote or confirmed it), an audience other than `internal`, `verbatim`, `temporary`, `until` a date, `overdue`, `reported`, `basis changed`, `basis missing` or `replaces`. An answer ends with the number of the last change, such as `#412`, which `changes` takes.
+
+`{ tools: "full" }`, or `akb mcp --tools full`, serves thirteen tools that answer in JSON instead, for hosts whose code reads the answers and for prompts written for these names:
 
 | Tool | What it does |
 | --- | --- |
 | `akb_context` | Must-know entries plus the best matches for a question and for what the agent is doing, sized to a token budget |
 | `akb_search` | Finds entries by word, other wordings, misspelling, meaning or situation |
 | `akb_get` | Reads one entry, for any date |
-| `akb_list` | Browses keys by prefix, kind or tag |
+| `akb_list` | Browses keys by prefix, kind or tag, page by page with `after` |
 | `akb_history` | Shows every version, with who and why |
 | `akb_describe` | Lists the kinds and fields an agent may write |
-| `akb_learn` | Records one fact or answer: creates, updates or confirms it, and returns what it said before |
+| `akb_learn` | Records one fact or answer: creates, updates or confirms it, and returns what it said before and who can read it. `note` says when it replaced other text that the session had not shown, and where to see it |
 | `akb_remember` | Keeps a note, episode, lesson or preference in private memory |
 | `akb_recall` | Searches private memory only |
 | `akb_submit` | Several changes at once: create, update, supersede, retire or verify |
@@ -371,15 +486,16 @@ The same engine is reachable three ways: as a library, a command line and an MCP
 | `akb_check` | Confirms citations are current, and records what a reply relied on |
 | `akb_worklist` | Lists what needs attention |
 
-Errors come back with a stable code and the way to fix them, such as `STALE_BASE` with the current revision. An agent can correct itself without a person.
+Errors come back with a stable code and the way to fix them, such as `CONFLICT` with both texts, or `STALE_BASE` with the current revision. An agent can correct itself without a person.
 
 ### The maintenance loop
 
-1. Agents call `akb_signal` when an answer is missing or looks wrong.
-2. `akb_worklist` finds the rest by rule, not by model: overdue reviews, entries ending within 30 days, public entries no person has checked, and entries nobody has cited in 90 days.
-3. A curator agent works through the list and submits small change sets under one `run` name.
-4. Policy publishes the safe ones, and the others wait for a person.
-5. If the night went badly, one call undoes the run.
+1. Agents report an entry that is wrong, outdated, unclear or in conflict, or a gap where nothing answers (`akb_more` with `report`).
+2. The report shows at once as a mark on the entry, for every reader who may read what the reporter could. What it says is a claim, so `ask` leaves the words out. `why`, `todo` and the refusal of an unread change show them, with who said it. Changing or confirming the entry takes the mark off, and a change through `write` also closes the report. One that a person made stays open until a person settles it.
+3. The worklist (`todo`) finds the rest by rule, not by model: entries whose basis changed, pairs that read alike, overdue reviews, entries ending within 30 days, public entries no person has checked, and entries nobody has cited in 90 days. It also shows a caller its own changes that were rejected or overtaken.
+4. A curator agent works through the list and submits small change sets under one `run` name.
+5. Policy publishes the safe ones, and the others wait for a person.
+6. If the night went badly, `undoRun` goes back on it. Undoes the changes in this run that you may see in full. Others are neither undone nor listed, so this cannot confirm that the whole run is undone. To be sure, use access to every audience and space.
 
 How often it runs is up to the app. The library has no scheduler and never calls a language model.
 
@@ -391,7 +507,7 @@ The README shows it in full. In short: `openAkb` opens the store, `kb.as(actor)`
 
 - **Always public.** The audience is fixed in the code and is not an option. Unknown parameters are refused, not ignored. Personal memory spaces cannot be served.
 - **Nothing an export would not hold.** An answer has the key, kind, title, tags, dates and content. It leaves out trust, authors, revision numbers and the fields that only help search.
-- **Missing and forbidden look the same.** An old name leads to its successor only if the public could once read the old entry.
+- **Missing and forbidden look the same.** An old name leads to its successor only for those who could once read the old entry.
 - **Cached no longer than it is true.** The cache time ends at the next moment something public starts or stops applying, and never exceeds `maxAge`. A correction, or a private version that hides a public one, can take up to `maxAge` to show.
 - With an embedder, visitors' searches are sent to it, like any other search.
 
@@ -406,7 +522,10 @@ Every rule runs on Node's SQLite, better-sqlite3, Postgres compiled to WebAssemb
 - 60 random changes at random dates, after which the worklist equals a plain look at every entry.
 - 40 writers at once, with twins, broken references and proposals among them, sharing commits. A commit that fails leaves nothing behind, in memory either.
 - An entry, a date and the log edited behind the library's back. The quick check finds what the full one finds.
-- 250 random changes, after which the copy in memory equals one loaded fresh.
+- 250 random changes, after which the copy in memory equals one loaded fresh. The same with relations and reports among them.
+- Two agents that change one entry: other parts are merged, the same part is shown side by side, and an unread value is never replaced.
+- The four tools doing every job over MCP, with a limit on what their definitions and answers may cost.
+- The review screen's requests: nobody approves their own change, on the screen or past it, and a request from another site changes nothing.
 - Three processes updating one SQLite file at once, with no lost change.
 - Reads during writes, where no reader sees half a change.
 - A whole knowledge base moved from SQLite to Postgres with its history intact.
@@ -416,11 +535,17 @@ The README has timings. `AGENTS.md` lists what to build next.
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
-- A new process loads everything before its first search: about 0.3 s for 20,000 entries.
-- The current state must fit in memory. 20,000 entries took about 370 MB in all, Node included.
+- A new process loads everything in force before its first search, which takes longer the more there is.
+- The current state must fit in memory. 20,000 entries took 441 MB in all, Node included.
+- The words of an entry that was retired or hidden can affect the scores of others for up to 60 seconds. The entry itself is gone from results at once.
+- `forget` does not reach reviewers' comments, and a hash of the idempotency key stays, or the key itself if its call also wrote something that stays. Keep personal data out of both.
+- The search for pairs that read alike stops at 100,000 candidates and says so.
 - Search returns what is in force on the date asked. Past versions are read by key.
 - Search does not look inside embedded fact values, so "30 days" may miss an answer that says `{{returns.window}}`.
 - An export of an entry whose replacement is scheduled but not yet in force cannot be imported if something embeds it. Export again once the replacement has taken over.
+- Names are unique, so someone who may write in a space can learn that an exact name they guess is taken, there or in `main`: the new entry waits for review or is refused.
 - Undoing or correcting a period that is over can leave two entries that said the same thing in the past. Only what is in force or scheduled is checked.
 - Word endings are understood in English only.
+- Common words of languages other than English may be named as not mentioned.
+- With `known` as a change number and an earlier `at`, "overdue" is judged at the next change.
 - It runs on Node 22.18 or later, not in browsers or edge runtimes. Not yet tried on Neon.

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { Akb, sqlite, type Actor } from "../src/index.ts";
+import { Akb, AkbError, Schema, generateTypes, parseSchema, readBundle, sqlite, type Actor } from "../src/index.ts";
+import { UNDO_RUN_NOTE } from "../src/engine.ts";
 import { tmp } from "./drivers.ts";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -26,7 +27,7 @@ test("the command line covers the whole loop, and an agent works over MCP", asyn
   assert.match(run(d, "types") as string, /product: \{ sku: string; care\?: string \}/);
 
   const client = new Client({ name: "t", version: "1" });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-warnings", CLI, "mcp", "--actor", "agent", "--as", "curator", "--audience", "internal"], cwd: d, stderr: "inherit" }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-warnings", CLI, "mcp", "--tools", "full", "--actor", "agent", "--as", "curator", "--audience", "internal"], cwd: d, stderr: "inherit" }));
   t.after(() => client.close());
   const tools = (await client.listTools()).tools.map((x) => x.name);
   assert.equal(tools.length, 13);
@@ -49,6 +50,15 @@ test("the command line covers the whole loop, and an agent works over MCP", asyn
   assert.equal(run(d, "verify").intact, true);
 });
 
+test("undo-run says what it cannot tell, in its help and in every answer", () => {
+  const d = tmp(); run(d, "init");
+  assert.ok((run(d, "--help") as string).replace(/\s+/g, " ").includes(UNDO_RUN_NOTE));
+  // Each place in the document that names it says the same.
+  const told = readFileSync(new URL("../docs/SPEC.md", import.meta.url), "utf8").split("\n").filter((l) => /\bundoRun\b/.test(l));
+  assert.ok(told.length); for (const l of told) assert.ok(l.includes(UNDO_RUN_NOTE), l);
+  assert.equal(run(d, "undo-run", "no-such-run", "--reason", "x", "--as", "olivia").note, UNDO_RUN_NOTE);
+});
+
 test("init sets a project up without disturbing what is there", () => {
   const d = tmp();
   writeFileSync(join(d, ".mcp.json"), '{"mcpServers":{"other":{"command":"x"}},"keep":1}');
@@ -69,7 +79,7 @@ test("init sets a project up without disturbing what is there", () => {
 });
 
 test("Open Knowledge Format folders import, unknown types included", async () => {
-  const d = tmp(), { readBundle, importBundle } = await import("../src/index.ts");
+  const d = tmp(), { importBundle } = await import("../src/index.ts");
   mkdirSync(join(d, "okf/Run Books"), { recursive: true });
   writeFileSync(join(d, "okf/README.md"), "# not a concept\n");
   writeFileSync(join(d, "okf/Run Books/Revenue Triage.md"), "---\ntype: runbook\ntitle: Revenue triage\ndescription: What to do\ntags: finance\nsources:\n  - resource: https://example.com/a\n---\n\nCheck the ledger.\n");
@@ -80,6 +90,44 @@ test("Open Knowledge Format folders import, unknown types included", async () =>
   await importBundle(kb, me, b);
   assert.equal((await kb.search(me, "ledger"))[0]!.key, "run-books.revenue-triage");
   await kb.close();
+});
+
+test("files that leave things out still load, and what cannot be read is named", async () => {
+  const d = tmp(), schema = new Schema(), put = (f: string, s: string) => { mkdirSync(dirname(join(d, f)), { recursive: true }); writeFileSync(join(d, f), s); };
+  put("kb/akb.yaml", "akb: '1.0'\npackage: { name: shop, version: 1.0.0, description: }\nschema:\nentries:\nsources:\nmade_by: hand\n");
+  put("kb/window.yaml", "kind: fact\nkey:\ntitle: Window\nspace:\ntags:\nvalid: { from: 2026-01-01, to: }\nmine: 1\ndata: { value: 30 }\n");
+  put("kb/steps.md", "---\ntype: article\ntitle: Steps\ndescription: 7\ntags: ''\npinned:\nsources: [https://example.com/a, { resource: memo }]\ndata:\n---\nDo it.\n");
+  const b = readBundle(join(d, "kb"), schema);
+  assert.deepEqual(b.entries.map((e) => [e.key, e.tags ?? [], e.valid?.from]), [["steps", [], undefined], ["window", [], "2026-01-01"]]);
+  assert.deepEqual([b.package.name, b.sources], ["shop", [{ type: "document", ref: "memo" }]]);
+  const refused = (f: string, s: string, re: RegExp) => { put(f, s); assert.throws(() => readBundle(join(d, f.split("/")[0]!), schema), (e) => e instanceof AkbError && e.code === "INVALID" && re.test(e.message), f); };
+  refused("one.json", '{"akb":"1.0","package":{"name":"a","version":"1.0.0"}}', /^one\.json: .*entries/s);
+  refused("two.json", '{"akb":"2.0","package":{"name":"a","version":"1.0.0"},"entries":[]}', /^two\.json: .*1\.0.*akb/s);
+  refused("kb/bad.yaml", "kind: fact\ntitle: [a]\n", /^bad\.yaml: .*title/s);
+  assert.throws(() => parseSchema("akb: '1.0'\nname: a\nversion: 1.0.0\nkind: {}\n"), (e) => e instanceof AkbError && e.code === "INVALID_SCHEMA" && /kind/.test(e.message));
+  // What a schema leaves open is any JSON, and the file stands on its own.
+  const types = generateTypes(new Schema({ akb: "1.0", name: "a", version: "1.0.0", extends: "akb-core", kinds: { note: { fields: { more: {}, list: { type: "array" }, map: { type: "object" } } } } }));
+  assert.match(types, /note: \{ more\?: JsonValue; list\?: Array<JsonValue>; map\?: Record<string, JsonValue> \}/);
+  assert.match(types, /\ntype JsonValue = /);
+  assert.doesNotMatch(generateTypes(schema), /JsonValue|unknown/);
+});
+
+test("the command line reads changes, change sets and test questions from files, and refuses words it does not know", () => {
+  const d = tmp(), put = (f: string, s: string) => writeFileSync(join(d, f), s), no = (re: RegExp, ...a: string[]) => { const r = spawnSync(process.execPath, ["--no-warnings", CLI, ...a], { cwd: d, encoding: "utf8" }); assert.equal(r.status, 1, r.stdout); assert.match(r.stderr, re); };
+  run(d, "init");
+  assert.match(run(d, "write", "{ key: returns.window, value: 30 days, source: 'document:memo', why: agreed }"), /Published returns\.window@1 = 30 days/);
+  assert.equal(run(d, "history", "returns.window")[0].reason, "agreed");
+  put("change.yaml", "reason: longer\nevidence:\nops:\n  - { op: update, key: returns.window, base: 1, set: { data: { value: 45 } } }\n");
+  put("cases.yaml", "cases:\n  - { ask: return window, expect: returns.window }\n");
+  put("list.yaml", "- { ask: return window, says: ['45'] }\n");
+  assert.equal(run(d, "eval", "cases.yaml").ok, true);
+  assert.equal(run(d, "eval", "list.yaml", "--with", "change.yaml").fixed, 1);
+  assert.equal(run(d, "submit", "change.yaml").status, "published");
+  no(/INVALID: .*private note.*\{text\}/s, "write", "{ data: { do: x } }");
+  no(/ops/, "submit", "cases.yaml"); no(/cases/, "eval", "change.yaml");
+  no(/--actor is human, agent, system, not \\"robot\\"/, "todo", "--actor", "robot");
+  no(/--conflicts is stop, ours, theirs/, "import", ".", "--conflicts", "mine");
+  no(/--problem is gap, wrong/, "report", "returns.window", "--problem", "odd", "--note", "n");
 });
 
 test("two processes write one SQLite file without losing or mixing changes", async () => {

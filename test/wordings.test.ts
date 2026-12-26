@@ -72,7 +72,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
 test("agents are told to give other wordings, by every search tool", async () => {
   const kb = await Akb.open(sqlite(":memory:"));
   await kb.submit(olivia, { reason: "r", evidence: doc, ops: shelf });
-  const tools = akbTools(kb, bot);
+  const tools = akbTools(kb, bot, { tools: "full" });
   for (const n of ["akb_context", "akb_search", "akb_recall"]) assert.match(JSON.stringify(tools.find((t) => t.name === n)!.input_schema), /other wordings/, n);
   const r = await tools.find((t) => t.name === "akb_search")!.execute({ query: "items I removed", also: ["deleted rows"] }) as any;
   assert.equal(r.result[0].key, "sync.tombstones");
