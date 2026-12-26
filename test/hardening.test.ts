@@ -146,6 +146,16 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("only someone who may see a report can settle it", async () => {
+    const kb = await open(), id = await kb.signal(olivia, { kind: "wrong", note: "the merger price is off" }), own = await kb.signal(visitor, { kind: "gap", note: "no opening hours" }), left = async () => (await kb.worklist({ ...omar, spaces: ["main", "market:eu"] })).signals.map((s) => s.note).sort();
+    // The same answer as for a report that does not exist.
+    for (const who of [visitor, bot]) assert.equal((await fails("NOT_FOUND", kb.closeSignal(who, id))).message, `no signal ${id}`);
+    const near = await kb.signal(omar, { kind: "gap", note: "eu", space: "market:eu" }); await fails("NOT_FOUND", kb.closeSignal({ ...omar, id: "otto", spaces: ["main"] }, near));
+    assert.deepEqual(await left(), ["eu", "no opening hours", "the merger price is off"]);
+    await kb.closeSignal(omar, id); await kb.closeSignal(visitor, own); assert.deepEqual(await left(), ["eu"]);
+    await kb.close();
+  });
+
   test("lists, notes and scores show only what the caller may read", async () => {
     const kb = await open(), put = as(kb, olivia);
     await put({ op: "create", key: "ship.abroad", kind: "qa", title: "Abroad", audience: "public", data: { question: "Do you ship abroad?", answer: "Yes", notes: "margin is thin" } } as Op, fact("secret.launch", 1, { audience: "restricted", valid: { from: later } }));

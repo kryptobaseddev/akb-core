@@ -1084,11 +1084,12 @@ export class Akb<K extends KindMap = CoreKinds> {
       return id;
     });
   }
+  /** Settle a report the caller may see. */
   async closeSignal(actor: Actor, id: string): Promise<void> {
+    this.assertActor(actor);
     await this.#write(async (c) => {
-      const [s] = await c.db.all("SELECT space FROM akb_signal WHERE id=?", [id]);
-      if (!s) throw new AkbError("NOT_FOUND", `no signal ${id}`);
-      this.#allowed(actor, c.schema, s.space);
+      const [s] = await c.db.all("SELECT space, actor_id, audience FROM akb_signal WHERE id=?", [id]);
+      if (!s || !this.#may(actor, c.schema, s.space) || !mayKnow(c.schema, actor, s)) throw new AkbError("NOT_FOUND", `no signal ${id}`);
       await c.db.all("UPDATE akb_signal SET status='closed' WHERE id=?", [id]);
       await this.#event(c, actor, "signal.closed", id, {});
     });
@@ -1115,7 +1116,7 @@ export class Akb<K extends KindMap = CoreKinds> {
     const name = (e: Held) => { const p = v.inForce(e, now); return p && spaces.includes(e.space) && can.has(p.rev.audience) ? cite(e.space, e.key, p.rev.rev) : undefined; };
     return {
       // A note may quote what its writer could read, so readers with less access do not get it.
-      signals: db.signals.filter((s) => s.actor_id === actor.id || (s.audience ? can.has(s.audience) : can.size === v.schema.audiences().length)).map((s) => ({ id: s.id as string, kind: s.kind as string, key: s.key as string | null, note: s.note as string, from: s.actor_id as string })),
+      signals: db.signals.filter((s) => mayKnow(v.schema, actor, s)).map((s) => ({ id: s.id as string, kind: s.kind as string, key: s.key as string | null, note: s.note as string, from: s.actor_id as string })),
       stale_changes: db.stale.map((s) => ({ id: s.id as string, reason: s.reason as string, why: s.stale_why as string | null })),
       /** Pairs that read like one topic with two homes. */
       may_compete: v.competing().flatMap(({ a, b, score }) => { const x = name(a), y = name(b); return x && y ? [{ entries: [x, y], score: Math.round(score * 100) / 100 }] : []; }),
@@ -1310,6 +1311,8 @@ export class Akb<K extends KindMap = CoreKinds> {
     return kb;
   }
 }
+/** Whether a caller may see a report: its own, or one whose writer could read no more than the caller can. */
+const mayKnow = (schema: Schema, actor: Actor, s: Row) => { const can = schema.readable(actor.audience); return s.actor_id === actor.id || (s.audience ? can.has(s.audience) : can.size === schema.audiences().length); };
 /** Records which facts a revision embeds, and who can read the fields that do. */
 async function refer(db: Sql, view: View, kind: CompiledKind, id: string, data: Json, audience: string) {
   for (const [field, value] of Object.entries(data)) for (const key of refsIn(value))
