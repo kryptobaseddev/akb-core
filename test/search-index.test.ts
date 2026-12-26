@@ -36,9 +36,22 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   await kb.submit(owner, { reason: "edit", ops: [{ op: "update", key: "east.rate", base: 1, set: { title: "Morning delivery" } }] });
   assert.equal((await kb.search(desk, "morning", { index }))[0]?.citation, "east.rate@2");
   assert.equal(load.mock.callCount(), 5);
-  await kb.submit(owner, { reason: "schedule", ops: [{ op: "create", kind: "fact", key: "future.rate", title: "Holiday", valid: { from: "2027-01-01" }, data: { value: 10 } }] });
+  await kb.submit(owner, { reason: "schedule", ops: [{ op: "create", kind: "fact", key: "future.rate", title: "Holiday", valid: { from: "2027-01-01", to: "2027-02-01" }, data: { value: 10 } }] });
   ms += 86400000;
-  assert.equal(await kb.searchIndex(desk), null);
+  const scheduled = await kb.searchIndex(desk), head = await kb.head();
+  assert.ok(scheduled);
+  assert.deepEqual(await kb.search(desk, "holiday", { index: scheduled }), []);
+  assert.equal(load.mock.callCount(), 6);
+  ms = Date.parse("2027-01-01T00:00:00Z");
+  assert.equal((await kb.search(desk, "holiday", { index: scheduled }))[0]?.key, "future.rate");
+  assert.equal(load.mock.callCount(), 6);
+  const active = await kb.searchIndex(desk);
+  assert.ok(active);
+  assert.deepEqual(await kb.search(desk, "holiday", { index: active }), await kb.search(desk, "holiday"));
+  ms = Date.parse("2027-02-01T00:00:00Z");
+  assert.deepEqual(await kb.search(desk, "holiday", { index: active }), []);
+  assert.equal(load.mock.callCount(), 7);
+  assert.equal(await kb.head(), head);
 });
 
 for (const [name, make] of Object.entries(DRIVERS)) test(name + " puts a project before shared hits without counting another project", async t => {
@@ -71,12 +84,23 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " puts a project
     { op: "update", key: "shop.fee", space: local, base: 1, correct: true, set: { title: "Parcel correction" } },
   ] });
   assert.equal((await kb.search(caller, "correction", { ...opts, index }))[0]?.citation, local + "/shop.fee@2");
+  const corrected = await kb.searchIndex(caller);
+  assert.ok(corrected);
+  assert.deepEqual(await kb.search(caller, "overrides", { index: corrected }), await kb.search(caller, "overrides"));
   assert.equal((await kb.history(caller, "shop.fee", { space: local }))[1]?.title, "Parcel overrides");
   await kb.submit(staff, { reason: "replace", ops: [
     { op: "supersede", key: "shop.price", kind: "fact", space: local, title: "Parcel charge",
       data: { value: 7 }, replaces: [{ key: "shop.fee", space: local, base: 2 }] },
   ] });
-  assert.equal(await kb.searchIndex(caller), null);
-  assert.equal((await kb.search(caller, "correction", { ...opts, index }))[0]?.key, "shop.price");
+  const replaced = await kb.searchIndex(caller);
+  assert.ok(replaced);
+  const load = t.mock.method(Kernel.prototype, "loadSearch");
+  for (const query of ["correction", "parcel", "charge", "overrides", "parcel correction"]) {
+    const actual = await kb.search(caller, query, { ...opts, index: replaced });
+    assert.deepEqual(actual, await kb.search(caller, query, opts));
+    assert.ok(actual.every(h => h.key !== "shop.fee"));
+    if (query === "correction") assert.equal(actual[0]?.key, "shop.price");
+  }
+  assert.equal(load.mock.callCount(), 5);
   assert.equal((await kb.history(caller, "shop.fee", { space: local }))[0]?.title, "Parcel correction");
 });

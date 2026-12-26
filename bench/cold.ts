@@ -1,4 +1,4 @@
-// Run after building: node bench/cold.ts [path/to/dist/index.js or dist/read.js] [samples per operation]
+// Run after building: node bench/cold.ts [path/to/dist/index.js or dist/read.js] [samples per operation] [superseded count]
 // Each sample starts a new Node process. The filesystem cache stays warm.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,6 +11,11 @@ import type { Actor, Op } from "../src/index.ts";
 const lib = pathToFileURL(resolve(process.argv[2] ?? "dist/index.js")).href;
 const samples = Number(process.argv[3] ?? 20);
 assert.ok(Number.isSafeInteger(samples) && samples > 0);
+const superseded = Number(process.argv[4] ?? 0);
+assert.ok(Number.isSafeInteger(superseded) && superseded >= 0 && superseded < 20000);
+const sku = (i: number) => String(i).replace(/\d/g, d => "bcdfghjklm"[Number(d)]!) + "x";
+const legacy = "Cerulean satchel", query = superseded ? legacy : "overnight";
+const expected = superseded ? "inventory." + sku(1) + "@1" : "parcel.window@1";
 // Only the parent needs the writer when measuring the standalone reader.
 const writer = lib.endsWith("/read.js") ? new URL("index.js", lib).href : lib;
 const { Akb, sqlite }: typeof import("../src/index.ts") = await import(writer);
@@ -51,14 +56,14 @@ const probe = clock + `
   const startup = elapsed(), api = await import(lib), imported = elapsed();
   const kb = api.Akb ? await api.Akb.open(api.sqlite(db)) : null, opened = elapsed();
   const actor = ${JSON.stringify(desk)};
-  const key = { get: "parcel.window", read: "parcel.window@1", search: "overnight", indexed: "overnight" }[op];
+  const key = op === "get" ? "parcel.window" : op === "read" ? "parcel.window@1" : ${JSON.stringify(query)};
   const index = op === "indexed" ? JSON.parse(process.getBuiltinModule("node:fs").readFileSync(db + ".idx", "utf8")) : null;
   const run = index ? () => kb ? kb.search(actor, key, { index }) : api.search(db, actor, key, index)
     : !kb ? () => api[op](db, actor, key)
     : op === "read" ? () => kb.as(actor).read([key]) : () => kb[op](actor, key);
   const value = await run(), first = elapsed(), peakMiB = process.resourceUsage().maxRSS / 1024;
   if (!(op === "get" ? value?.data.value === 45 : op === "read" ? value.includes("Still current: parcel.window@1") :
-    value[0]?.citation === "parcel.window@1")) throw new Error("unexpected answer");
+    value[0]?.citation === ${JSON.stringify(expected)} && (!${superseded} || value.length === 1))) throw new Error("unexpected answer");
   if (typeof files !== "undefined") console.log(JSON.stringify({ modules: files.size, wasm }));
   else {
     const times = { first, startup, import: imported - startup, peakMiB };
@@ -79,13 +84,25 @@ try {
   try {
     for (let start = 0; start < 20000; start += 1000) {
       const ops = Array.from({ length: 1000 }, (_, n): Op => {
-        const i = start + n, sku = String(i).replace(/\d/g, d => "bcdfghjklm"[Number(d)]!) + "x";
-        return i ? { op: "create", key: "stock." + sku, kind: "fact", title: "Stock " + sku, data: { value: i } }
+        const i = start + n, code = sku(i);
+        return i ? { op: "create", key: "stock." + code, kind: "fact", title: superseded && i === 1 ? legacy : "Stock " + code, data: { value: i } }
           : { op: "create", key: "parcel.window", kind: "fact", title: "Overnight parcel window", data: { value: 45, unit: "days" } };
       });
       assert.equal((await kb.submit(owner, { ops, reason: "sample" })).status, "published");
     }
-    assert.equal((await kb.warm()).entries, 20000);
+    for (let start = 0; start < superseded; start += 1000) {
+      const ops = Array.from({ length: Math.min(1000, superseded - start) }, (_, n): Op => {
+        const i = start + n + 1, code = sku(i);
+        return { op: "supersede", key: "inventory." + code, kind: "fact", title: "Inventory " + code,
+          valid: { from: "2025-01-01" }, data: { value: 20000 + i }, replaces: [{ key: "stock." + code, base: 1 }] };
+      });
+      assert.equal((await kb.submit(owner, { ops, reason: "replace stock" })).status, "published");
+    }
+    assert.equal((await kb.warm()).entries, 20000 + superseded);
+    if (superseded) {
+      assert.equal((await kb.list(desk, { limit: 20001 })).length, 20000);
+      console.log(20000, "active entries,", superseded, "superseded. Search for", query, "must return only", expected);
+    }
     if (typeof kb.searchIndex === "function") {
       const index = await kb.searchIndex(desk);
       assert.ok(index);
