@@ -1,0 +1,92 @@
+// Run after building: node bench/cold.ts [path/to/dist/index.js] [samples per operation]
+// Each sample starts a new Node process. The filesystem cache stays warm.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { cpus, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Actor, Op } from "../src/index.ts";
+
+const lib = pathToFileURL(resolve(process.argv[2] ?? "dist/index.js")).href;
+const samples = Number(process.argv[3] ?? 20);
+assert.ok(Number.isSafeInteger(samples) && samples > 0);
+const { Akb, sqlite }: typeof import("../src/index.ts") = await import(lib);
+const owner: Actor = { id: "owner", kind: "human", roles: ["owner"], audience: "restricted" };
+const dir = mkdtempSync(join(tmpdir(), "akb-cold-")), db = join(dir, "store.db");
+
+// Plain JS avoids charging the host for compiling this benchmark's TypeScript.
+// Profile the loader separately so the hooks don't affect startup timings.
+const profile = `
+  const files = new Set();
+  process.getBuiltinModule("node:module").registerHooks({ load(url, context, next) {
+    if (url.startsWith("file:")) files.add(url);
+    return next(url, context);
+  }});
+  // Include decoding the embedded WASM before compilation and instantiation.
+  let decoding, wasm = 0;
+  for (const [host, key] of [[globalThis, "atob"], [Buffer, "from"]]) host[key] = new Proxy(host[key], {
+    apply(target, self, args) {
+      if (typeof args[0] === "string" && args[0].startsWith("AGFzbQ")) decoding ??= performance.now();
+      return Reflect.apply(target, self, args);
+    }
+  });
+  for (const name of ["Module", "Instance"]) WebAssembly[name] = new Proxy(WebAssembly[name], {
+    construct(target, args) {
+      const t = decoding ?? performance.now(), result = Reflect.construct(target, args);
+      wasm += performance.now() - t;
+      decoding = undefined;
+      return result;
+    }
+  });
+`;
+const probe = `
+  const [lib, db, op, start] = process.argv.slice(1);
+  const elapsed = () => Number(process.hrtime.bigint() - BigInt(start)) / 1e6;
+  const startup = elapsed(), { Akb, sqlite } = await import(lib), imported = elapsed();
+  const kb = await Akb.open(sqlite(db)), opened = elapsed();
+  const actor = { id: "desk", kind: "agent", audience: "internal" };
+  const run = op === "get" ? () => kb.get(actor, "parcel.window")
+    : op === "read" ? () => kb.as(actor).read(["parcel.window@1"])
+    : () => kb.search(actor, "overnight");
+  const value = await run(), first = elapsed(), peakMiB = process.resourceUsage().maxRSS / 1024;
+  if (!(op === "get" ? value?.data.value === 45 : op === "read" ? value.includes("Still current: parcel.window@1") :
+    value[0]?.citation === "parcel.window@1")) throw new Error("unexpected answer");
+  if (typeof files !== "undefined") console.log(JSON.stringify({ modules: files.size, wasm }));
+  else {
+    await kb.warm();
+    const t = performance.now();
+    await run();
+    console.log(JSON.stringify({ first, startup, import: imported - startup, open: opened - imported,
+      operation: first - opened, peakMiB, warm: performance.now() - t }));
+  }
+  await kb.close();
+`;
+
+try {
+  const kb = await Akb.open(sqlite(db));
+  try {
+    for (let start = 0; start < 20000; start += 1000) {
+      const ops = Array.from({ length: 1000 }, (_, n): Op => {
+        const i = start + n, sku = String(i).replace(/\d/g, d => "bcdfghjklm"[Number(d)]!) + "x";
+        return i ? { op: "create", key: "stock." + sku, kind: "fact", title: "Stock " + sku, data: { value: i } }
+          : { op: "create", key: "parcel.window", kind: "fact", title: "Overnight parcel window", data: { value: 45, unit: "days" } };
+      });
+      assert.equal((await kb.submit(owner, { ops, reason: "sample" })).status, "published");
+    }
+    assert.equal((await kb.warm()).entries, 20000);
+  } finally { await kb.close(); }
+  console.log(process.version, cpus()[0]?.model, samples, "fresh processes + as many profiles per operation, ms except peakMiB and modules");
+  const rows: Record<string, { p50: number; p95: number }> = {};
+  for (const op of ["get", "read", "search"]) {
+    const run = (code: string): Record<string, number> => JSON.parse(execFileSync(process.execPath,
+      ["--no-warnings", "--input-type=module", "-e", code, lib, db, op, String(process.hrtime.bigint())], { encoding: "utf8" }));
+    const data = Array.from({ length: samples }, () => ({ ...run(probe), ...run(profile + probe) }));
+    for (const k of Object.keys(data[0]!)) {
+      const sorted = data.map(d => d[k]!).sort((a, b) => a - b);
+      const at = (p: number) => +sorted[Math.ceil(samples * p) - 1]!.toFixed(3);
+      rows[op + "." + k] = { p50: at(.5), p95: at(.95) };
+    }
+  }
+  console.table(rows);
+} finally { rmSync(dir, { recursive: true, force: true }); }

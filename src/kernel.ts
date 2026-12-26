@@ -38,7 +38,7 @@ export class Kernel {
   /** Set once an operation failed, which leaves its memory in an unknown state. Make a new one. */
   dead = false;
   constructor() {
-    compiled ??= new WebAssembly.Module(Uint8Array.from(atob(WASM), (c) => c.charCodeAt(0)));
+    compiled ??= new WebAssembly.Module(Buffer.from(WASM, "base64"));
     const x = new WebAssembly.Instance(compiled).exports;
     if (!isKernel(x)) throw new Error("the compiled kernel does not fit this code; run npm run build:kernel");
     this.#x = x;
