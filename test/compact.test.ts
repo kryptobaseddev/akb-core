@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { compactServer, desk, editContext } from "../bench/compact.ts";
+import { akbMcpServer } from "../src/mcp.ts";
 import { Akb, akbTools, sqlite, type Actor } from "../src/index.ts";
 
-test("one benchmark tool gives help on demand and keeps the desk's rights and write guards", async () => {
-  const kb = await Akb.open(sqlite(":memory:")), server = compactServer(kb);
+const desk = { id: "desk", kind: "agent", audience: "internal", spaces: ["agent:desk", "main"] } satisfies Actor;
+
+test("one compact tool gives help on demand and keeps the desk's rights and write guards", async () => {
+  const kb = await Akb.open(sqlite(":memory:")), server = akbMcpServer(kb, desk, { tools: "compact" });
   const client = new Client({ name: "shop", version: "1" }), [x, y] = InMemoryTransport.createLinkedPair();
   const owner: Actor = { id: "owner", kind: "human", roles: ["owner"], audience: "restricted" };
   const call = (op: string, args?: object) => client.callTool({ name: "akb", arguments: { op, args } });
@@ -19,9 +21,15 @@ test("one benchmark tool gives help on demand and keeps the desk's rights and wr
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name), ["akb"]);
     assert.ok(JSON.stringify(tools).length < JSON.stringify(akbTools(kb, desk)).length / 2);
+    assert.equal(akbTools(kb, desk).length, 4);
+    const direct = akbTools(kb, desk, { tools: "compact" })[0]!;
+    assert.equal(direct.name, "akb");
+    assert.equal((await direct.execute({ op: "submit", args: {} })).ok, false);
+    assert.equal((await direct.execute({ op: "read", args: { keys: ["shop.fee"] }, actor: owner })).ok, false);
+    assert.match(JSON.stringify(await direct.execute({ op: "read", args: { keys: ["shop.fee"] } })), /shop.fee@1/);
     const head = await kb.head();
-    const context = await editContext(kb, "Change the shop fee and staff rate in the shop charges guide");
-    assert.match(await editContext(kb, "shop.fee"), /"key":"shop\.fee@1","value":3,"unit":"EUR"/);
+    const context = await kb.as(desk).editContext("Change the shop fee and staff rate in the shop charges guide");
+    assert.match(await kb.as(desk).editContext("shop.fee"), /"key":"shop\.fee@1","value":3,"unit":"EUR"/);
     assert.match(context, /data\.steps\[\]/);
     assert.doesNotMatch(context, /staff\.rate|hidden amount/);
     assert.match(JSON.stringify(await call("write")), /distinct_from/);

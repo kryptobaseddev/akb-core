@@ -123,6 +123,21 @@ export class AkbAgent<K extends object> {
   /** Prompt-ready knowledge for a question, for what the caller is doing, or both. */
   context(query?: string, opts?: { also?: string[]; budget?: number; maxBytes?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
 
+  /** Visible matches and editable field names for the exact revisions in the answer. */
+  async editContext(question: string) {
+    const { text, citations } = await this.ask(question, { budget: BRIEF.edit });
+    const fields = [];
+    for (const citation of citations) {
+      const n = named(citation);
+      if (!n) continue;
+      const e = await this.#get(n.key, { spaces: [n.space] });
+      if (e?.citation !== citation) continue;
+      fields.push(e.kind === "fact" ? { key: citation, value: e.data.value, unit: e.data.unit }
+        : { key: citation, kind: e.kind, fields: Object.keys(e.data).map(k => "data." + k + (Array.isArray(e.data[k]) ? "[]" : "")) });
+    }
+    return fields.length ? text + "\nCurrent fields: " + JSON.stringify(fields) : text;
+  }
+
   // ---------------------------------------------------------------- in few words
   /**
    * The answer to a question as short text: the few entries that match closely, only the parts of long ones that matter, and the

@@ -107,7 +107,7 @@ export const TOKENS = {
 /** How text for an agent is kept short. Sizes are in tokens, clips in characters. */
 export const BRIEF = {
   /** What one answer may cost when the caller does not say. */
-  ask: 800, read: 1_500, context: 2_000,
+  ask: 800, edit: 300, read: 1_500, context: 2_000,
   /** Matches `ask` looks at, how many it gives in full, and how close to the best one those must be. */
   matches: 8, full: 3, close: 0.5, contextMatches: 12,
   /** How much of one long text an answer quotes: from a match, from what it rests on, and when `read` looks for something. */

@@ -3,12 +3,12 @@
 // Usage: npm run bench:agents -- [--model haiku] [--trials 3] [--old path/to/node_modules/@cleocode/akb-core] [--only job,job] [--prompt | --compact]
 // --preview checks what goes into the prompt locally, without launching Claude.
 import assert from "node:assert/strict";
-import { desk, editContext } from "./compact.ts";
-import type { Akb } from "../src/index.ts";
+import type { Actor, Akb } from "../src/index.ts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join, resolve } from "node:path"; import { pathToFileURL } from "node:url"; import { parseArgs } from "node:util";
 
+const desk = { id: "desk", kind: "agent", audience: "internal", spaces: ["agent:desk", "main"] } satisfies Actor;
 const { values: o } = parseArgs({ options: {
   model: { type: "string", default: "haiku" }, trials: { type: "string", default: "3" }, old: { type: "string" },
   only: { type: "string" }, out: { type: "string" }, atonce: { type: "string", default: "4" },
@@ -17,7 +17,7 @@ const { values: o } = parseArgs({ options: {
 assert.ok(!(o.prompt && o.compact), "Choose either --prompt or --compact");
 const here = resolve(import.meta.dirname, ".."), sides: Record<string, { lib: string; cli: string; args: string[] }> = {
   ...(o.old ? { old: { lib: join(resolve(o.old), "dist/index.js"), cli: join(resolve(o.old), "dist/cli.js"), args: [] } } : { full: { lib: join(here, "src/index.ts"), cli: join(here, "src/cli.ts"), args: ["--tools", "full"] } }),
-  [o.compact ? "compact" : o.prompt ? "prompt" : "lean"]: { lib: join(here, "src/index.ts"), cli: join(here, "src/cli.ts"), args: [] },
+  [o.compact ? "compact" : o.prompt ? "prompt" : "lean"]: { lib: join(here, "src/index.ts"), cli: join(here, "src/cli.ts"), args: o.compact ? ["--tools", "compact"] : [] },
 };
 
 // ---------------------------------------------------------------- the store: a shop that sells outdoor gear
@@ -188,9 +188,9 @@ async function run(side: string, job: string): Promise<Run> {
     let knowledge = "";
     try {
       if (direct) knowledge = context ? await context(seeded.as(desk)) : (await lookup(seeded, ask)).text;
-      else if (compact && !reads.has(job)) knowledge = await editContext(seeded, ask);
+      else if (compact && !reads.has(job)) knowledge = await seeded.as(desk).editContext(ask);
     } finally { await seeded.close(); }
-    const args = compact ? [join(here, "bench/compact.ts"), db] : [s.cli, "mcp", ...s.args, "--db", db,
+    const args = [s.cli, "mcp", ...s.args, "--db", db,
       "--actor", desk.kind, "--as", desk.id, "--audience", desk.audience, ...desk.spaces.flatMap(space => ["--space", space])];
     const akb = { command: process.execPath, args: ["--no-warnings", ...args] };
     writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: direct ? {} : { akb } }));

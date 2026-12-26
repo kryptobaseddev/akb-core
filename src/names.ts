@@ -84,7 +84,7 @@ export type Caller = typeof CALLERS[number];
 /** What an import does with an entry that changed both here and in the package. */
 export const CONFLICTS = ["stop", "ours", "theirs"] as const;
 /** `lean` (the default): four tools that answer in short text. `full`: thirteen that answer in JSON. */
-export const TOOL_SETS = ["lean", "full"] as const;
+export const TOOL_SETS = ["lean", "full", "compact"] as const;
 export type ToolSet = typeof TOOL_SETS[number];
 /** A standing version, and a temporary one that wins while it lasts. */
 export const STANDING = 0, OVERRIDE = 1, LAYERS = [STANDING, OVERRIDE] as const;
