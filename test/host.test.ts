@@ -1,12 +1,35 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
-import { Akb, type Actor } from "../src/index.ts";
-import { DRIVERS } from "./drivers.ts";
+import { Akb, sqlite, type Actor, type Submission } from "../src/index.ts";
+import { DRIVERS, tmp } from "./drivers.ts";
 
 const owner: Actor = { id: "editor", kind: "human", roles: ["owner"], audience: "restricted" };
 const desk: Actor = { id: "desk", kind: "agent", audience: "internal" };
 
 for (const [name, open] of Object.entries(DRIVERS)) {
+  test(`a retry names the original revisions after another writer publishes on ${name}`, async () => {
+    const kb = await Akb.open(await open());
+    try {
+      const first: Submission = { idempotency_key: "postage", reason: "postage", evidence: [{ type: "document", ref: "letter" }],
+        ops: ["shop.fee", "shop.postage"].map(key => ({ op: "create", key, kind: "fact", title: key, data: { value: 2 } })) };
+      const receipt = await kb.submit(owner, first);
+      assert.deepEqual(receipt.citations, ["shop.fee@1", "shop.postage@1"]);
+      await kb.submit({ ...owner, id: "second" }, { reason: "update", ops: [
+        { op: "update", key: "shop.fee", base: 1, set: { data: { value: 4 } } },
+      ] });
+      const head = await kb.head(), retry = await kb.submit(owner, first);
+      assert.equal(retry.repeated, true);
+      assert.equal(retry.seq, receipt.seq);
+      assert.deepEqual(retry.citations, receipt.citations);
+      assert.equal(await kb.head(), head);
+      const original = await kb.trace(owner, "shop.fee", { known: retry.seq! });
+      assert.equal(original?.citation, "shop.fee@1");
+      assert.equal(original?.sources?.[0]?.ref, "letter");
+      assert.equal((await kb.get(owner, "shop.fee"))?.citation, "shop.fee@2");
+      assert.deepEqual((await kb.submit({ ...owner, audience: "public" }, first)).citations, []);
+    } finally { await kb.close(); }
+  });
   test(`byte-bounded context lists every visible omission on ${name}`, async () => {
     const kb = await Akb.open(await open());
     try {
@@ -35,3 +58,25 @@ for (const [name, open] of Object.entries(DRIVERS)) {
     } finally { await kb.close(); }
   });
 }
+
+test("one published edit refreshes a 5000-entry reader without copying the whole store", async () => {
+  const path = join(tmp(), "shop.db"), kb = await Akb.open(sqlite(path));
+  const keys = Array.from({ length: 5000 }, (_, i) => "stock." + String(i).replace(/\d/g, d => "abcdefghij"[Number(d)]!) + "x");
+  const read = async () => new Map(await Promise.all(keys.map(async key => [key, await kb.get(desk, key)] as const)));
+  try {
+    for (let i = 0; i < keys.length; i += 500) await kb.submit(owner, { reason: "seed", ops: keys.slice(i, i + 500).map(key =>
+      ({ op: "create", key, title: key, kind: "fact", data: { value: 1 } })) });
+    const since = await kb.head(), snapshot = await read(), writer = await Akb.open(sqlite(path));
+    try {
+      const receipt = await writer.submit(owner, { reason: "new price", ops: [
+        { op: "update", key: "stock.ax", base: 1, set: { data: { value: 2 } } },
+      ] });
+      const diff = await kb.changes(desk, { since });
+      assert.equal(diff.more, false);
+      assert.equal(diff.total, 1);
+      assert.equal(diff.changes[0]?.after?.citation, receipt.citations[0]);
+      for (const change of diff.changes) snapshot.set(change.key, change.after);
+      assert.deepEqual(snapshot, await read());
+    } finally { await writer.close(); }
+  } finally { await kb.close(); }
+});

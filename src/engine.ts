@@ -870,15 +870,27 @@ export class Akb<K extends object = CoreKinds> {
         if (!old) { if (!out.length) return null; out.push(null); continue; }
         // Of what was erased nothing is left to compare.
         if (!erased && !sameSending(old, sent)) throw reused(old.id);
-        const ops = parsed(old.ops).filter((o) => o.op !== "schema"), made = await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
-        const citations = old.published_seq === null ? [] : ops.flatMap((o) => {
-          const space = o.space ?? MAIN, i = o.op === "verify" || o.op === "retire" ? -1 : made.findIndex((r) => r.space === space && r.key === o.key);
-          return o.op === "retire" ? [] : [cite(space, o.key, o.op === "verify" ? o.base : i < 0 ? 0 : made.splice(i, 1)[0]?.rev ?? 0)];
-        });
-        out.push({ result: { ...again(old), citations }, undone: old.undone_seq !== null, erased, ops });
+        const ops = parsed(old.ops).filter((o) => o.op !== "schema");
+        out.push({ result: await this.#receipt(c, old, ops), undone: old.undone_seq !== null, erased, ops });
       }
       return out;
     });
+  }
+  /** Return the revisions this submission wrote, even after a later writer changed the same key. */
+  async #receipt(c: Ctx, old: ChangeRow, ops: ContentOp[]): Promise<SubmitResult> {
+    const result = again(old);
+    if (old.published_seq === null || old.erased) return result;
+    const made = await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
+    for (const o of ops) {
+      if (o.op === "retire") continue;
+      const space = o.space ?? MAIN;
+      if (o.op === "verify") result.citations.push(cite(space, o.key, o.base));
+      else {
+        const i = made.findIndex(r => r.space === space && r.key === o.key);
+        if (i >= 0) result.citations.push(cite(space, o.key, made.splice(i, 1)[0]!.rev));
+      }
+    }
+    return result;
   }
   /** The change set that this caller sent under a key, also when its text was erased since. */
   async #sentAs(c: Ctx, actor: Actor, key: string): Promise<ChangeRow | undefined> {
@@ -891,7 +903,8 @@ export class Akb<K extends object = CoreKinds> {
       if (old) {
         if (old.erased) return again(old);
         if (sent !== undefined ? !sameSending(old, sent) : canonical({ ops: parsed(old.ops), reason: old.reason, evidence: parsed(old.evidence) }) !== canonical(body)) throw reused(old.id);
-        return again(old);
+        if (old.published_seq === null || !(await this.#sees(c, actor, old))) return again(old);
+        return this.#receipt(c, old, parsed(old.ops).filter(o => o.op !== "schema"));
       }
     }
     const { need, ops } = await this.#decide(c, actor, said.ops, evidence, options), alike = await attempt(c, undefined, () => this.#alike(c, actor, ops, options)) ?? [];
