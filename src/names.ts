@@ -27,6 +27,7 @@ const KEY_SHAPE = "[a-z0-9]+(?:[._-][a-z0-9]+)*", SPACE_SHAPE = "[a-z]+(?::[A-Za
 export const SPACE = new RegExp(`^${SPACE_SHAPE}$`);
 export const KEY_PATTERN = `^${KEY_SHAPE}$`;
 export const KEY = new RegExp(KEY_PATTERN);
+export const SHA256_HEX = /^[a-f0-9]{64}$/;
 /** A fact embedded in text: {{returns.window}}. */
 export const REF = new RegExp(`\\{\\{\\s*(${KEY_SHAPE})\\s*\\}\\}`, "g");
 
@@ -83,8 +84,8 @@ export const CALLERS = ["human", "agent", "system"] as const;
 export type Caller = typeof CALLERS[number];
 /** What an import does with an entry that changed both here and in the package. */
 export const CONFLICTS = ["stop", "ours", "theirs"] as const;
-/** `lean` (the default): four tools that answer in short text. `full`: thirteen that answer in JSON. */
-export const TOOL_SETS = ["lean", "full"] as const;
+/** Four short tools by default. Full gives thirteen JSON tools and compact gives one tool with help on demand. */
+export const TOOL_SETS = ["lean", "full", "compact"] as const;
 export type ToolSet = typeof TOOL_SETS[number];
 /** A standing version, and a temporary one that wins while it lasts. */
 export const STANDING = 0, OVERRIDE = 1, LAYERS = [STANDING, OVERRIDE] as const;

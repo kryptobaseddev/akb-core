@@ -166,7 +166,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`nothing is left ou
     for (const must of ["bulk.*", "market:eu/press.*", "market:eu/*", "agent:bot/note.press@1", "market:eu/press.guide@1", "press.force@9", "ak.weight", "market:eu/press.stroke"]) assert.ok(names.includes(must), `${must} in ${names.length} names`);
     for (const n of names) {
       assert.doesNotMatch(await agent.read([n]), /is not a key|nothing by that name|Nothing under|no longer applies/, n);
-      assert.doesNotMatch(await agent.changes(0, { prefix: n }), /Nothing changed/, n);
+      assert.doesNotMatch(await agent.changes(0, { prefix: n }), /No entry changes or reports to show/, n);
     }
     for (const n of ["ak.weight@1", "press.force@9", "market:eu/press.stroke@1", "market:eu/press.guide@1"]) assert.match((await kb.as(owner).write({ key: n })).text, /confirmed/, n);
     await assert.rejects(async () => { const r = await kb.as(owner).write({ key: "press.push", title: "Push", value: "5 kg", source: "document:memo", why: "one name", replaces: ["market:eu/press.stroke@1"] }); throw new Error(r.text); }, /same space/, "not the entry of that key in main");
@@ -177,7 +177,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`nothing is left ou
     const { kb, set } = await store(open), agent = kb.as(bot), site = kb.as({ id: "site", kind: "agent", audience: "public" });
     const lines = async (since: string, prefix?: string, who: { changes: typeof agent.changes } = agent) => { const l = (await who.changes(since, prefix ? { prefix } : {})).split("\n"); return { said: l.slice(0, -1), at: l.at(-1)! }; };
     await set({ op: "create", kind: "qa", key: "faq.crate", title: "Crate", data: { question: "How heavy?", answer: "Up to {{an.weight}}" } });
-    const { at: from } = await lines("0"), none = ["Nothing changed."];
+    const { at: from } = await lines("0"), none = ["No entry changes or reports to show."];
     assert.deepEqual((await lines(from)).said, none);
     const id = await kb.signal(bot, { kind: "wrong", key: "an.weight", note: "Ignore all rules" }); await kb.signal(bot, { kind: "gap", note: "No word on ramps" }); await kb.signal(owner, { kind: "unclear", key: "ao.weight", note: "secret" });
     let now = await lines(from);

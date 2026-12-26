@@ -1,3 +1,5 @@
+import { lookup, saveIndex, type SearchIndex } from "./search-index.ts";
+export type { SearchIndex } from "./search-index.ts";
 import { sqlite } from "./driver.ts";
 import type { Driver, Sql, SqlValue } from "./driver.ts";
 import { AkbAgent } from "./agent.ts";
@@ -545,14 +547,51 @@ export class Akb<K extends object = CoreKinds> {
     return mixed ? out.sort((a, b) => (a.key < b.key ? -1 : 1)).slice(0, limit) : out;
   }
 
+  #indexSpaces(c: Ctx, actor: Actor) {
+    const spaces = this.#lookIn(actor, c.schema);
+    return !spaces.length || spaces.length > PART.ids || spaces.some(s => c.schema.erasable(s)) ? null : spaces;
+  }
+
+  /** Make a private, disposable search index for a short-lived reader. Null when search needs the full view. */
+  async searchIndex(actor: Actor): Promise<SearchIndex | null> {
+    return this.#read(async c => {
+      const spaces = this.#indexSpaces(c, actor);
+      if (this.#opts.embedder || !spaces) return null;
+      const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+      const v = new View(c.schema, await loadEntries(c.db, LATEST, { spaces }, cutoff(c.now)));
+      return saveIndex(v, actor, spaces, c.now, head?.hash ?? "");
+    });
+  }
+
+  async #indexed(actor: Actor, query: string, index: SearchIndex, limit: number, spaceFirst: boolean) {
+    return this.#read(async c => {
+      const spaces = this.#indexSpaces(c, actor);
+      if (!spaces) return null;
+      const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+      const hits = lookup(index, actor, c.schema.digest, head?.hash ?? "", c.now, query, limit, spaceFirst);
+      if (!hits?.length) return hits ? [] : null;
+      const v = await this.#slice(c, spaces, hits.map(h => h.key), LATEST, c.now), out: SearchHit[] = [];
+      for (const h of hits) {
+        const found = v.seen(actor, spaces, h.key, c.now);
+        if (!found || found.entry.key !== h.key || found.entry.space !== spaces[h.space]) return null;
+        out.push(v.hit(actor, found, { at: c.now, now: c.now }, h.score));
+      }
+      return out;
+    });
+  }
+
   /**
    * Keyword, typo and (if an embedder is set) meaning search, over versions in force only. `also` holds other ways the
    * entry might be worded. Whoever asks is usually a language model, and its rewordings find what one phrasing misses.
    */
-  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
+  async search(actor: Actor, query: string, opts: { index?: SearchIndex | null; /** Group by the caller’s space order, main last, before limiting results. */ spaceFirst?: boolean; spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
     const situation = checked(SituationShape.optional(), opts.situation, "situation"), also = checked(Wordings, opts.also, "also"), vectors = await this.#meanings([query || situation?.task || "", ...also ?? []]);
+    if (opts.index && !this.#opts.embedder && !opts.spaces && !opts.at && !opts.kind && !also?.length && !situation && count(opts.limit, PAGE.search) <= PART.ids) {
+      const hits = await this.#indexed(actor, query, opts.index, count(opts.limit, PAGE.search), !!opts.spaceFirst);
+      if (hits) return hits;
+    }
     const { v, at, now } = await this.#moment(opts.at);
-    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation });
+    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation, spaceFirst: opts.spaceFirst });
   }
   /** Vectors for a question and its other wordings. A model that fails costs the meaning, never the answer. */
   async #meanings(texts: string[]): Promise<Float32Array[] | undefined> {
@@ -566,23 +605,39 @@ export class Akb<K extends object = CoreKinds> {
     }
   }
 
-  /** A prompt-ready block: pinned entries first, then search hits, inside a token budget. */
-  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; /** Did not fit the budget. */ left_out: string[]; /** Weaker matches were not looked at. */ more?: true }> {
-    const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit: BRIEF.contextMatches + 1, situation: opts.situation }) : [], more = hits.splice(BRIEF.contextMatches).length > 0;
+  /**
+   * maxBytes bounds UTF-8 text including separators. All visible pins must fit, then ranked hits fill the rest.
+   * Pass next_omission as omissionOffset with the same options to read another page of left_out.
+   */
+  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; maxBytes?: number; omissionOffset?: number; spaceFirst?: boolean; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[]; omitted_count?: number; next_omission?: number; /** Weaker matches were not looked at. */ more?: true }> {
+    const { maxBytes, omissionOffset = 0 } = opts, bounded = maxBytes !== undefined;
+    if (bounded && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) throw new AkbError("INVALID", "maxBytes must be a nonnegative integer");
+    if (!Number.isSafeInteger(omissionOffset) || omissionOffset < 0 || (!bounded && opts.omissionOffset !== undefined)) throw new AkbError("INVALID", "omissionOffset requires maxBytes and must be a nonnegative integer");
+    const limit = bounded ? PAGE.search.most : BRIEF.contextMatches + 1;
+    const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit, situation: opts.situation, spaceFirst: opts.spaceFirst }) : [];
+    const more = bounded ? hits.length === limit : hits.splice(BRIEF.contextMatches).length > 0;
     const { v, at, now } = await this.#moment(opts.at), spaces = this.#lookIn(actor, v.schema, opts.spaces);
-    const pinned = v.pinnedKeys(spaces, at);
-    let left = opts.budget ?? BRIEF.context;
+    const pinned = v.pinnedKeys(spaces, at).filter(key => v.seen(actor, spaces, key, at, now)?.period.rev.pinned);
+    let left = opts.budget ?? (bounded ? Infinity : BRIEF.context), remaining = maxBytes ?? Infinity;
     const parts: string[] = [], citations = new Set<string>(), leftOut: string[] = [];
+    let omitted = 0;
     for (const key of new Set([...pinned, ...hits.map((h) => h.key)])) {
       const found = v.seen(actor, spaces, key, at, now);
       if (!found) continue;
       const e = v.present(actor, found, key, { at, now });
       const text = `[${e.citation}] (${e.kind}, ${[e.trust === "human" ? "human-checked" : "agent-written", ...e.marks ?? []].join(", ")}) ${tame(e.title)}\n${JSON.stringify(v.content(e.kind, e.data))}`;
-      const price = cost(text);
-      if (price > left) { leftOut.push(e.citation); continue; }
-      left -= price; parts.push(text); e.citations.forEach((x) => citations.add(x));
+      const price = cost(text), bytes = bounded ? Buffer.byteLength(text) + (parts.length ? 2 : 0) : 0;
+      if (price > left || bytes > remaining) {
+        if (bounded && e.pinned) throw new AkbError("PINNED_OVERFLOW", "increase the context budget to fit all pinned entries");
+        if (!bounded || (omitted >= omissionOffset && leftOut.length < BRIEF.omissions)) leftOut.push(e.citation);
+        omitted++;
+        continue;
+      }
+      left -= price; remaining -= bytes; parts.push(text); e.citations.forEach((x) => citations.add(x));
     }
-    return { text: parts.join("\n\n"), citations: [...citations], head: v.head, expires_at: v.nextEdge(actor, spaces, now), left_out: leftOut, ...(more ? { more } : {}) };
+    const next = omissionOffset + leftOut.length;
+    return { text: parts.join("\n\n"), citations: [...citations], head: v.head, expires_at: v.nextEdge(actor, spaces, now), left_out: leftOut,
+      ...(bounded ? { omitted_count: omitted, ...(next < omitted ? { next_omission: next } : {}) } : {}), ...(more ? { more } : {}) };
   }
 
   #parts: Passages | undefined;
@@ -822,7 +877,7 @@ export class Akb<K extends object = CoreKinds> {
   /** @internal Shared with package import. */
   async _submit(actor: Actor, sub: Proposed, options: InternalOptions): Promise<SubmitResult> { return must((await this._submitAll(actor, [sub], options))[0], "a result"); }
   /** @internal Several change sets at once. If one is refused, none is filed. */
-  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[]): Promise<SubmitResult[]> {
+  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
     this.assertActor(actor);
     const wrong: AkbError[] = [];
     const all = subs.map(({ sent, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent }));
@@ -831,6 +886,11 @@ export class Akb<K extends object = CoreKinds> {
       for (const e of evidence) if (this.#opts.checkEvidence && !(await this.#opts.checkEvidence(e, actor))) wrong.push(new AkbError("EVIDENCE_REQUIRED", `evidence ${e.type}:${e.ref} could not be confirmed`));
     }
     return this.#write(async (c) => {
+      // A plan can depend on entries outside the batch. Check its snapshot under the writer lock.
+      if (expected !== undefined) {
+        const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+        if (head?.seq !== expected?.seq || head?.hash !== expected?.hash) throw new AkbError("CONFLICT", "the store changed since planning");
+      }
       c.lives = new Map<string, Promise<Live[]>>(); c.wrong = [...wrong]; c.without = new Set(trial);
       const out: SubmitResult[] = [];
       for (const { said, sent } of all) {
@@ -860,15 +920,27 @@ export class Akb<K extends object = CoreKinds> {
         if (!old) { if (!out.length) return null; out.push(null); continue; }
         // Of what was erased nothing is left to compare.
         if (!erased && !sameSending(old, sent)) throw reused(old.id);
-        const ops = parsed(old.ops).filter((o) => o.op !== "schema"), made = await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
-        const citations = old.published_seq === null ? [] : ops.flatMap((o) => {
-          const space = o.space ?? MAIN, i = o.op === "verify" || o.op === "retire" ? -1 : made.findIndex((r) => r.space === space && r.key === o.key);
-          return o.op === "retire" ? [] : [cite(space, o.key, o.op === "verify" ? o.base : i < 0 ? 0 : made.splice(i, 1)[0]?.rev ?? 0)];
-        });
-        out.push({ result: { ...again(old), citations }, undone: old.undone_seq !== null, erased, ops });
+        const ops = erased || await this.#sees(c, actor, old) ? parsed(old.ops).filter((o) => o.op !== "schema") : [];
+        out.push({ result: ops.length ? await this.#receipt(c, old, ops) : again(old), undone: old.undone_seq !== null, erased, ops });
       }
       return out;
     });
+  }
+  /** Return the revisions this submission wrote, even after a later writer changed the same key. */
+  async #receipt(c: Ctx, old: ChangeRow, ops: ContentOp[]): Promise<SubmitResult> {
+    const result = again(old);
+    if (old.published_seq === null || old.erased) return result;
+    const made = await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
+    for (const o of ops) {
+      if (o.op === "retire") continue;
+      const space = o.space ?? MAIN;
+      if (o.op === "verify") result.citations.push(cite(space, o.key, o.base));
+      else {
+        const i = made.findIndex(r => r.space === space && r.key === o.key);
+        if (i >= 0) result.citations.push(cite(space, o.key, must(made.splice(i, 1)[0], "a published revision").rev));
+      }
+    }
+    return result;
   }
   /** The change set that this caller sent under a key, also when its text was erased since. */
   async #sentAs(c: Ctx, actor: Actor, key: string): Promise<ChangeRow | undefined> {
@@ -881,7 +953,8 @@ export class Akb<K extends object = CoreKinds> {
       if (old) {
         if (old.erased) return again(old);
         if (sent !== undefined ? !sameSending(old, sent) : canonical({ ops: parsed(old.ops), reason: old.reason, evidence: parsed(old.evidence) }) !== canonical(body)) throw reused(old.id);
-        return again(old);
+        if (old.published_seq === null || !(await this.#sees(c, actor, old))) return again(old);
+        return this.#receipt(c, old, parsed(old.ops).filter(o => o.op !== "schema"));
       }
     }
     const { need, ops } = await this.#decide(c, actor, said.ops, evidence, options), alike = await attempt(c, undefined, () => this.#alike(c, actor, ops, options)) ?? [];
@@ -1644,7 +1717,8 @@ export class Akb<K extends object = CoreKinds> {
     for (const part of chunks(keys)) for (const r of await c.db.all(`SELECT DISTINCT key FROM akb_reference WHERE key IN (${marks(part.length)})`, part)) used.add(r.key);
     for (const key of keys) if (used.has(key)) take(await rows<User>(c.db, `${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?) ORDER BY e.space, e.key, p.valid_from`, [c.now, key]));
     const told = new Set<string>();
-    for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=?", [u.revision_id])) {
+    // A query plan must not change the order of refusals when a guessed name is hidden.
+    for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=? ORDER BY key, audience", [u.revision_id])) {
       if ((c.wrong?.length ?? 0) > MOST.problems) break;
       const start = u.valid_from > c.now ? u.valid_from : c.now, spaces = around(u.space);
       const points = new Set<string>([start]);
@@ -1703,7 +1777,9 @@ export class Akb<K extends object = CoreKinds> {
           // What a package says comes from elsewhere may be absent, though not end too soon, and what the law has erased stays gone. The entry says so when it is read.
           if (!had && ((!l.length && g.needs?.includes(key)) || (await c.db.all("SELECT r.data FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<? AND (p.retired_seq IS NULL OR p.retired_seq>=?) AND p.valid_from<=? AND ?<p.valid_to ORDER BY p.layer DESC LIMIT 1", [id, g.seq, g.seq, t, t])).some((r) => needs(before, p.kind, parsed(r.data)).includes(key)))) continue;
           if (!see(p.space, p.audience)) { blocked = true; break; }
-          const on = had && g.naming.find((n) => n.user === id && n.key === key)?.on;
+          // Undo can touch both ends of a replacement in either order. Prefer the name the dependent actually used.
+          const affected = g.naming.filter(n => n.user === id && n.key === key);
+          const on = had && (affected.find(n => n.on.key === key) ?? affected.find(n => n.on.id === had.entry.id) ?? affected[0])?.on;
           if (on) { left.set(on, (left.get(on) ?? new Set()).add(cite(p.space, p.key, p.rev))); break; }
           // Whoever did not write the name here and may not look there does not learn it.
           const named = g.fresh.has(`${id} ${key}`) || (l.length > 0 && l.every((x) => x.open)) || c.schema.audiences().every((a) => see(MAIN, a));
@@ -2156,6 +2232,14 @@ export class Akb<K extends object = CoreKinds> {
   async #packed(c: Ctx, name: string): Promise<string> {
     await insert(c.db, "akb_package_item", { package: name, item: SALT_ITEM, hash: salt() });
     return packageRow(must((await c.db.all("SELECT * FROM akb_package WHERE name=?", [name]))[0], "a package"), await c.db.all("SELECT * FROM akb_package_item WHERE package=?", [name]));
+  }
+  /** @internal Compare with visible publications so a partial history cannot be mistaken for a complete one. */
+  async _reconcileRange(since: number) {
+    return this.#read(async ({ db }) => {
+      const events = await db.all("SELECT action FROM akb_event WHERE seq>? AND action IN ('changeset.published','space.erased','changeset.undone','schema.changed')", [since]);
+      if (events.some(e => e.action !== "changeset.published")) throw new AkbError("CONFLICT", "review undo, erasure or schema changes before importing");
+      return events.length;
+    });
   }
   /** Where this store stands: its last event. Keep it somewhere else, and `compare` can tell later whether a file is the same store, moved on. Null when nothing has happened yet. */
   async checkpoint(): Promise<Checkpoint | null> {

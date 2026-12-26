@@ -1,7 +1,7 @@
 import { WASM } from "./kernel-wasm.ts";
 
 /** Operation numbers; they match `call` in kernel/src/lib.rs. */
-const OP = { add: 1, remove: 2, vector: 3, search: 4, nearest: 5, lookalikes: 6, competing: 7, versioned: 8, topic: 9, name: 10 } as const;
+const OP = { add: 1, remove: 2, vector: 3, search: 4, nearest: 5, lookalikes: 6, competing: 7, versioned: 8, topic: 9, name: 10, saveSearch: 11, loadSearch: 12 } as const;
 /** The audience of an entry with nothing in force, as in kernel/src/index.rs. */
 const NOBODY = 2 ** 32 - 1;
 type Exports = { memory: WebAssembly.Memory; reserve(n: number): number; call(op: number): number; reply_len(): number };
@@ -38,12 +38,12 @@ export class Kernel {
   /** Set once an operation failed, which leaves its memory in an unknown state. Make a new one. */
   dead = false;
   constructor() {
-    compiled ??= new WebAssembly.Module(Uint8Array.from(atob(WASM), (c) => c.charCodeAt(0)));
+    compiled ??= new WebAssembly.Module(Buffer.from(WASM, "base64"));
     const x = new WebAssembly.Instance(compiled).exports;
     if (!isKernel(x)) throw new Error("the compiled kernel does not fit this code; run npm run build:kernel");
     this.#x = x;
   }
-  #call(op: number, r: Request): DataView {
+  #call(op: number, r: { buf: Uint8Array; at: number }): DataView {
     try {
       const to = this.#x.reserve(r.at);
       new Uint8Array(this.#x.memory.buffer).set(r.buf.subarray(0, r.at), to >>> 0);
@@ -68,6 +68,15 @@ export class Kernel {
   }
   remove(docs: number[]) { this.#call(OP.remove, new Request().nums(docs)); }
   setVector(doc: number, v: Float32Array) { this.#call(OP.vector, new Request().num(doc).floats(v)); }
+  /** Copy the lexical index. Only plain documents numbered from zero in scope 0/0 qualify. Otherwise returns no bytes. */
+  saveSearch(): Uint8Array {
+    const v = this.#call(OP.saveSearch, new Request());
+    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+  }
+  /** Replace the index with a host-verified copy. Invalid data leaves the index empty. */
+  loadSearch(data: Uint8Array): boolean {
+    return this.#call(OP.loadSearch, { buf: data, at: data.byteLength }).getUint32(0, true) === 1;
+  }
   search(query: string, scope: Scope, limit: number) { return this.#hits(this.#call(OP.search, new Request().num(limit).scope(scope).text(fold(query)))); }
   nearest(v: Float32Array, scope: Scope, limit: number, floor: number) { return this.#hits(this.#call(OP.nearest, new Request().num(limit).float(floor).scope(scope).floats(v))); }
   /** Existing entries whose name says the same thing as `claim`, closest first: all that `scope` may read, so leave out what does not count before stopping at a few. How rare a word is counts the names in `scope` alone. */

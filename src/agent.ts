@@ -121,7 +121,22 @@ export class AkbAgent<K extends object> {
   signal(s: Parameters<Akb<K>["signal"]>[1]) { return this.kb.signal(this.actor, s); }
   worklist() { return this.kb.worklist(this.actor); }
   /** Prompt-ready knowledge for a question, for what the caller is doing, or both. */
-  context(query?: string, opts?: { also?: string[]; budget?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
+  context(query?: string, opts?: { also?: string[]; budget?: number; maxBytes?: number; omissionOffset?: number; spaceFirst?: boolean; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
+
+  /** Visible matches and editable field names for the exact revisions in the answer. */
+  async editContext(question: string) {
+    const { text, citations } = await this.ask(question, { budget: BRIEF.edit });
+    const fields = [];
+    for (const citation of citations) {
+      const n = named(citation);
+      if (!n) continue;
+      const e = await this.#get(n.key, { spaces: [n.space] });
+      if (e?.citation !== citation) continue;
+      fields.push(e.kind === "fact" ? { key: citation, value: e.data.value, unit: e.data.unit }
+        : { key: citation, kind: e.kind, dataFields: Object.keys(e.data), appendFields: Object.keys(e.data).filter(k => Array.isArray(e.data[k])) });
+    }
+    return fields.length ? text + "\nCurrent fields: " + JSON.stringify(fields) : text;
+  }
 
   // ---------------------------------------------------------------- in few words
   /**
@@ -284,7 +299,7 @@ export class AkbAgent<K extends object> {
       const line = changed(c, this.kb.schema);
       if (c.because && (room -= cost(line)) < 0) unsaid.push(id); else lines.push(line);
     }
-    return [...lines, ...[...same].map(([what, l]) => `${what}: ${l.join(", ")}`), follow.length ? `Also changed: ${follow.join(", ")}` : "", unsaid.length ? `New text too, so read them: ${unsaid.join(", ")}` : "", ...r.reports.map(reported), !told ? "Nothing changed." : r.more ? `and ${r.total - told} more; limit ${r.total} shows all, or narrow it with a key` : "", `#${r.head}`].filter(Boolean).join("\n");
+    return [...lines, ...[...same].map(([what, l]) => `${what}: ${l.join(", ")}`), follow.length ? `Also changed: ${follow.join(", ")}` : "", unsaid.length ? `New text too, so read them: ${unsaid.join(", ")}` : "", ...r.reports.map(reported), !told ? "No entry changes or reports to show." : r.more ? `and ${r.total - told} more; limit ${r.total} shows all, or narrow it with a key` : "", `#${r.head}`].filter(Boolean).join("\n");
   }
   /** What needs attention, the caller's own waiting and overtaken changes included. */
   async todo(most: number = BRIEF.todo): Promise<string> {
@@ -342,7 +357,7 @@ export class AkbAgent<K extends object> {
     const over = ({ result, undone, erased }: Sent) => `Sent before and ${erased ? "erased since" : undone ? "undone since" : `${result.status} then`}`;
     if (main) {
       const { result, ops } = main, seq = result.seq;
-      if (main.erased) said.push(`${over(main)}. Nothing was done now.`);
+      if (main.erased || !ops.length) said.push(`${over(main)}. Nothing was done now.`);
       else if (result.status === "pending") said.push(waiting(result, ops));
       else if (seq === null || main.undone) said.push(`${over(main)}: ${namesOf(ops)}. Nothing was done now.`);
       else {
@@ -367,7 +382,11 @@ export class AkbAgent<K extends object> {
         if (since.size) said.push(`Changed since: ${[...since].join(", ")}.`);
       }
     }
-    for (const n of shared ? all.slice(1) : all) if (n) { const space = n.ops[0]?.space ?? MAIN; said.push(n.erased || n.undone || !["published", "pending"].includes(n.result.status) ? `${over(n)}: your note in ${space}.` : noted(n.result, space)); }
+    for (const n of shared ? all.slice(1) : all) if (n) {
+      if (!n.ops.length) { said.push(`${over(n)}. Nothing was done now.`); continue; }
+      const space = n.ops[0]?.space ?? MAIN;
+      said.push(n.erased || n.undone || !["published", "pending"].includes(n.result.status) ? `${over(n)}: your note in ${space}.` : noted(n.result, space));
+    }
     return { text: said.join("\n"), result: main?.result ?? null };
   }
   async #record(given: Write[], notes: Note[], sends: Sending[], evidence: Evidence[], opts: { why?: string; run?: string }, wrong: AkbError[]): Promise<{ text: string; result: SubmitResult | null }> {

@@ -59,6 +59,11 @@ const ASKED: Record<string, (kb: Akb<any>, who: Actor, names: string[]) => (() =
   get: (kb, who, names) => [...names, "a.staff", "a.new", "d.guide", "d.eu", "d.open", "m.link"].flatMap((k) => [() => kb.get(who, k), () => kb.get(who, k, { raw: true }), () => kb.get(who, k, { at: "2027-06-01" }), () => kb.get(who, k, { known: 4 }), () => kb.get(who, k, { spaces: ["main"] })]),
   list: (kb, who) => [() => kb.list(who), () => kb.list(who, { limit: 2, after: "" }), () => kb.list(who, { kind: "fact", at: "2027-06-01" }), () => kb.list(who, { spaces: ["user:42"] })],
   search: (kb, who, names) => ["guide", "staff days", ...names].flatMap((q) => [() => kb.search(who, q), () => kb.search(who, q, { limit: 1, also: ["open"] })]),
+  // Only the host sees the digest. Compare the answers returned through its saved index.
+  searchIndex: (kb, who, names) => [async () => {
+    const index = await kb.searchIndex(who);
+    return Promise.all(["guide", "staff days", ...names].map(q => kb.search(who, q, { index })));
+  }],
   context: (kb, who, names) => [undefined, "guide", ...names].flatMap((query) => [() => kb.context(who, { query }), () => kb.context(who, { query, budget: 60 })]),
   check: (kb, who, names) => [...names.map((n) => `${n}@1`), "a.staff@1", "a.new@1"].map((c) => () => kb.check(who, { citations: [c], reference: "r" })),
   history: (kb, who, names) => [...names, "a.staff", "d.guide", "m.link"].flatMap((k) => [() => kb.history(who, k), () => kb.history(who, k, EU)]),
@@ -86,6 +91,7 @@ const ASKED: Record<string, (kb: Akb<any>, who: Actor, names: string[]) => (() =
   setSchema: (kb, who) => [() => kb.setSchema(who, schema("1.1.0")), () => kb.setSchema(who, schema("1.1.0", { memo: { fields: { body: { type: "string" }, see: { "x-akb-relation": "requires" } } } })), () => kb.setSchema(who, schema("1.1.0", { fact: { fields: { source: { type: "string" } }, required: ["source"] } })), () => kb.setSchema(who, { ...schema("1.1.0"), kinds: {} })],
   // Through the agent.
   ask: (kb, who, names) => [undefined, "guide", "a turn", ...names].map((q) => () => kb.as(who).ask(q)),
+  editContext: (kb, who, names) => ["guide", ...names].map(q => () => kb.as(who).editContext(q)),
   read: (kb, who, names) => [[...names, "a.staff", "a.turn", "d.guide", "d.eu"], ["d.guide"], ["a.turn@1"]].flatMap((n) => [() => kb.as(who).read(n), () => kb.as(who).read(n, { why: true }), () => kb.as(who).read(n, { known: 4 })]),
   todo: (kb, who) => [() => kb.as(who).todo()],
   kinds: (kb, who) => [() => kb.as(who).kinds()],
@@ -110,7 +116,7 @@ const ASKED: Record<string, (kb: Akb<any>, who: Actor, names: string[]) => (() =
   akbReview: (kb, who, names) => ["pending", "published", "attention", "entry?key=a.staff", "entry?key=d.guide", "entry?key=d.alone", ...names.flatMap((n) => [`entry?key=${n}`, `entry?key=user:42/${n}`, `find?words=${n}`, `find?words=${n.replace(".", "+")}`])].map((p) => () => web(akbReview(kb, { authenticate: () => who })(new Request(`http://x/api/${p}`)))),
 };
 /** These change nothing that others read. On one database each of the rest gets a copy in memory, so that nothing depends on what was asked before. On the others all are asked of the store itself, one after another. */
-const READS = ["get", "list", "search", "context", "check", "history", "trace", "changes", "pending", "published", "worklist", "ask", "read", "todo", "kinds", "recall", "exportBundle", "akbPublic", "akbReview", "agentChanges", "pairs", "situations"];
+const READS = ["get", "list", "search", "searchIndex", "context", "check", "history", "trace", "changes", "pending", "published", "worklist", "ask", "editContext", "read", "todo", "kinds", "recall", "exportBundle", "akbPublic", "akbReview", "agentChanges", "pairs", "situations"];
 /** For the program that holds the store, which reads everything anyway. */
 const HOST = ["assertActor", "as", "warm", "head", "close", "checkIntegrity", "checkpoint", "compare", "dump", "embedPending", "rehearse", "verifyChanges", "verifyIntegrity"];
 const web = async (r: Promise<Response>) => { const a = await r; return { status: a.status, to: a.headers.get("location"), body: await a.text() }; };
@@ -168,6 +174,21 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
 
   test("nor the name of anything hidden that was erased, wherever it still stands", async () => {
     const same = { h: "hush", audience: "board", value: 7, more: 0 }; await compare(same, same, ["ill", "diary"].flatMap((k) => [`shy.${k}`, `coy.${k}`]), [home, aide], {}, { fill });
+  });
+  test("missing and hidden references are refused in stable key order", async t => {
+    const kb = await Akb.open(await make());
+    t.after(() => kb.close());
+    await kb.submit(owner, { reason: "seed", ops: [fact("z.sealed", 7, { audience: "restricted" })] });
+    const keys = ["a.missing", "m.absent", "z.sealed"], head = await kb.head();
+    for (const order of [keys, [...keys].reverse()]) {
+      const body = order.map(k => `{{${k}}}`).join(" ");
+      await assert.rejects(kb.submit(CALLERS[0]!, { reason: "page", evidence, ops: [page("n.page", { body })] }), e => {
+        assert.ok(e instanceof AkbError);
+        assert.deepEqual(e.all?.map(p => p.message), keys.map(k => `n.page uses {{${k}}}, which has no value now`));
+        return true;
+      });
+    }
+    assert.equal(await kb.head(), head);
   });
   test("a refusal lists the same problems whether a guess is right or not, whatever else is wrong", async () => {
     const guess = ["plain", "old"].flatMap((k) => [`hush.${k}`, `veil.${k}`]), source = "document:m", see = (n: string) => [{ body: `T {{${n}}}` }, { depends_on: [n] }, { body: `T {{${n}}}`, depends_on: [n] }, { notes: `T {{${n}}}` }];

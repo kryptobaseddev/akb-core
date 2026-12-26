@@ -267,7 +267,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`for agents on ${na
   test("catching up costs as much as what changed", async () => {
     let now = new Date("2026-01-01T00:00:00Z");
     const kb = await setup(() => now), a = kb.as(bot), head = await kb.head();
-    assert.equal(await a.changes(head), `Nothing changed.\n#${head}`);
+    assert.equal(await a.changes(head), `No entry changes or reports to show.\n#${head}`);
     now = new Date("2026-02-01T00:00:00Z");
     await a.write({ key: "returns.window@1", value: 45 }, memo); await a.write({ key: "returns.fee", value: 5, unit: "EUR" }, memo);
     await kb.submit(owner, { reason: "x", ops: [{ op: "retire", key: "points.rule", base: 1 }, { op: "update", key: "returns.fee", base: 1, valid: { from: "2026-03-01" }, set: { data: { value: 7 } } }, { op: "create", key: "margin.floor", kind: "fact", title: "Margin floor", audience: "restricted", data: { value: 0.3 } }] });

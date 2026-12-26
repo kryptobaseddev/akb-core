@@ -336,8 +336,9 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`writing on ${name}
     const { kb, set } = await setup(fact("a.one", 30, "days"), fact("a.two", 5, "kg")), how = { ...memo, idempotency_key: "k" }, call: Write[] = [{ key: "a.one@1", value: "45 days" }, { key: "a.two@1", end: true }], send = async () => (await kb.as(bot("a")).write(call, how)).text;
     assert.equal(await send(), "Published a.one@2 = 45 days (was 30 days). Ended a.two@1 (5 kg).");
     await set({ op: "update", key: "a.one", base: 2, set: { audience: "restricted", data: { value: 60 } } } as Op);
-    // Neither the values nor that it had ended, which is not so.
-    const said = await send(); assert.match(said, /^Published a\.one@2\. Ended a\.two@1 \(5 kg\)\.\nChanged since: nothing in force under a\.one\.$/);
+    const retry = await kb.as(bot("a")).write(call, how);
+    assert.equal(retry.text, "Sent before and published then. Nothing was done now.");
+    assert.deepEqual(retry.result?.citations, []);
     await kb.close();
   });
 

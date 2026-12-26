@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Describes release 0.9 · December 2026
+Describes release 0.10.0 · December 2026
 
 ## 1. What AKB is
 
@@ -432,6 +432,12 @@ An import is an ordinary change set, so it passes the same policy and checks. `-
 - **Imported entries are not marked human-checked** just because a person ran the import.
 - **Open Knowledge Format** folders import directly. Types the schema does not know become articles tagged with the original type. Links between files stay as plain links.
 
+### Offline copies and source imports
+
+`reconcile(target, incoming, actor, checkpoint)` compares published changes since a shared checkpoint. It requires a trusted human or host with full history access, an immutable incoming copy, matching schemas and verified histories. It groups edits by publication, preserves both sides and their sources on conflict, and holds back dependent changes and confirmations. Passing the reviewed plan digest in `{ apply }` submits eligible changes to the target under its current policy. A changed target invalidates the plan inside the write transaction. Keep the plan and both histories for manual resolution. Without a shared checkpoint all differences require review and applying is disabled. Undo, erasure and schema changes in the range require separate handling. Pending proposals, reports and approval history stay on their device.
+
+`importRecords` previews one ordered batch per space and checks its digest before applying. Source ids, dates and predecessor ids are in the change reason. Source documents travel as evidence. The source date sets the default start date. Replacements refer to earlier records in the same batch. Retrying unchanged input returns the original decisions. Reserve the `migration-` run prefix, save the receipt and check pending proposals separately from publications when reversing a run.
+
 ## 8. Storage: SQLite first
 
 Start with SQLite, and move to Postgres only when more than one server must write. `akb dump` and `akb restore` carry everything across, history and hashes included. A store made by an older release is refused by name; dump it with that release and restore it with this one.
@@ -453,11 +459,19 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 **Agents must never open the database directly.** They go through the library or the MCP server, because that is where identity and audience are enforced. Neither database applies those limits by itself in this version.
 
+### Short-lived readers
+
+The single-file `@cleocode/akb-core/read` entry point opens an existing SQLite file read-only and follows the live WAL. `get` and citation checks fetch only the relevant rows. `search` can take an optional index produced by `kb.searchIndex(actor)`. The host stores the private contents and protects the digest separately. The digest binds the contents to the reader, schema, release and event hash. A mismatch or backwards clock means a normal search. A hit loads the live rows in the same read transaction that checked the event hash and applies the ordinary visibility rules. The saved index is disposable. It covers current keyword search in the caller's non-erasable spaces. The index holds terms and postings. Only current documents have result keys. A superseded phrase can score its active successor. Historical revisions stay available to `history`. At the next start or end of a period, or as a recent revision leaves the search statistics, the image expires without a write. A host can rebuild in its own maintenance pass. The builder returns `null` for an embedder, overlapping visible keys in different spaces or unsupported scopes. With `spaceFirst`, live and indexed searches prioritize the caller's ordered spaces, with shared `main` last. Grouping precedes the limit and preserves relevance within each space. Results name the resolved space. The host assigns an exact project space and `main` to a project reader.
+
+`writeSearchIndex` flushes a private temporary file in the host's directory and renames it to a content-specific path. Concurrent builders can publish without destroying the old contents. Only after success should the host change the trusted path and digest it gives to readers. The host schedules builds and removes obsolete files.
+
+After a successful submission, its sequence and visible citations identify the publication even if a second writer has already committed. An idempotent retry returns those citations subject to current permissions. A host can refresh from `kb.changes(actor, { since })` and advance to the returned head once it has all the changes. When `more` is true it must use a higher limit from the same starting point or reload.
+
 ## 9. Agent tools and self-maintenance
 
 The same engine is reachable as a library, a command line and an MCP server. The app creates one MCP server per caller, with that caller’s identity fixed inside it.
 
-An agent pays for every word a tool says, in its description and in its answers, so there are four tools and they answer in plain text:
+The default four tools answer in plain text to keep the prompt short.
 
 | Tool | What it does | In code |
 | --- | --- | --- |
@@ -467,6 +481,10 @@ An agent pays for every word a tool says, in its description and in its answers,
 | `akb_more` | `changes`, `report`, `todo`, `close`, `withdraw` and `kinds` | `changes`, `signal`, `todo`, `kinds` |
 
 Each result starts with its citation and, only where something is unusual, a mark: `checked` (a person wrote or confirmed it), an audience other than `internal`, `verbatim`, `temporary`, `until` a date, `overdue`, `reported`, `basis changed`, `basis missing` or `replaces`. An answer ends with the number of the last change, such as `#412`, which `changes` takes.
+
+For a known lookup, a host may send the caller's `ask` result in the prompt without any tools. For changes, `editContext` includes visible field names and their current citations. Selecting `{ tools: "compact" }` exposes one tool called `akb`. The caller chooses `ask`, `read`, `write` or `more` in `op` and omits `args` for the operation's schema. The four operations use the same validation and caller as the default tools.
+
+With `maxBytes`, context counts UTF-8 bytes of whole entries and separators. If visible pins exceed this or a supplied token budget, the call fails with `PINNED_OVERFLOW`. Omission metadata has an independent limit of 32 citations per page. The response gives `omitted_count` for examined results and `next_omission` for the next `omissionOffset`. Keep the reader, query, time and store fixed while paging. A true `more` means weaker matches were not examined.
 
 `{ tools: "full" }`, or `akb mcp --tools full`, serves thirteen tools that answer in JSON instead, for hosts whose code reads the answers and for prompts written for these names:
 
@@ -515,7 +533,12 @@ Memory becomes shared knowledge through `promote(note, { key, value, source })`.
 
 ## 10. What is tested, and what is next
 
-Every rule runs on Node's SQLite, better-sqlite3, Postgres compiled to WebAssembly and a real Postgres server. The harder tests include:
+The test matrix includes Node’s SQLite, better-sqlite3, Postgres compiled to WebAssembly and a real Postgres server. The suite also exercises these cases.
+
+- Forced exits inside and just after SQLite commits for one write, a batch and a schema change. Prior acknowledgements survive and the next commit is all present or absent.
+- Two concurrent index publishers and one killed before rename, plus invalidation at a scheduled start and end with no write.
+- A 5,000-entry SQLite reader after one change compared with a full read, and a retry that must name the original publication even after a newer one.
+- Offline changes with conflicting evidence and a dependency that the original editor could not see. Missing a shared checkpoint prevents automatic changes.
 
 - A test for each way around the rules that an outside review of this version found.
 - 140 random edits, dated changes and undos, after which every past state reads back exactly.
@@ -535,8 +558,8 @@ The README has timings. `AGENTS.md` lists what to build next.
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
-- A new process loads everything in force before its first search, which takes longer the more there is.
-- The current state must fit in memory. 20,000 entries took 441 MB in all, Node included.
+- Without a matching saved index, a new process builds the full search index on demand.
+- The current state must fit in memory. The median memory use at the end of three SQLite benchmark runs with 20,000 entries was 438 MB, Node included.
 - The words of an entry that was retired or hidden can affect the scores of others for up to 60 seconds. The entry itself is gone from results at once.
 - `forget` does not reach reviewers' comments, and a hash of the idempotency key stays, or the key itself if its call also wrote something that stays. Keep personal data out of both.
 - The search for pairs that read alike stops at 100,000 candidates and says so.

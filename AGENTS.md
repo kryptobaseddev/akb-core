@@ -23,7 +23,10 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/embedder.ts` | Meaning search through an outside service. The only file that uses the network, and only when a host passes it in |
 | `src/agent.ts` | One caller's view: `ask`, `read`, `write` with its merge, `changes`, `todo`, `kinds`, and `learn`, `remember`, `recall`, `promote` |
 | `src/brief.ts` | Entries, changes and history in as few words as an agent needs |
-| `src/tools.ts`, `src/mcp.ts` | The four agent tools and the thirteen full ones, once, then served over MCP |
+| `src/tools.ts`, `src/mcp.ts` | The four default tools, compact dispatcher and thirteen full tools, shared with MCP |
+| `src/read.ts`, `scripts/build-read.ts` | Single-file reader for live SQLite stores |
+| `src/search-index.ts`, `src/write-index.ts` | Private index publication and validation against the store and schedule |
+| `src/reconcile.ts`, `src/migration.ts` | Offline publication plans and repeatable source imports |
 | `src/public.ts` | Public knowledge over plain HTTP: read only, nobody signed in |
 | `src/review.ts`, `ui/` | The review screen: its page and JSON over HTTP, and the custom element with its React wrapper |
 | `src/review-ui.ts`, `src/version.ts` | Generated: `ui/review.js` and the version as code |
@@ -36,7 +39,8 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `docs/UPGRADE.md` | What a release changes for programs, and how to go back |
 | `src/names.ts` | Shared words and shapes: keys, citations, spaces, fixed lists |
 | `src/cli.ts` | A thin wrapper. No rules live here |
-| `bench/agents.ts` | The same jobs for a real agent with two sets of tools, checked and counted |
+| `bench/cold.ts` | Fresh processes paired with empty Node. Run after building against `dist/index.js` or `dist/read.js` |
+| `bench/agents.ts` | Paired agent jobs. Use `--compact` to exercise prompt-first routing and the single tool |
 
 ## Rules that must stay true
 1. All content changes go through `#publish`. Nothing else inserts a revision.

@@ -100,14 +100,16 @@ const pause = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms); });
 
 /**
  * SQLite through Node's built-in module: one file, nothing to install.
+ * `readOnly` opens an existing store and sees other writers' commits, including the WAL.
  * `shipped` opens a finished copy that nobody writes, such as one deployed with a website, even from a read-only folder.
  */
-export function sqlite(path: string, opts: { shipped?: boolean } = {}): Driver {
+export function sqlite(path: string, opts: { shipped?: boolean; readOnly?: boolean } = {}): Driver {
   // Loaded on use, so the package also works where only another driver is available.
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const at = opts.shipped ? new URL(`${pathToFileURL(path).href}?immutable=1`) : path;
-  const db: DatabaseSync = opts.shipped ? new DatabaseSync(at, { readOnly: true }) : new DatabaseSync(at);
-  return onSqlite({ path, readonly: opts.shipped ?? false,
+  const readOnly = !!(opts.shipped || opts.readOnly);
+  const db: DatabaseSync = new DatabaseSync(at, { readOnly });
+  return onSqlite({ path, readonly: readOnly,
     exec: (q) => db.exec(q), close: () => db.close(), busy: () => db.isTransaction,
     prepare: (q) => { const s = db.prepare(q); return (p) => s.all(...p); },
   });

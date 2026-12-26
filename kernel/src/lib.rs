@@ -26,7 +26,10 @@ impl<'a> Reader<'a> {
         a
     }
     fn num(&mut self) -> u32 {
-        self.bytes(4).try_into().map(u32::from_le_bytes).unwrap_or(0)
+        self.checked_num().unwrap_or(0)
+    }
+    fn checked_num(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes(4).try_into().ok()?))
     }
     fn float(&mut self) -> f32 {
         f32::from_bits(self.num())
@@ -145,6 +148,12 @@ pub extern "C" fn call(op: u32) -> *const u8 {
                     let (doc, kind, entry, shown) = (r.num(), r.num(), r.num(), r.num());
                     index.name(doc, kind, entry, shown, r.text());
                 }
+            }
+            11 => index.save_search(out),
+            12 => {
+                let saved = Index::load_search(request);
+                put(out, u32::from(saved.is_some()));
+                *index = saved.unwrap_or_default();
             }
             _ => {}
         }

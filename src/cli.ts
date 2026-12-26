@@ -50,7 +50,7 @@ For people and scripts, in JSON:
                                when the approval setting asks for more people
   types                        TypeScript types for the active schema
   dump <file> | restore <file> full copy with history, also between SQLite and Postgres
-  mcp --actor agent --as id --audience a [--space s] [--tools full]
+  mcp --actor agent --as id --audience a [--space s] [--tools lean|compact|full]
                                serve agents over stdio; full is thirteen tools that answer in JSON
 Options: --db path|postgres-url (or AKB_DB, default akb.db)  --as id  --actor human|agent|system
          --role r  --audience a  --space s   Whoever runs this command is trusted to say who they are.`;

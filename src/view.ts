@@ -1,5 +1,5 @@
 import type { Actor, Entry, SearchHit } from "./engine.ts";
-import { Kernel, topicOf, type Doc } from "./kernel.ts";
+import { Kernel, topicOf, type Doc, type Hit } from "./kernel.ts";
 import { isJson, textsIn, type CompiledKind, type Json, type JsonValue, type Schema } from "./schema.ts";
 import { Triggers, triggersIn, wordsOf, type Situation } from "./triggers.ts";
 import { ALIKE, DAY_MS, ENDING_DAYS, LATEST, MOST, PAGE, PART, RANK, RECENT_MS, SAME_VALUE, UNUSED_DAYS, WORN, count } from "./limits.ts";
@@ -423,6 +423,17 @@ export class View {
     return { stale, flagged, basis, marks };
   }
 
+  /** Only the last readable revision of a replaced entry can speak for its successor. */
+  heir(entry: Held, rev: string, at: string, can: Set<string>) {
+    const last = entry.periods.filter(p => p.to <= at && can.has(p.rev.audience)).sort((a, b) => a.to < b.to ? 1 : -1)[0];
+    return last?.rev.id === rev ? this.resolve([entry.space], entry.key, at) : undefined;
+  }
+
+  hit(actor: Actor, found: Found, o: { at: string; now: string }, score: number, entry = found.entry, matched?: string[]): SearchHit {
+    const e = this.present(actor, found, entry.key, o);
+    return { citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score, snippet: snippet(this.content(entry.kind, e.data)), ...(e.marks ? { marks: e.marks } : {}), ...(matched ? { matched } : {}) };
+  }
+
   present(actor: Actor, found: Found, asked: string, o: { at: string; now: string; raw?: boolean }): Entry {
     const { entry, period: { rev, layer, from, to } } = found, kind = this.schema.kind(entry.kind);
     const own = cite(entry.space, entry.key, rev.rev), citations = [own];
@@ -485,6 +496,31 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
     by.set(a, t);
   }
   return [...by].map(([audience, t]) => ({ audience, head: t.head.join(" | "), body: t.body.join("\n") }));
+}
+
+/** Resolve superseded matches before combining scores. Live and saved indexes must use the same cutoff. */
+export function rankMatches(look: (ask: number) => Hit[], shown: (doc: number) => { doc: number; by: number } | null, want: number, alone: boolean) {
+  for (let ask = alone ? want : want * RANK.slack; ; ask *= RANK.wider) {
+    const hits = look(alone ? ask + 1 : ask), own: typeof hits = [], passed = new Map<number, number>();
+    if (alone) {
+      // Only the caller knows the keys that decide a tie. Never cut through one in document order.
+      const next = hits.length > ask ? hits.pop() : undefined;
+      if (next && next.score === hits.at(-1)?.score) continue;
+      want = ask;
+    }
+    let floor = hits.length < ask ? 0 : hits.at(-1)?.score ?? 0;
+    for (const h of hits) {
+      const to = shown(h.doc);
+      if (!to) continue;
+      // They come best first, so nothing further down can pass one that speaks for itself.
+      if (to.by === 1) { own.push(h); if (own.length === want) { floor = h.score; break; } }
+      else if (!passed.has(to.doc)) passed.set(to.doc, h.score * to.by);
+    }
+    // A successor may still be passed by what the index has not said yet, so it counts from the lowest score seen.
+    const sure = passed.size ? [...own.map((h) => { const score = Math.max(h.score, passed.get(h.doc) ?? 0); passed.delete(h.doc); return { doc: h.doc, score }; }), ...[...passed].map(([doc, score]) => ({ doc, score })).filter((h) => h.score >= floor)].sort((a, b) => b.score - a.score) : own;
+    if (sure.length < want && floor && !alone) continue;
+    return { more: floor > 0 || sure.length > want, hits: sure.slice(0, want) };
+  }
 }
 
 type Slot = { entry: string; rev: string; audience: string; /** Set while the kernel holds its name, until the version ends: the audience of what its entry says now, "" before that starts. */ named?: string };
@@ -660,35 +696,19 @@ export class Snapshot extends View {
    * that without drowning the question: their words count for less, and an entry whose trigger fits is lifted.
    * `vectors` holds the question first, then its other wordings.
    */
-  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation }): SearchHit[] {
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation; spaceFirst?: boolean }): SearchHit[] {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, PAGE.search);
-    const scope = this.#scope(can, spaces);
+    const scope = this.#scope(can, spaces), grouped = o.spaceFirst && spaces.length > 1;
     const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
     const heirs = new Map<string, { doc: number; by: number } | null>();
     // One list adds up with nothing, so the first that fill the answer will do.
     const alone = !doing && !fitting.size && !o.also?.length && !o.vectors?.length;
-    for (let want = Math.max(limit * RANK.spare + RANK.extra, o.also?.length ? RANK.deep : 0); ; want *= RANK.wider) {
+    for (let want = Math.max(limit * RANK.spare + RANK.extra, o.also?.length ? RANK.deep : 0, grouped ? this.#slots.length + 1 : 0); ; want *= RANK.wider) {
       let more = false;
-      // Dates and kinds are checked afterwards, so each list grows until enough of it survives or nothing is left. What was left
-      // out must not cost what remains its place in the list, or old versions would decide how the lists add up. What was
-      // replaced speaks for its successor, so asking in the old words finds the new answer.
-      const deep = (look: (ask: number) => { doc: number; score: number }[]) => {
-        for (let ask = alone ? want : want * RANK.slack; ; ask *= RANK.wider) {
-          const hits = look(ask), own: typeof hits = [], passed = new Map<number, number>();
-          let floor = hits.length < ask ? 0 : hits.at(-1)?.score ?? 0;
-          for (const h of hits) {
-            const to = this.#shown(h.doc, o.at, can, heirs, o.kind);
-            if (!to) continue;
-            // They come best first, so nothing further down can pass one that speaks for itself.
-            if (to.by === 1) { own.push(h); if (own.length === want) { floor = h.score; break; } }
-            else if (!passed.has(to.doc)) passed.set(to.doc, h.score * to.by);
-          }
-          // A successor may still be passed by what the index has not said yet, so it counts from the lowest score seen.
-          const sure = passed.size ? [...own.map((h) => { const score = Math.max(h.score, passed.get(h.doc) ?? 0); passed.delete(h.doc); return { doc: h.doc, score }; }), ...[...passed].map(([doc, score]) => ({ doc, score })).filter((h) => h.score >= floor)].sort((a, b) => b.score - a.score) : own;
-          if (sure.length < want && floor && !alone) continue;
-          more ||= floor > 0 || sure.length > want;
-          return sure.slice(0, want);
-        }
+      const deep = (look: (ask: number) => Hit[]) => {
+        const ranked = rankMatches(look, doc => this.#shown(doc, o.at, can, heirs, o.kind), want, alone);
+        more ||= ranked.more;
+        return ranked.hits;
       };
       const words = (q: string) => deep((ask) => this.kernel.search(q, scope, ask)), near = (o.vectors ?? []).map((v) => deep((ask) => this.kernel.nearest(v, scope, ask, RANK.nearest)));
       const asked = added([query, ...o.also ?? []].map(words)), around = doing ? words(doing) : [];
@@ -701,16 +721,21 @@ export class Snapshot extends View {
       else for (const l of lists) { let at = 0, last = Infinity; l.forEach((h, i) => { if (h.score !== last) { at = i; last = h.score; } score.set(h.doc, (score.get(h.doc) ?? 0) + 1 / (RANK.places + at)); }); }
       const out: SearchHit[] = [], keys = new Set<string>();
       const keyOf = (doc: number) => this.#of(doc).entry.key;
+      // A weak project match can precede even the strongest shared match. Use the space of the resolved key.
+      const order = new Map<number, number>();
+      if (grouped) for (const doc of score.keys()) {
+        const best = this.resolve(spaces, keyOf(doc), o.at);
+        if (best) order.set(doc, spaces.indexOf(best.entry.space));
+      }
       // Ties go by key, so two copies of one knowledge base always answer alike.
-      for (const [doc, s] of [...score].sort((a, b) => b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
+      for (const [doc, s] of [...score].sort((a, b) => (grouped ? (order.get(a[0]) ?? 0) - (order.get(b[0]) ?? 0) : 0) || b[1] - a[1] || (keyOf(a[0]) < keyOf(b[0]) ? -1 : 1))) {
         const { slot, entry } = this.#of(doc);
         if (keys.has(entry.key)) continue;
         keys.add(entry.key);
         // A nearer space may override this key even if only the main version matched.
         const best = this.resolve(spaces, entry.key, o.at);
         if (!best || !this.may(actor, best, o.at, o.now)) continue;
-        const e = this.present(actor, best, entry.key, o), fits = fitting.get(slot.rev);
-        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(e.marks ? { marks: e.marks } : {}), ...(fits ? { matched: fits.matched } : {}) });
+        out.push(this.hit(actor, best, o, s, entry, fitting.get(slot.rev)?.matched));
         if (out.length >= limit) return out;
       }
       if (!more) return out;
@@ -728,8 +753,7 @@ export class Snapshot extends View {
     if (!entry.successor) return null;
     let heir = heirs.get(slot.rev);
     if (heir === undefined) {
-      // Only its last words count, of those this reader could read, and not every version it went through.
-      const last = entry.periods.filter((p) => p.to <= at && can.has(p.rev.audience)).sort((a, b) => (a.to < b.to ? 1 : -1))[0], to = last?.rev.id === slot.rev ? this.resolve([entry.space], entry.key, at) : undefined;
+      const to = this.heir(entry, slot.rev, at, can);
       heir = to && can.has(to.period.rev.audience) && (!only || to.entry.kind === only) ? { doc: this.#first(to.period.rev.id), by: RANK.heir } : null;
       heirs.set(slot.rev, heir);
     }

@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/akb-core",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
   "keywords": [
     "ai",
@@ -33,6 +33,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./read": {
+      "types": "./dist/read.d.ts",
+      "default": "./dist/read.js"
     },
     "./mcp": {
       "types": "./dist/mcp.d.ts",
@@ -71,7 +75,7 @@
   "scripts": {
     "build:kernel": "node --no-warnings scripts/kernel.ts",
     "generate": "node --no-warnings scripts/generate.ts",
-    "build": "npm run build:kernel && npm run generate && node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "build": "npm run build:kernel && npm run generate && node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc && node --no-warnings scripts/build-read.ts",
     "check": "tsc --noEmit && tsc -p test",
     "test": "node --no-warnings --test test/*.test.ts",
     "test:kernel": "cargo test --locked --manifest-path kernel/Cargo.toml",
@@ -106,6 +110,7 @@
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "better-sqlite3": "^13.2.0",
+    "esbuild-wasm": "^0.28.2",
     "pg": "^8.23.1",
     "typescript": "^7.1.2"
   }
