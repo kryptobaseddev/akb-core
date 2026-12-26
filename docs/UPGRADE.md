@@ -18,9 +18,9 @@ These paths passed opening, reading, writing and verifying integrity on SQLite w
 ## What changes for hosts
 
 - Four tools remain the default. Select `{ tools: "compact" }` or `--tools compact` for one dispatcher. `editContext` supplies current revisions and visible field names. Hosts can also supply a direct answer from `ask` without attaching tools.
-- A repeated published submission can now return its original visible citations. Use `receipt.seq` with `trace` to verify an earlier commit. Rebuild a reader if its scope changes.
+- A repeated published submission can now return its original visible citations. A retry that has lost access returns no citations for that change. Use `receipt.seq` with `trace` to verify an earlier commit. Rebuild a reader if its scope changes.
 - With `maxBytes`, context may throw `PINNED_OVERFLOW`. Handle that error before sending a prompt. Pages of `left_out` carry up to 32 omitted citations. Without a byte limit the existing token-budget behavior remains.
-- The new `/read` export reads a live SQLite file through Node. Build optional indexes with `searchIndex`, write them into a private directory with `writeSearchIndex` and retain each digest separately. `spaceFirst` prioritizes a project over shared results. A changed log, reader or schema requires a fresh index for the shortcut.
+- The new `/read` export reads a live SQLite file through Node. Build optional indexes with `searchIndex`, write them into a private directory with `writeSearchIndex` and retain the expected digest and returned path in trusted host state separate from the file. Never accept a digest supplied with an untrusted file. After a killed build, exclude all builders from that directory before removing leftover files named `.<32 lowercase hex digits>.tmp`. Keep published `.json` files until readers release them. `spaceFirst` prioritizes a project over shared results. A changed log, reader or schema requires a fresh index for the shortcut.
 - `reconcile` and `importRecords` preview changes first. Keep the plan or receipt. A lost common checkpoint requires manual reconciliation. Reserve the `migration-` run prefix for imports. The older release can read the published entries but lacks these planning and retry APIs.
 
 ## Measurements
