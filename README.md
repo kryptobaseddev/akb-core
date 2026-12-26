@@ -93,6 +93,10 @@ The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with 
 
 `npm run bench:agents` runs all 18 jobs with a signed-in `claude` command and spends that account's usage. To compare a released install with prompt-first lookups, run `npm run bench:agents -- --old path/to/node_modules/@cleocode/akb-core --prompt`. For those seven questions the host calls `ask` as the desk agent and sends the result with the question, with no tools. The other 11 jobs keep the four tools. The benchmark chooses the route from the job labels, so it does not measure the cost or accuracy of classifying requests.
 
+Use `--compact` in place of `--prompt` to try one tool with help on demand. In addition to the seven lookups, the host checks a supplied citation list with `read` and a supplied timestamp with `changes`. For edits it sends matching entries and their fields. The model can ask for more, then send related edits in one write. The tool uses the same desk identity and the same four operations as before. Omit its `args` to request the schema for one operation.
+
+`npm run bench:agents -- --compact --preview` checks the nine prompts that need no tool. The benchmark knows the request type and gets the citations or timestamp from the job inputs. A host that needs a separate model to extract them should count that cost too. These modes affect only the benchmark.
+
 Compare fresh runs on both sides. The checks now catch an untouched store, a duplicated unit, a lost fact reference, a title stored as a cutoff and a wrong source on the loyalty edit. The report counts input including cache reads and writes, plus output, separately for direct lookups, all read jobs and all jobs.
 
 ### Finding what was written in other words
