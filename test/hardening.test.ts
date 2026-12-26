@@ -156,6 +156,17 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("a check after an undo or a review finds nothing wrong", async () => {
+    const kb = await open(), put = as(kb, olivia);
+    await put(fact("a.one", 1)); const second = await put(change("a.one", 1, { data: { value: 2 } }));
+    assert.deepEqual(await kb.verifyChanges(), []); await kb.undo(olivia, second.id, "x"); assert.deepEqual(await kb.verifyChanges(), []);
+    // The same for a waiting change that one of two reviewers has approved since.
+    await kb.setSchema(olivia, project({ approval: "team" }));
+    const p = await put({ op: "create", kind: "policy", key: "p.one", title: "Rule", data: { statement: "Be kind." } }); assert.equal(p.status, "pending"); assert.deepEqual(await kb.verifyChanges(), []);
+    await kb.review(omar, p.id, "approve"); assert.deepEqual(await kb.verifyChanges(), []); assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
   test("lists, notes and scores show only what the caller may read", async () => {
     const kb = await open(), put = as(kb, olivia);
     await put({ op: "create", key: "ship.abroad", kind: "qa", title: "Abroad", audience: "public", data: { question: "Do you ship abroad?", answer: "Yes", notes: "margin is thin" } } as Op, fact("secret.launch", 1, { audience: "restricted", valid: { from: later } }));

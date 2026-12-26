@@ -1147,7 +1147,7 @@ export class Akb<K extends KindMap = CoreKinds> {
     // Every change names the entries it touched, so those are all that can differ.
     const near = since && [...new Set(said.flatMap((d) => [...d.entries ?? [], ...Object.keys(d.states ?? {})] as string[]))];
     const rows = async (what: string, by: string) => { if (!near) return db.all(`SELECT ${what}`); const out: Row[] = []; for (const part of chunks(near)) out.push(...await db.all(`SELECT ${what} WHERE ${by} IN (${marks(part.length)})`, part)); return out; };
-    const entries = await rows("id, space, key, kind, managed_by FROM akb_entry", "id"), revisions = await rows("id, entry_id, rev, title, audience, tags, pinned, layer, valid_from, valid_to, data, salt, hash, erased_at, changeset_id FROM akb_revision", "entry_id"), made = new Set(events.map((e) => e.object_id as string));
+    const entries = await rows("id, space, key, kind, managed_by FROM akb_entry", "id"), revisions = await rows("id, entry_id, rev, title, audience, tags, pinned, layer, valid_from, valid_to, data, salt, hash, erased_at, changeset_id FROM akb_revision", "entry_id"), made = new Set(events.filter((e) => e.action === "changeset.published").map((e) => e.object_id as string));
     const pubs = group(await rows("entry_id, revision_id, layer, valid_from, valid_to, published_seq, retired_seq FROM akb_publication", "entry_id")), after = group(await rows("* FROM akb_successor", "entry_id")), first = new Map(revisions.filter((r) => r.rev === 1).map((r) => [r.entry_id as string, r.salt as string])), byId = new Map(entries.map((e) => [e.id as string, e]));
     for (const [i, e] of events.entries()) if (e.action === "space.erased") for (const id of said[i].entries ?? []) erased.add(id);
     // An entry nobody touched after change `s` still stands as it did then, and is hashed once.
@@ -1186,7 +1186,8 @@ export class Akb<K extends KindMap = CoreKinds> {
       if (rules.size) for (const s of await db.all(`SELECT seq, body FROM akb_schema${since ? " ORDER BY seq DESC LIMIT 1" : ""}`)) if (!rules.has(sha256(s.body))) bad.add(`schema ${s.seq}`);
       for (const v of await db.all("SELECT * FROM akb_verification WHERE seq>?", [since?.seq ?? 0])) if (!verified.has(`${v.seq} ${v.revision_id} ${v.by_kind}`)) bad.add(`verification of ${v.revision_id}`);
       for (const cs of await db.all("SELECT * FROM akb_changeset WHERE status='pending'")) {
-        if (since && !made.has(cs.id)) continue;
+        // Filed before the last check, and an approval since then says nothing about its text.
+        if (since && !content.has(cs.id)) continue;
         const s = JSON.parse(cs.options).salt;
         if (content.get(cs.id) !== contentHash(s ?? "", { ops: JSON.parse(cs.ops), reason: cs.reason, evidence: JSON.parse(cs.evidence) })) bad.add(`change set ${cs.id}`);
       }
