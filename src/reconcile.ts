@@ -29,6 +29,7 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
   if (problems.length || unvouched.length) throw new AkbError("BAD_DIGEST", "a store failed its integrity check");
   const count = await kb._reconcileRange(since), changes: Publication[] = [];
   const histories = new Map<string, Map<string, Json[]>>();
+  const committed = new Map<ContentOp, Json>();
   let before: number | undefined;
   while (changes.length < count) {
     const page = await kb.published(actor, { before, limit: Math.min(count - changes.length, PAGE.published.most) });
@@ -37,7 +38,7 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
       if (seq <= since) throw denied();
       const applied = stripped(ops);
       // A publication may have kept references the author could not see in their submitted patch.
-      const changed = new Set(applied.filter(o => o.op === "update" && o.set.data).map(o => nameOf(o.space ?? MAIN, o.key)));
+      const changed = new Set(applied.filter(o => o.op === "update").map(o => nameOf(o.space ?? MAIN, o.key)));
       for (const op of applied) {
         if (op.op === "verify" || op.op === "retire") continue;
         const space = op.space ?? MAIN, key = nameOf(space, op.key);
@@ -53,13 +54,14 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
         }
         const data = history.get(id)?.pop();
         if (!data) throw denied();
+        committed.set(op, data);
         if (op.op === "update" && op.set.data) for (const field of Object.keys(op.set.data)) op.set.data[field] = data[field] ?? null;
       }
       changes.push({ id, at, author, ops: applied, evidence, reason });
       before = seq;
     }
   }
-  return { head, changes: changes.reverse() };
+  return { head, changes: changes.reverse(), committed };
 }
 
 /**
@@ -102,7 +104,8 @@ export async function reconcile<K extends object>(target: Akb<K>, incoming: Akb<
       continue;
     }
     const keys = names(p), needs = p.ops.flatMap(o => {
-      const data = o.op === "update" ? o.set.data : "data" in o ? o.data : undefined;
+      // Check dependencies inherited by the revision without adding unchanged fields to its patch.
+      const data = there.committed.get(o) ?? ("data" in o ? o.data : undefined);
       return [...refsIn(data), ...Object.keys(data ?? {}).filter(f => relations.has(f)).flatMap(f => textsIn(data?.[f]))]
         .flatMap(k => around(o.space ?? MAIN).map(s => nameOf(s, k)));
     });

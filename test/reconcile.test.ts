@@ -31,6 +31,29 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`offline reconcilia
     } finally { await incoming.close(); await target.close(); }
   });
 
+  test("a patch still depends on references and relations it inherited", async () => {
+    const target = await Akb.open(await open());
+    await record(target, owner, "rates", fact("local.rate", 10));
+    await record(target, owner, "guides",
+      { op: "create", kind: "article", key: "desk.guide", title: "Guide", data: { body: "Charge 10", depends_on: ["local.rate"] } },
+      { op: "create", kind: "article", key: "desk.cost", title: "Fees", data: { body: "Charge {{local.rate}}" } });
+    const base = await target.checkpoint(), incoming = await target.rehearse();
+    try {
+      await record(target, owner, "new rate", edit("local.rate", 20));
+      const ops: Op[] = [
+        { op: "update", key: "desk.guide", base: 1, set: { data: { body: "Collect 10" } } },
+        { op: "update", key: "desk.cost", base: 1, set: { title: "Counter fees" } },
+      ];
+      for (const op of ops) await record(incoming, traveller, "manual", op);
+      const before = await target.checkpoint(), { plan } = await reconcile(target, incoming, owner, base);
+      assert.deepEqual(plan.ready, []);
+      assert.deepEqual(plan.conflicts.map(c => c.incoming?.ops[0]), ops);
+      assert.ok(plan.conflicts.every(c => c.local[0]?.reason === "new rate"));
+      await reconcile(target, incoming, owner, base, { apply: plan.digest });
+      assert.deepEqual(await target.checkpoint(), before);
+    } finally { await incoming.close(); await target.close(); }
+  });
+
   test("each change stays whole, conflicts retain both sources and a second pass adds nothing", async () => {
     const target = await Akb.open(await open());
     await record(target, owner, "seed", fact("delivery.fee", 5), fact("returns.days", 10));
