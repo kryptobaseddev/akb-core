@@ -132,12 +132,16 @@ export class Schema {
       return seen;
     };
     // A core audience may read new ones, but no more of the core's than the core gives it, not even through a new one.
-    const given = plain(base.audiences), wide = Object.keys(given).flatMap((a) => { const may = close(a, new Set(), given); return (audiences[a]!.includes ?? []).map((by) => ({ a, by, more: [...close(by)].filter((x) => given[x] && !may.has(x)) })).filter((w) => w.more.length); });
+    // Each link is followed only as far as the next core audience: what is wrong with that one is its own fault, not that of those who rightly read it.
+    const given = plain(base.audiences), ends = plain(audiences, Object.fromEntries(Object.keys(given).map((a) => [a, {}])));
+    const wide = Object.keys(given).flatMap((a) => { const may = close(a, new Set(), given); return (audiences[a]!.includes ?? []).map((by) => ({ a, by, more: [...close(by, new Set(), ends)].filter((x) => given[x] && !may.has(x)) })).filter((w) => w.more.length); });
     if (wide.length) {
-      const say = wide.map(({ a, by, more }) => `audience ${a}: an extension cannot let it read ${more.join(" or ")}; take ${by} out of audiences.${a}.includes, and for those who may read that, define a new audience that includes ${more.join(" and ")}`).join(". ");
+      // A link that is cut may have been the way to what the core does give.
+      const lost = (a: string) => (given[a]!.includes ?? []).filter((i) => !audiences[a]!.includes!.includes(i));
+      const say = wide.map(({ a, by, more }) => `audience ${a}: an extension cannot let it read ${more.join(" or ")}; take ${by} out of audiences.${a}.includes${lost(a).map((i) => ` and put ${i} in`).join("")}, and for those who may read that, define a new audience that includes ${more.join(" and ")}`).join(". ");
       if (!held) bad(say);
       this.narrowed = say;
-      for (const { a, by } of wide) audiences[a] = { ...audiences[a], includes: audiences[a]!.includes!.filter((i) => i !== by) };
+      for (const { a, by } of wide) audiences[a] = { ...audiences[a], includes: [...audiences[a]!.includes!.filter((i) => i !== by), ...lost(a)] };
     }
     for (const a of Object.keys(audiences)) this.#includes.set(a, close(a));
 

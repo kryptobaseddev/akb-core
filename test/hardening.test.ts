@@ -1,7 +1,9 @@
 // Ways around the rules that a review of 0.2.0 found, each kept shut by a test. Every one runs on every database.
 import assert from "node:assert/strict";
-import { chmodSync, readFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import Database from "better-sqlite3";
 import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
@@ -27,6 +29,58 @@ const adoptedThen = (driver: Driver, file: SchemaFile, ...more: string[]) => dri
   await db.all("INSERT INTO akb_schema (seq, digest, body, at) VALUES (?,?,?,?)", [s!.seq + 1, digest, body, at]);
   await db.all("INSERT INTO akb_event (seq, at, actor_id, actor_kind, action, object_id, details, prev_hash, hash) VALUES (?,?,'olivia','human','schema.changed',NULL,?,?,?)", [seq, at, details, prev, sha256(prev + canonical({ seq, at, actor: "olivia", kind: "human", action: "schema.changed", object: null, details }))]);
   for (const q of more) await db.all(q);
+});
+
+/** A store as an old version left it after adopting such a schema: a public page embeds a fact that only internal readers may see. */
+const wideStore = async (driver: Driver, file: SchemaFile) => {
+  const kb = await Akb.open<any>(driver, { schema: project() }), put = (...ops: Op[]) => kb.submit(olivia, { ops, reason: "test" });
+  await put(fact("a.one", 1), fact("a.pub", 1)); await put(change("a.pub", 1, { audience: "public", data: { value: 2 } }), { op: "create", kind: "article", key: "a.page", title: "Page", audience: "public", data: { body: "It is {{a.pub}}." } } as Op);
+  await adoptedThen(driver, file, "UPDATE akb_publication SET retired_seq=3 WHERE retired_seq IS NULL AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')", "INSERT INTO akb_publication (id, entry_id, revision_id, layer, valid_from, valid_to, published_seq) SELECT 'x', entry_id, id, layer, valid_from, valid_to, 3 FROM akb_revision WHERE rev=1 AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')");
+  return { driver, kb };
+};
+const CORE_READS = { public: ["public"], internal: ["internal", "public"], restricted: ["internal", "public", "restricted"] };
+/** What each core audience reads of the core. */
+const coreReads = (s: Schema) => Object.fromEntries(Object.keys(CORE_READS).map((a) => [a, [...s.readable(a)].filter((x) => x in CORE_READS).sort()]));
+/** Does to the file what the warning says, word for word. */
+const obey = (file: SchemaFile, words: string): SchemaFile => {
+  const audiences = structuredClone(file.audiences!);
+  for (const [, by, a, put] of words.matchAll(/take (\S+) out of audiences\.(\w+)\.includes(?: and put (\w+) in)?/g)) audiences[a!]!.includes = [...audiences[a!]!.includes!.filter((i) => i !== by), ...(put && !audiences[a!]!.includes!.includes(put) ? [put] : [])];
+  return { ...file, version: "1.0.1", audiences };
+};
+
+test("every link that lets a core audience read more is cut and named, and no other", () => {
+  const links = [["public", "internal"], ["public", "restricted"], ["internal", "restricted"]] as const;
+  // Each link is absent, direct, through one or two new audiences, or through one that is also the only way to what the core gives.
+  for (let n = 1; n < 5 ** 3; n++) {
+    const audiences: Record<string, { includes: string[] }> = { public: { includes: [] }, internal: { includes: ["public"] } }, faults: string[] = [];
+    links.forEach(([a, to], i) => {
+      const way = Math.floor(n / 5 ** i) % 5, by = way === 1 ? to : `via${i}`; if (!way) return;
+      if (way === 4 && a === "internal") audiences[a]!.includes = [];
+      audiences[a]!.includes.push(by); faults.push(`${by} ${a}`);
+      if (way > 1) audiences[by] = { includes: way === 3 ? [`far${i}`] : way === 4 ? ["public", to] : [to] };
+      if (way === 3) audiences[`far${i}`] = { includes: [to] };
+    });
+    const file = project({ audiences }), held = new Schema(file, true), about = JSON.stringify(audiences);
+    assert.throws(() => new Schema(file), { code: "INVALID_SCHEMA" }, about); assert.deepEqual(coreReads(held), CORE_READS, about);
+    assert.deepEqual([...held.narrowed!.matchAll(/take (\S+) out of audiences\.(\w+)/g)].map((m) => `${m[1]} ${m[2]}`).sort(), faults.sort(), about);
+    const right = new Schema(obey(file, held.narrowed!)); assert.equal(right.narrowed, undefined); assert.deepEqual(coreReads(right), CORE_READS, about);
+  }
+});
+
+test("the command line corrects a store with such a schema, also when others must approve", async () => {
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  for (const { audiences, ...more } of [{ audiences: { public: { includes: ["restricted"] } } }, { audiences: { public: { includes: ["guest"] }, guest: { includes: ["restricted"] } }, approval: "team" }]) {
+    const d = tmp(), file = project({ audiences, ...more }), run = (user: string, ...a: string[]) => JSON.parse(execFileSync(process.execPath, ["--no-warnings", cli, ...a], { cwd: d, encoding: "utf8", env: { ...process.env, USER: user } }));
+    const { kb } = await wideStore(sqlite(join(d, "akb.db")), file), words = (await Akb.open<any>(sqlite(join(d, "akb.db")))).schema.narrowed!; await kb.close();
+    const reads = () => ["public", "internal", "restricted"].map((a) => run("olivia", "list", "--audience", a).map((e: { key: string }) => e.key).join(" ")), all = "a.one a.page a.pub";
+    assert.deepEqual(reads(), ["a.page", all, all]);
+    writeFileSync(join(d, "right.json"), JSON.stringify(obey(file, words))); assert.throws(() => run("olivia", "schema", "apply", "right.json"), /a\.page/);
+    writeFileSync(join(d, "page.json"), JSON.stringify({ reason: "Not for everyone", ops: [change("a.page", 1, { data: { body: "Ask us." } })] })); run("olivia", "submit", "page.json");
+    const asked = run("olivia", "schema", "apply", "right.json"); assert.deepEqual(reads(), ["a.page", all, all]);
+    if ("approval" in more) { assert.equal(asked.status, "pending"); assert.throws(() => run("olivia", "approve", asked.id)); assert.equal(run("omar", "approve", asked.id).status, "pending"); assert.equal(run("ona", "approve", asked.id).status, "published"); }
+    else assert.equal(asked.status, "published");
+    assert.deepEqual(reads(), ["a.page", all, all]); const done = await Akb.open<any>(sqlite(join(d, "akb.db"))); assert.equal(done.schema.narrowed, undefined); assert.equal(done.schema.source.version, "1.0.1"); await done.close();
+  }
 });
 
 for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
@@ -479,12 +533,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   test("a store that already has such a schema opens, is read as the core allows, and is corrected with this version", async () => {
     // Public reads internal through a new audience, and a public page embeds an internal fact.
     const chain = { audiences: { public: { includes: ["guest"] }, guest: { includes: ["internal"] } } }, fixed = (more: object = {}) => project({ version: "1.0.1", audiences: { public: { includes: ["guest"] }, guest: {} }, ...more });
-    const old = async (more = {}) => {
-      const driver = await make(), kb = await Akb.open<any>(driver, { schema: project() });
-      await as(kb, olivia)(fact("a.one", 1), fact("a.pub", 1)); await as(kb, olivia)(change("a.pub", 1, { audience: "public", data: { value: 2 } }), { op: "create", kind: "article", key: "a.page", title: "Page", audience: "public", data: { body: "It is {{a.pub}}." } } as Op);
-      await adoptedThen(driver, project({ ...chain, ...more }), "UPDATE akb_publication SET retired_seq=3 WHERE retired_seq IS NULL AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')", "INSERT INTO akb_publication (id, entry_id, revision_id, layer, valid_from, valid_to, published_seq) SELECT 'x', entry_id, id, layer, valid_from, valid_to, 3 FROM akb_revision WHERE rev=1 AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')");
-      return { driver, kb };
-    };
+    const old = async (more = {}) => wideStore(await make(), project({ ...chain, ...more }));
     const narrow = async (kb: Akb<any>, page = "It is [unavailable: a.pub].") => { assert.equal((await kb.get(visitor, "a.page"))!.data.body, page); assert.deepEqual((await kb.list(visitor)).map((e) => e.key), ["a.page"]); assert.equal(await kb.get(visitor, "a.one"), null); assert.deepEqual(await kb.search(visitor, "a one"), []); assert.deepEqual(await kb.history(visitor, "a.one"), []); };
     // Every way of opening it, by the program that wrote it too.
     const a = await old(), plain = await Akb.open<any>(a.driver), same = await Akb.open<any>(a.driver, { schema: project(chain) });
@@ -503,6 +552,18 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const [p] = await kb.pending(olivia); for (const who of [olivia, omar]) { await narrow(kb, "Ask us."); await kb.review(who, p!.id, "approve"); }
     const done = await Akb.open<any>(b.driver, { schema: fixed(team) }); await narrow(done, "Ask us.");
     await a.driver.close(); await b.driver.close();
+  });
+
+  test("a core audience that rightly reads another loses nothing when that one reads too much", async () => {
+    for (const more of [{}, { approval: "team" }]) for (const audiences of [{ public: { includes: ["restricted"] } }, { public: { includes: ["guest"] }, guest: { includes: ["partner"] }, partner: { includes: ["restricted"] } }, { public: { includes: ["internal"] }, internal: { includes: ["guest"] }, guest: { includes: ["public", "restricted"] } }]) {
+      const file = project({ audiences, ...more }), { driver } = await wideStore(await make(), file), kb = await Akb.open<any>(driver), words = kb.schema.narrowed!, all = ["a.one", "a.page", "a.pub"];
+      const reads = async (kb: Akb<any>) => { for (const [audience, keys] of [["public", ["a.page"]], ["internal", all], ["restricted", all]] as const) assert.deepEqual((await kb.list({ ...olivia, audience })).map((e) => e.key), keys, audience); };
+      await reads(kb); await fails("INVALID_SCHEMA", kb.setSchema(olivia, obey(file, words)));
+      await as(kb, olivia)(change("a.page", 1, { data: { body: "Ask us." } })); const cs = await kb.setSchema(olivia, obey(file, words)); await reads(kb);
+      if ("approval" in more) { assert.equal(cs.status, "pending"); await fails("DENIED", kb.review(olivia, cs.id, "approve")); for (const who of [omar, ona]) { await reads(kb); await kb.review(who, cs.id, "approve"); } }
+      const right = await Akb.open<any>(driver, { schema: obey(file, words) }); assert.equal(right.schema.narrowed, undefined); await reads(right); await reads(kb);
+      await driver.close();
+    }
   });
 
   test("a dump with such a schema restores, reads as the core allows, and is corrected the same way", async () => {
