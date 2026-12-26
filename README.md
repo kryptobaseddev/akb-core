@@ -87,7 +87,11 @@ The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with 
 - This does not show that more jobs are done right. Two answers of Haiku on 0.9.0 counted as right left a flawed text in the store.
 - One result passes a factor of 100: when Sonnet was asked what changed, tool answers took 144 tokens instead of 25,812, since 0.8.0 has no tool for that.
 
-`npm run bench:agents` runs the jobs again. It needs the `claude` command, signed in, and spends that account's usage.
+`npm run bench:agents -- --preview` checks the evidence for seven direct lookups locally. It compares the length in characters of the default `ask` result with a budget of 200 estimated tokens. A match means the prompt contains the expected evidence or reports the gap. It says nothing about how a model will answer.
+
+`npm run bench:agents` runs all 18 jobs with a signed-in `claude` command and spends that account's usage. To compare a released install with prompt-first lookups, run `npm run bench:agents -- --old path/to/node_modules/@cleocode/akb-core --prompt`. For those seven questions the host calls `ask` as the desk agent and sends the result with the question, with no tools. The other 11 jobs keep the four tools. The benchmark chooses the route from the job labels, so it does not measure the cost or accuracy of classifying requests.
+
+Compare fresh runs on both sides. The checks now catch an untouched store, a duplicated unit, a lost fact reference, a title stored as a cutoff and a wrong source on the loyalty edit. The report counts input including cache reads and writes, plus output, separately for direct lookups, all read jobs and all jobs.
 
 ### Finding what was written in other words
 
