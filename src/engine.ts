@@ -1717,7 +1717,8 @@ export class Akb<K extends object = CoreKinds> {
     for (const part of chunks(keys)) for (const r of await c.db.all(`SELECT DISTINCT key FROM akb_reference WHERE key IN (${marks(part.length)})`, part)) used.add(r.key);
     for (const key of keys) if (used.has(key)) take(await rows<User>(c.db, `${q} AND p.revision_id IN (SELECT revision_id FROM akb_reference WHERE key=?) ORDER BY e.space, e.key, p.valid_from`, [c.now, key]));
     const told = new Set<string>();
-    for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=?", [u.revision_id])) {
+    // A query plan must not change the order of refusals when a guessed name is hidden.
+    for (const u of users.values()) for (const ref of await c.db.all("SELECT key, audience FROM akb_reference WHERE revision_id=? ORDER BY key, audience", [u.revision_id])) {
       if ((c.wrong?.length ?? 0) > MOST.problems) break;
       const start = u.valid_from > c.now ? u.valid_from : c.now, spaces = around(u.space);
       const points = new Set<string>([start]);

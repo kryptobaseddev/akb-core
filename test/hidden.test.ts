@@ -175,6 +175,21 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   test("nor the name of anything hidden that was erased, wherever it still stands", async () => {
     const same = { h: "hush", audience: "board", value: 7, more: 0 }; await compare(same, same, ["ill", "diary"].flatMap((k) => [`shy.${k}`, `coy.${k}`]), [home, aide], {}, { fill });
   });
+  test("missing and hidden references are refused in stable key order", async t => {
+    const kb = await Akb.open(await make());
+    t.after(() => kb.close());
+    await kb.submit(owner, { reason: "seed", ops: [fact("z.sealed", 7, { audience: "restricted" })] });
+    const keys = ["a.missing", "m.absent", "z.sealed"], head = await kb.head();
+    for (const order of [keys, [...keys].reverse()]) {
+      const body = order.map(k => `{{${k}}}`).join(" ");
+      await assert.rejects(kb.submit(CALLERS[0]!, { reason: "page", evidence, ops: [page("n.page", { body })] }), e => {
+        assert.ok(e instanceof AkbError);
+        assert.deepEqual(e.all?.map(p => p.message), keys.map(k => `n.page uses {{${k}}}, which has no value now`));
+        return true;
+      });
+    }
+    assert.equal(await kb.head(), head);
+  });
   test("a refusal lists the same problems whether a guess is right or not, whatever else is wrong", async () => {
     const guess = ["plain", "old"].flatMap((k) => [`hush.${k}`, `veil.${k}`]), source = "document:m", see = (n: string) => [{ body: `T {{${n}}}` }, { depends_on: [n] }, { body: `T {{${n}}}`, depends_on: [n] }, { notes: `T {{${n}}}` }];
     // Each is wrong for every caller: in the change that holds the guess, and in another beside it.
