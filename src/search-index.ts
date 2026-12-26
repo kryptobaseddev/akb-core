@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Actor } from "./engine.ts";
 import { Kernel, type Doc } from "./kernel.ts";
 import { PART, RANK, RECENT_MS } from "./limits.ts";
-import { MAX_TIME, readJson, sha256 } from "./util.ts";
+import { MAX_TIME, must, readJson, sha256 } from "./util.ts";
 import { VERSION } from "./version.ts";
 import { cutoff, docsOf, rankMatches, type View } from "./view.ts";
 
@@ -82,7 +82,7 @@ export function lookup(index: SearchIndex, actor: Actor, schema: string, head: s
   const look = (n: number) => kernel.search(query, { audiences: [0], spaces: [0] }, n);
   for (let take = spaceFirst && order ? keys.length + 1 : limit * RANK.spare + RANK.extra; ; take *= RANK.wider) {
     const { hits, more } = rankMatches(look, shown, take, true), seen = new Set<string>();
-    const rows = hits.map(h => ({ key: keys[h.doc]!, score: h.score, space: order?.[h.doc] ?? 0 }))
+    const rows = hits.map(h => ({ key: must(keys[h.doc], "an indexed key"), score: h.score, space: order?.[h.doc] ?? 0 }))
       .sort((a, b) => (spaceFirst ? a.space - b.space : 0) || b.score - a.score || (a.key < b.key ? -1 : 1))
       .filter(h => !seen.has(h.key) && seen.add(h.key));
     if (!more || rows.length >= limit) return rows.slice(0, limit);

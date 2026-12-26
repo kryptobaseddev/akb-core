@@ -45,7 +45,7 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
         if (!changed.has(key)) continue;
         let history = histories.get(key);
         if (!history) {
-          histories.set(key, history = new Map());
+          histories.set(key, history = new Map<string, Json[]>());
           for (const row of await kb.history(actor, op.key, { space })) {
             const list = history.get(row.changeset) ?? [];
             list.push(row.data);

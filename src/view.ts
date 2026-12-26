@@ -504,7 +504,8 @@ export function rankMatches(look: (ask: number) => Hit[], shown: (doc: number) =
     const hits = look(alone ? ask + 1 : ask), own: typeof hits = [], passed = new Map<number, number>();
     if (alone) {
       // Only the caller knows the keys that decide a tie. Never cut through one in document order.
-      if (hits.length > ask && hits.pop()!.score === hits[ask - 1]!.score) continue;
+      const next = hits.length > ask ? hits.pop() : undefined;
+      if (next && next.score === hits.at(-1)?.score) continue;
       want = ask;
     }
     let floor = hits.length < ask ? 0 : hits.at(-1)?.score ?? 0;

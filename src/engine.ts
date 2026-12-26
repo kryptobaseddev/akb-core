@@ -937,7 +937,7 @@ export class Akb<K extends object = CoreKinds> {
       if (o.op === "verify") result.citations.push(cite(space, o.key, o.base));
       else {
         const i = made.findIndex(r => r.space === space && r.key === o.key);
-        if (i >= 0) result.citations.push(cite(space, o.key, made.splice(i, 1)[0]!.rev));
+        if (i >= 0) result.citations.push(cite(space, o.key, must(made.splice(i, 1)[0], "a published revision").rev));
       }
     }
     return result;
