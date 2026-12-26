@@ -167,6 +167,16 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("an empty key never erases a whole space", async () => {
+    const kb = await open(), space = "user:9", keys = async () => (await kb.list(olivia, { spaces: [space] })).map((e) => e.key);
+    await as(kb, olivia)(...["tea", "music", "light"].map((topic) => ({ op: "create", space, key: `${topic}.choice`, kind: "preference", title: topic, data: { topic, value: "some" } }) as Op));
+    for (const key of ["", "  ", null]) await fails("INVALID", kb.forget(olivia, space, key as string));
+    assert.equal((await keys()).length, 3);
+    await kb.forget(olivia, space, "tea.choice"); assert.deepEqual(await keys(), ["light.choice", "music.choice"]);
+    await kb.forget(olivia, space); assert.deepEqual(await keys(), []);
+    await kb.close();
+  });
+
   test("lists, notes and scores show only what the caller may read", async () => {
     const kb = await open(), put = as(kb, olivia);
     await put({ op: "create", key: "ship.abroad", kind: "qa", title: "Abroad", audience: "public", data: { question: "Do you ship abroad?", answer: "Yes", notes: "margin is thin" } } as Op, fact("secret.launch", 1, { audience: "restricted", valid: { from: later } }));

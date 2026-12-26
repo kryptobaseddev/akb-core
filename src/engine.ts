@@ -1028,10 +1028,12 @@ export class Akb<K extends KindMap = CoreKinds> {
     return this.#event(c, actor, "changeset.undone", id, { reason, entries: [...touched], states: await this.#states(c, [...touched]) });
   }
 
-  /** Permanently erase a person's memory. Works only in erasable spaces, and leaves proof that it happened. */
+  /** Permanently erase a person's memory: one entry, or without a key the whole space. Works only in erasable spaces, and leaves proof that it happened. */
   async forget(actor: Actor, space: string, key?: string): Promise<number> {
     this.assertActor(actor);
     if (actor.kind === "agent") throw new AkbError("DENIED", "an agent cannot erase history; ask the host to");
+    // A key that came out empty is a mistake, and must not count as "everything".
+    if (key !== undefined && (typeof key !== "string" || !key.trim())) throw new AkbError("INVALID", "the key to erase is empty; name one, or leave it out to erase the whole space");
     const n = await this.#write(async (c) => {
       this.#allowed(actor, c.schema, space);
       if (!c.schema.spaces[c.schema.spaceType(space)]!.erasable) throw new AkbError("DENIED", `${space} keeps its history; retire entries instead`);
