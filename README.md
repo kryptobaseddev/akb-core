@@ -55,6 +55,8 @@ console.log(text);
 | [HTTP for a website](#show-public-knowledge-on-a-website) | `akbPublic(kb)`: public entries only, read only |
 | [Review screen](#let-people-review) | `npx akb review`, or `akbReview` and `<akb-review>` in your app |
 
+Start this CLI example in a fresh folder with AKB installed. The `init` command creates a project schema. If you already ran `app.ts` above, its `akb.db` uses the core schema and `init` will refuse to change it.
+
 ```bash
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 npx akb write '{"key": "shipping.cutoff", "value": "4 pm"}' --source "document:courier memo"
@@ -87,7 +89,11 @@ The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with 
 - This does not show that more jobs are done right. Two answers of Haiku on 0.9.0 counted as right left a flawed text in the store.
 - One result passes a factor of 100: when Sonnet was asked what changed, tool answers took 144 tokens instead of 25,812, since 0.8.0 has no tool for that.
 
-`npm run bench:agents` runs the jobs again. It needs the `claude` command, signed in, and spends that account's usage.
+`npm run bench:agents -- --preview` checks the evidence for seven direct lookups locally. It compares the length in characters of the default `ask` result with a budget of 200 estimated tokens. A match means the prompt contains the expected evidence or reports the gap. It says nothing about how a model will answer.
+
+`npm run bench:agents` runs all 18 jobs with a signed-in `claude` command and spends that account's usage. To compare a released install with prompt-first lookups, run `npm run bench:agents -- --old path/to/node_modules/@cleocode/akb-core --prompt`. For those seven questions the host calls `ask` as the desk agent and sends the result with the question, with no tools. The other 11 jobs keep the four tools. The benchmark chooses the route from the job labels, so it does not measure the cost or accuracy of classifying requests.
+
+Compare fresh runs on both sides. The checks now catch an untouched store, a duplicated unit, a lost fact reference, a title stored as a cutoff and a wrong source on the loyalty edit. The report counts input including cache reads and writes, plus output, separately for direct lookups, all read jobs and all jobs.
 
 ### Finding what was written in other words
 
@@ -258,7 +264,11 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
 | `akb_write` | Recording or fixing knowledge, and private notes |
 | `akb_more` | Catching up on changes, reports, what needs attention, taking a change back, kinds |
 
-They answer in plain text, because every word costs the model context. The thirteen older tools, which answer in JSON, are there for code that reads them or prompts that name them: pass `{ tools: "full" }` to `akbTools`, `akbMcpServer` or `akbHttp`, or run `akb mcp --tools full`. They were the default up to 0.8.
+They answer in plain text, because every word costs the model context. The thirteen older tools answer in JSON and were the default up to 0.8. To use them, pass `{ tools: "full" }` to `akbTools`, `akbMcpServer` or `akbHttp`. On the command line, specify the agent and the audience it may read.
+
+```bash
+npx akb mcp --actor agent --as support-chat --audience internal --tools full
+```
 
 ### Let people review
 

@@ -673,6 +673,55 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`writing on ${name}
     await assert.rejects(a.remember({ topic: "the C", value: "x" }).then(() => a.write({ data: { topic: "C the", value: "y" } })), code("COMPETING"));
     await kb.close();
   });
+  test("contending batches keep one source, every independent edit and no part of a rejected write", async () => {
+    const { kb, value } = await setup(fact("returns.window", 30, "days"),
+      guide("staff.reserve", "Secret allowance for returns: 30 days.", {}, { audience: "restricted" }),
+      answer("returns.when", "When can I return it?", "Within {{returns.window}}."));
+    try {
+      const reader = kb.as(bot("desk")), initial = await reader.ask("returns window");
+      assert.ok(initial.citations.includes("returns.window@1"));
+      const drafts = "boots jackets socks pants tents bags poles ropes gloves maps vests shoes".split(" ").map((item, i) => ({
+        actor: bot(`desk${i}`), days: 40 + i, key: `receipt.${item}`,
+        options: { source: `document:letter-${i}`, idempotency_key: `batch-${i}` },
+      }));
+      const send = (d: typeof drafts[number]) => kb.as(d.actor).write([
+        { key: d.key, value: d.days }, { key: "returns.window@1", value: d.days },
+      ], d.options);
+      const results = await Promise.allSettled(drafts.map(send));
+      assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+      const winner = drafts[results.findIndex(r => r.status === "fulfilled")]!;
+      const known = await kb.head();
+      for (const [i, r] of results.entries()) {
+        assert.equal(await value(drafts[i]!.key), r.status === "fulfilled" ? winner.days : undefined);
+        if (r.status === "rejected") {
+          assert.ok(r.reason instanceof AkbError);
+          assert.ok(["STALE_BASE", "CONFLICT"].includes(r.reason.code), r.reason.message);
+        }
+      }
+      assert.equal(await value("returns.window"), winner.days);
+      assert.equal((await send(winner)).result?.repeated, true);
+      assert.equal(await kb.head(), known);
+      assert.equal((await kb.check(bot("desk"), { citations: initial.citations, reference: "draft" })).ok, false);
+      // A concurrent commit can overtake the plan. Only retry the independent additions.
+      await Promise.all(drafts.map(async d => {
+        for (let attempt = 1; ; attempt++) {
+          try { return await kb.as(d.actor).write({ key: "returns.when", asked_as: [`request ${d.key}`] }, memo); }
+          catch (e) { if (!(e instanceof AkbError && e.code === "STALE_BASE") || attempt >= drafts.length) throw e; }
+        }
+      }));
+      const answerNow = await kb.get(owner, "returns.when");
+      assert.deepEqual([...answerNow!.data.phrasings as string[]].sort(), drafts.map(d => `request ${d.key}`).sort());
+      assert.equal(answerNow!.data.answer, `Within ${winner.days} days.`);
+      await reader.write({ key: "returns.window@2", value: 60 }, { source: "document:correction" });
+      const then = await reader.read(["returns.window"], { why: true, known });
+      assert.ok(then.includes(`from ${winner.options.source};`), then);
+      assert.doesNotMatch(then, /correction/);
+      assert.match(await reader.read(["returns.window"], { why: true }), /from document:correction;/);
+      assert.doesNotMatch(JSON.stringify([initial, then, ...results.map(r => r.status === "fulfilled" ? r.value.text : r.reason.message), await reader.ask("returns window")]), /staff\.reserve|Secret allowance/);
+      assert.deepEqual(await kb.verifyIntegrity(), []);
+    } finally { await kb.close(); }
+  });
+
   test("a past version names its own source, date and reports", async () => {
     let t = 0;
     const kb = await Akb.open(await open(), { clock: () => new Date(t += 1000) }), on = (day: string) => { t = Date.parse(`${day}T08:00:00Z`); };
