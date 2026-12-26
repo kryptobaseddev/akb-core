@@ -96,7 +96,11 @@ export class Schema {
   names: { dates: boolean; allow: string[] };
   #includes = new Map<string, Set<string>>();
 
-  constructor(input: SchemaFile = CORE) {
+  /** Set when a store holds a schema that lets a core audience read more than the core does. That part is not followed; this says what to correct. */
+  narrowed?: string;
+
+  /** `held` is for a schema a store already has: what would be refused in a new one is left out instead. */
+  constructor(input: SchemaFile = CORE, held = false) {
     const checked = SchemaFile.safeParse(input);
     if (!checked.success) throw new AkbError("INVALID_SCHEMA", z.prettifyError(checked.error));
     this.source = JSON.parse(JSON.stringify(input)) as SchemaFile;
@@ -122,11 +126,19 @@ export class Schema {
     if (!audiences.public) bad("an audience named public is required");
     if (!this.spaces.main) bad("a space named main is required");
 
-    const close = (name: string, seen = new Set<string>()): Set<string> => {
-      if (!audiences[name]) bad(`unknown audience ${name}`);
-      if (!seen.has(name)) { seen.add(name); for (const i of audiences[name]!.includes ?? []) close(i, seen); }
+    const close = (name: string, seen = new Set<string>(), all = audiences): Set<string> => {
+      if (!all[name]) bad(`unknown audience ${name}`);
+      if (!seen.has(name)) { seen.add(name); for (const i of all[name]!.includes ?? []) close(i, seen, all); }
       return seen;
     };
+    // A core audience may read new ones, but no more of the core's than the core gives it, not even through a new one.
+    const given = plain(base.audiences), wide = Object.keys(given).flatMap((a) => { const may = close(a, new Set(), given); return (audiences[a]!.includes ?? []).map((by) => ({ a, by, more: [...close(by)].filter((x) => given[x] && !may.has(x)) })).filter((w) => w.more.length); });
+    if (wide.length) {
+      const say = wide.map(({ a, by, more }) => `audience ${a}: an extension cannot let it read ${more.join(" or ")}; take ${by} out of audiences.${a}.includes, and for those who may read that, define a new audience that includes ${more.join(" and ")}`).join(". ");
+      if (!held) bad(say);
+      this.narrowed = say;
+      for (const { a, by } of wide) audiences[a] = { ...audiences[a], includes: audiences[a]!.includes!.filter((i) => i !== by) };
+    }
     for (const a of Object.keys(audiences)) this.#includes.set(a, close(a));
 
     // A schema marks a trigger field; what goes in it is the same everywhere.

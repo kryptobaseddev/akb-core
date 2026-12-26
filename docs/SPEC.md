@@ -195,7 +195,7 @@ Projects that prefer YAML run `akb types` to generate the same TypeScript types.
 
 ### How a schema grows safely
 
-- An extension can add kinds, fields, spaces and audiences. It cannot change a core field’s type or who may read it.
+- An extension can add kinds, fields, spaces and audiences. It cannot change a core field’s type or who may read it. A core audience may include new audiences, but never another core audience the core does not already give it, directly or through a new one: to let some readers see more, define a new audience for them. A store whose schema was adopted before this rule and breaks it still opens, is read as the core allows, and warns what to correct.
 - The active schema is stored in the database. If the code expects a different one, startup stops instead of guessing.
 - A new schema is checked against everything in force. If any entry would stop being valid, repeat another, or expose a fact it embeds, it is refused with the list.
 - To add a required field: add it as optional, fill it in, then make it required.

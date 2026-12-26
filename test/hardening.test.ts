@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import Database from "better-sqlite3";
 import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
+import type { Driver } from "../src/driver.ts";
+import { canonical, sha256 } from "../src/util.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 
 const all = ["main", "user:*", "agent:*", "project:*", "market:*"];
@@ -18,6 +20,14 @@ const refusal = async (p: Promise<unknown>): Promise<AkbError> => { try { await 
 const fails = async (code: string, p: Promise<unknown>) => { const e = await refusal(p); assert.equal(e.code, code, e.message); return e; };
 const value = async (kb: Akb<any>, who: Actor, key: string, opts = {}) => (await kb.get(who, key, opts))?.data.value;
 const later = "2099-06-01", end = "2099-07-01";
+/** What a version that did not check audiences wrote when it adopted a schema. */
+const adoptedThen = (driver: Driver, file: SchemaFile, ...more: string[]) => driver.write(async (db) => {
+  const [last] = await db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1"), [s] = await db.all("SELECT seq, body FROM akb_schema ORDER BY seq DESC LIMIT 1"), { digest, source } = new Schema(file, true), body = JSON.stringify(source);
+  const seq = last!.seq + 1, prev = last!.hash, at = "2026-12-01T10:30:00.000Z", details = canonical({ digest, name: source.name, version: source.version, rules: sha256(body), replaced: sha256(s!.body) });
+  await db.all("INSERT INTO akb_schema (seq, digest, body, at) VALUES (?,?,?,?)", [s!.seq + 1, digest, body, at]);
+  await db.all("INSERT INTO akb_event (seq, at, actor_id, actor_kind, action, object_id, details, prev_hash, hash) VALUES (?,?,'olivia','human','schema.changed',NULL,?,?,?)", [seq, at, details, prev, sha256(prev + canonical({ seq, at, actor: "olivia", kind: "human", action: "schema.changed", object: null, details }))]);
+  for (const q of more) await db.all(q);
+});
 
 for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   const open = async (schema?: SchemaFile, clock?: () => Date) => Akb.open<any>(await make(), { ...(schema ? { schema } : {}), ...(clock ? { clock } : {}) });
@@ -452,6 +462,56 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     for (const [s, about] of [[lay("1.1.0", true), /deal\.cost/], [lay("1.1.0", false, false), /pr\.code/]] as const) assert.match(JSON.stringify((await fails("INVALID_SCHEMA", kb.setSchema(olivia, s))).detail), about);
     await kb.setSchema(olivia, lay("1.2.0", false)); await as(kb, olivia)(change("m.a", 1, { title: "mm" }));
     await kb.close();
+  });
+
+  test("an extension cannot let a core audience read more of the core, by any way in", async () => {
+    const kb = await open(); await as(kb, olivia)(fact("a.one", 1));
+    const e = await fails("INVALID_SCHEMA", kb.setSchema(olivia, project({ audiences: { public: { includes: ["internal"] } } }))); assert.match(e.message, /take internal out of audiences\.public\.includes.*define a new audience/);
+    const chain = project({ audiences: { public: { includes: ["guest"] }, guest: { includes: ["partner"] }, partner: { includes: ["restricted"] } } });
+    await fails("INVALID_SCHEMA", kb.setSchema(olivia, chain)); await fails("INVALID_SCHEMA", open(chain));
+    assert.equal(await kb.get(visitor, "a.one"), null);
+    // New audiences are free to read what they like, and core ones may read those.
+    await kb.setSchema(olivia, project({ audiences: { partner: { includes: ["internal"] }, guest: {}, public: { includes: ["guest"] }, restricted: { includes: ["internal", "partner"] } } }));
+    assert.equal(await value(kb, { ...visitor, audience: "partner" }, "a.one"), 1); assert.equal(await kb.get(visitor, "a.one"), null);
+    await kb.close();
+  });
+
+  test("a store that already has such a schema opens, is read as the core allows, and is corrected with this version", async () => {
+    // Public reads internal through a new audience, and a public page embeds an internal fact.
+    const chain = { audiences: { public: { includes: ["guest"] }, guest: { includes: ["internal"] } } }, fixed = (more: object = {}) => project({ version: "1.0.1", audiences: { public: { includes: ["guest"] }, guest: {} }, ...more });
+    const old = async (more = {}) => {
+      const driver = await make(), kb = await Akb.open<any>(driver, { schema: project() });
+      await as(kb, olivia)(fact("a.one", 1), fact("a.pub", 1)); await as(kb, olivia)(change("a.pub", 1, { audience: "public", data: { value: 2 } }), { op: "create", kind: "article", key: "a.page", title: "Page", audience: "public", data: { body: "It is {{a.pub}}." } } as Op);
+      await adoptedThen(driver, project({ ...chain, ...more }), "UPDATE akb_publication SET retired_seq=3 WHERE retired_seq IS NULL AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')", "INSERT INTO akb_publication (id, entry_id, revision_id, layer, valid_from, valid_to, published_seq) SELECT 'x', entry_id, id, layer, valid_from, valid_to, 3 FROM akb_revision WHERE rev=1 AND entry_id=(SELECT id FROM akb_entry WHERE key='a.pub')");
+      return { driver, kb };
+    };
+    const narrow = async (kb: Akb<any>, page = "It is [unavailable: a.pub].") => { assert.equal((await kb.get(visitor, "a.page"))!.data.body, page); assert.deepEqual((await kb.list(visitor)).map((e) => e.key), ["a.page"]); assert.equal(await kb.get(visitor, "a.one"), null); assert.deepEqual(await kb.search(visitor, "a one"), []); assert.deepEqual(await kb.history(visitor, "a.one"), []); };
+    // Every way of opening it, by the program that wrote it too.
+    const a = await old(), plain = await Akb.open<any>(a.driver), same = await Akb.open<any>(a.driver, { schema: project(chain) });
+    for (const kb of [a.kb, plain, same]) await narrow(kb);
+    assert.match(plain.schema.narrowed!, /take guest out of audiences\.public\.includes/);
+    await fails("INVALID_SCHEMA", Akb.open(a.driver, { schema: project({ ...chain, version: "1.0.2" }), migrate: true }));
+    // The corrected schema waits until no page shows its readers what they may not see, and says which does.
+    const e = await fails("INVALID_SCHEMA", Akb.open(a.driver, { schema: fixed(), migrate: true })); assert.match(JSON.stringify(e.detail), /a\.page/);
+    await as(plain, olivia)(change("a.page", 1, { data: { body: "Ask us." } }));
+    const right = await Akb.open<any>(a.driver, { schema: fixed(), migrate: true }); assert.equal(right.schema.narrowed, undefined);
+    for (const kb of [right, plain]) { await narrow(kb, "Ask us."); assert.equal(kb.schema.source.version, "1.0.1"); }
+    // With stricter approval the correction waits for its reviewers, who need no file. Nothing is read wider meanwhile.
+    const team = { approval: "team" }, b = await old(team), kb = await Akb.open<any>(b.driver);
+    await as(kb, olivia)(change("a.page", 1, { data: { body: "Ask us." } }));
+    await fails("SCHEMA_DRIFT", Akb.open(b.driver, { schema: fixed(team), migrate: true }));
+    const [p] = await kb.pending(olivia); for (const who of [olivia, omar]) { await narrow(kb, "Ask us."); await kb.review(who, p!.id, "approve"); }
+    const done = await Akb.open<any>(b.driver, { schema: fixed(team) }); await narrow(done, "Ask us.");
+    await a.driver.close(); await b.driver.close();
+  });
+
+  test("a dump with such a schema restores, reads as the core allows, and is corrected the same way", async () => {
+    const d = await make(), was = await Akb.open<any>(d, { schema: project() }); await as(was, olivia)(fact("a.one", 1)); await adoptedThen(d, project({ audiences: { public: { includes: ["internal"] } } }));
+    const kb = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await was.dump())));
+    assert.equal(await kb.get(visitor, "a.one"), null); assert.equal(await value(kb, bot, "a.one"), 1);
+    assert.equal((await kb.setSchema(olivia, project({ version: "1.0.1" }))).status, "published");
+    assert.equal(kb.schema.narrowed, undefined); assert.equal(await kb.get(visitor, "a.one"), null); assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close(); await was.close();
   });
 
   test("the worklist misses nothing, whatever the date, and stays right after every change", async () => {

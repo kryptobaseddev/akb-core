@@ -151,7 +151,8 @@ export class Akb<K extends KindMap = CoreKinds> {
       if (lacks.length) throw new AkbError("STORE_FORMAT", `this store says it has format ${format} but was made by a build that was never released: it lacks ${lacks.slice(0, 5).join(", ")}; write it out with akb dump from that build, then akb restore here`, { format, lacks });
       kb.#schema = await driver.read((db) => kb.#loadSchema(db));
       if (opts.schema) {
-        const want = new Schema(opts.schema);
+        // Adopting it is refused below if it gives too much away. A store that has it already still opens.
+        const want = new Schema(opts.schema, true);
         if (want.digest !== kb.#schema.digest) {
           if (!opts.migrate) throw new AkbError("SCHEMA_DRIFT", `the database uses ${kb.#schema.source.name}@${kb.#schema.source.version}, the code expects ${want.source.name}@${want.source.version}`);
           const r = await kb.setSchema({ id: "akb-migrate", kind: "system", audience: kb.#schema.audiences()[0]! }, opts.schema, { reason: `Adopt ${want.source.name} ${want.source.version}` });
@@ -183,7 +184,9 @@ export class Akb<K extends KindMap = CoreKinds> {
     const [r] = await db.all("SELECT seq, digest FROM akb_schema ORDER BY seq DESC LIMIT 1");
     if (this.#held?.stored === r!.digest) return this.#held!.schema;
     // A store without a schema of its own follows the core, as one that extends it does.
-    const schema = PAST_CORES.has(r!.digest) ? new Schema() : new Schema(JSON.parse((await db.all("SELECT body FROM akb_schema WHERE seq=?", [r!.seq]))[0]!.body));
+    const schema = PAST_CORES.has(r!.digest) ? new Schema() : new Schema(JSON.parse((await db.all("SELECT body FROM akb_schema WHERE seq=?", [r!.seq]))[0]!.body), true);
+    // It stays open and is read as the core allows, so that it can be corrected here.
+    if (schema.narrowed) process.emitWarning(`the schema in this store, ${schema.source.name}@${schema.source.version}, gives too much away, and that part is not followed. ${schema.narrowed}. Correct this in the project's schema file, or in the set that brings it, and adopt it with setSchema, migrate: true or akb schema apply`, "AkbWarning");
     this.#held = { stored: r!.digest, schema };
     return schema;
   }
