@@ -822,7 +822,7 @@ export class Akb<K extends object = CoreKinds> {
   /** @internal Shared with package import. */
   async _submit(actor: Actor, sub: Proposed, options: InternalOptions): Promise<SubmitResult> { return must((await this._submitAll(actor, [sub], options))[0], "a result"); }
   /** @internal Several change sets at once. If one is refused, none is filed. */
-  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[]): Promise<SubmitResult[]> {
+  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
     this.assertActor(actor);
     const wrong: AkbError[] = [];
     const all = subs.map(({ sent, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent }));
@@ -831,6 +831,11 @@ export class Akb<K extends object = CoreKinds> {
       for (const e of evidence) if (this.#opts.checkEvidence && !(await this.#opts.checkEvidence(e, actor))) wrong.push(new AkbError("EVIDENCE_REQUIRED", `evidence ${e.type}:${e.ref} could not be confirmed`));
     }
     return this.#write(async (c) => {
+      // A plan can depend on entries outside the batch. Check its snapshot under the writer lock.
+      if (expected !== undefined) {
+        const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+        if (head?.seq !== expected?.seq || head?.hash !== expected?.hash) throw new AkbError("CONFLICT", "the store changed since planning");
+      }
       c.lives = new Map<string, Promise<Live[]>>(); c.wrong = [...wrong]; c.without = new Set(trial);
       const out: SubmitResult[] = [];
       for (const { said, sent } of all) {
@@ -2156,6 +2161,14 @@ export class Akb<K extends object = CoreKinds> {
   async #packed(c: Ctx, name: string): Promise<string> {
     await insert(c.db, "akb_package_item", { package: name, item: SALT_ITEM, hash: salt() });
     return packageRow(must((await c.db.all("SELECT * FROM akb_package WHERE name=?", [name]))[0], "a package"), await c.db.all("SELECT * FROM akb_package_item WHERE package=?", [name]));
+  }
+  /** @internal Compare with visible publications so a partial history cannot be mistaken for a complete one. */
+  async _reconcileRange(since: number) {
+    return this.#read(async ({ db }) => {
+      const events = await db.all("SELECT action FROM akb_event WHERE seq>? AND action IN ('changeset.published','space.erased','changeset.undone')", [since]);
+      if (events.some(e => e.action !== "changeset.published")) throw new AkbError("CONFLICT", "review undo or erasure before importing changes");
+      return events.length;
+    });
   }
   /** Where this store stands: its last event. Keep it somewhere else, and `compare` can tell later whether a file is the same store, moved on. Null when nothing has happened yet. */
   async checkpoint(): Promise<Checkpoint | null> {
