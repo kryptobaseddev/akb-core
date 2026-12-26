@@ -920,8 +920,8 @@ export class Akb<K extends object = CoreKinds> {
         if (!old) { if (!out.length) return null; out.push(null); continue; }
         // Of what was erased nothing is left to compare.
         if (!erased && !sameSending(old, sent)) throw reused(old.id);
-        const ops = parsed(old.ops).filter((o) => o.op !== "schema");
-        out.push({ result: await this.#receipt(c, old, ops), undone: old.undone_seq !== null, erased, ops });
+        const ops = erased || await this.#sees(c, actor, old) ? parsed(old.ops).filter((o) => o.op !== "schema") : [];
+        out.push({ result: ops.length ? await this.#receipt(c, old, ops) : again(old), undone: old.undone_seq !== null, erased, ops });
       }
       return out;
     });

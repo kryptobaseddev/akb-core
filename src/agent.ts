@@ -357,7 +357,7 @@ export class AkbAgent<K extends object> {
     const over = ({ result, undone, erased }: Sent) => `Sent before and ${erased ? "erased since" : undone ? "undone since" : `${result.status} then`}`;
     if (main) {
       const { result, ops } = main, seq = result.seq;
-      if (main.erased) said.push(`${over(main)}. Nothing was done now.`);
+      if (main.erased || !ops.length) said.push(`${over(main)}. Nothing was done now.`);
       else if (result.status === "pending") said.push(waiting(result, ops));
       else if (seq === null || main.undone) said.push(`${over(main)}: ${namesOf(ops)}. Nothing was done now.`);
       else {
@@ -382,7 +382,11 @@ export class AkbAgent<K extends object> {
         if (since.size) said.push(`Changed since: ${[...since].join(", ")}.`);
       }
     }
-    for (const n of shared ? all.slice(1) : all) if (n) { const space = n.ops[0]?.space ?? MAIN; said.push(n.erased || n.undone || !["published", "pending"].includes(n.result.status) ? `${over(n)}: your note in ${space}.` : noted(n.result, space)); }
+    for (const n of shared ? all.slice(1) : all) if (n) {
+      if (!n.ops.length) { said.push(`${over(n)}. Nothing was done now.`); continue; }
+      const space = n.ops[0]?.space ?? MAIN;
+      said.push(n.erased || n.undone || !["published", "pending"].includes(n.result.status) ? `${over(n)}: your note in ${space}.` : noted(n.result, space));
+    }
     return { text: said.join("\n"), result: main?.result ?? null };
   }
   async #record(given: Write[], notes: Note[], sends: Sending[], evidence: Evidence[], opts: { why?: string; run?: string }, wrong: AkbError[]): Promise<{ text: string; result: SubmitResult | null }> {

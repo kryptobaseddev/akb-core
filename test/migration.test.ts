@@ -48,6 +48,22 @@ for (const [name, make] of Object.entries(DRIVERS)) test(`${name} imports source
   } finally { await kb.close(); }
 });
 
+for (const [name, make] of Object.entries(DRIVERS)) test(name + " hides import citations after access changes", async t => {
+  const kb = await Akb.open(await make()), author = { ...owner, audience: "internal" };
+  t.after(() => kb.close());
+  const send = (apply?: string) => importRecords(kb, author, "first", [first], { apply });
+  const { digest } = await send();
+  assert.deepEqual((await send(digest)).results?.[0]?.citations, ["returns.period@1"]);
+  await kb.submit(owner, { reason: "limit access", ops: [{ op: "update", key: first.entry.key, base: 1, set: { audience: "restricted" } }] });
+  assert.equal(await kb.get(author, first.entry.key), null);
+  const head = await kb.head();
+  for (const retry of [await send(), await send(digest)]) {
+    assert.equal(retry.results?.[0]?.repeated, true);
+    assert.deepEqual(retry.results?.[0]?.citations, []);
+  }
+  assert.equal(await kb.head(), head);
+});
+
 test("invalid, stale and conflicting imports never partially apply", async () => {
   const kb = await Akb.open(await DRIVERS.sqlite!());
   try {
