@@ -121,7 +121,7 @@ export class AkbAgent<K extends object> {
   signal(s: Parameters<Akb<K>["signal"]>[1]) { return this.kb.signal(this.actor, s); }
   worklist() { return this.kb.worklist(this.actor); }
   /** Prompt-ready knowledge for a question, for what the caller is doing, or both. */
-  context(query?: string, opts?: { also?: string[]; budget?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
+  context(query?: string, opts?: { also?: string[]; budget?: number; maxBytes?: number; at?: string; spaces?: string[]; situation?: Situation }) { return this.kb.context(this.actor, { ...opts, query }); }
 
   // ---------------------------------------------------------------- in few words
   /**

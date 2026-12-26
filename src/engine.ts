@@ -566,23 +566,28 @@ export class Akb<K extends object = CoreKinds> {
     }
   }
 
-  /** A prompt-ready block: pinned entries first, then search hits, inside a token budget. */
-  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; /** Did not fit the budget. */ left_out: string[]; /** Weaker matches were not looked at. */ more?: true }> {
-    const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit: BRIEF.contextMatches + 1, situation: opts.situation }) : [], more = hits.splice(BRIEF.contextMatches).length > 0;
+  /** Pinned entries first, then ranked hits. maxBytes bounds UTF-8 text including separators. Omission metadata is separate. */
+  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; maxBytes?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[]; omitted_count?: number; omitted_pinned?: string[]; /** Weaker matches were not looked at. */ more?: true }> {
+    const { maxBytes } = opts, bounded = maxBytes !== undefined;
+    if (bounded && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) throw new AkbError("INVALID", "maxBytes must be a nonnegative integer");
+    const limit = bounded ? PAGE.search.most : BRIEF.contextMatches + 1;
+    const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit, situation: opts.situation }) : [];
+    const more = bounded ? hits.length === limit : hits.splice(BRIEF.contextMatches).length > 0;
     const { v, at, now } = await this.#moment(opts.at), spaces = this.#lookIn(actor, v.schema, opts.spaces);
     const pinned = v.pinnedKeys(spaces, at);
-    let left = opts.budget ?? BRIEF.context;
-    const parts: string[] = [], citations = new Set<string>(), leftOut: string[] = [];
+    let left = opts.budget ?? (bounded ? Infinity : BRIEF.context), remaining = maxBytes ?? Infinity;
+    const parts: string[] = [], citations = new Set<string>(), leftOut: string[] = [], omittedPinned: string[] = [];
     for (const key of new Set([...pinned, ...hits.map((h) => h.key)])) {
       const found = v.seen(actor, spaces, key, at, now);
       if (!found) continue;
       const e = v.present(actor, found, key, { at, now });
       const text = `[${e.citation}] (${e.kind}, ${[e.trust === "human" ? "human-checked" : "agent-written", ...e.marks ?? []].join(", ")}) ${tame(e.title)}\n${JSON.stringify(v.content(e.kind, e.data))}`;
-      const price = cost(text);
-      if (price > left) { leftOut.push(e.citation); continue; }
-      left -= price; parts.push(text); e.citations.forEach((x) => citations.add(x));
+      const price = cost(text), bytes = bounded ? Buffer.byteLength(text) + (parts.length ? 2 : 0) : 0;
+      if (price > left || bytes > remaining) { leftOut.push(e.citation); if (e.pinned) omittedPinned.push(e.citation); continue; }
+      left -= price; remaining -= bytes; parts.push(text); e.citations.forEach((x) => citations.add(x));
     }
-    return { text: parts.join("\n\n"), citations: [...citations], head: v.head, expires_at: v.nextEdge(actor, spaces, now), left_out: leftOut, ...(more ? { more } : {}) };
+    return { text: parts.join("\n\n"), citations: [...citations], head: v.head, expires_at: v.nextEdge(actor, spaces, now), left_out: leftOut,
+      ...(bounded ? { omitted_count: leftOut.length, omitted_pinned: omittedPinned } : {}), ...(more ? { more } : {}) };
   }
 
   #parts: Passages | undefined;
@@ -2165,8 +2170,8 @@ export class Akb<K extends object = CoreKinds> {
   /** @internal Compare with visible publications so a partial history cannot be mistaken for a complete one. */
   async _reconcileRange(since: number) {
     return this.#read(async ({ db }) => {
-      const events = await db.all("SELECT action FROM akb_event WHERE seq>? AND action IN ('changeset.published','space.erased','changeset.undone')", [since]);
-      if (events.some(e => e.action !== "changeset.published")) throw new AkbError("CONFLICT", "review undo or erasure before importing changes");
+      const events = await db.all("SELECT action FROM akb_event WHERE seq>? AND action IN ('changeset.published','space.erased','changeset.undone','schema.changed')", [since]);
+      if (events.some(e => e.action !== "changeset.published")) throw new AkbError("CONFLICT", "review undo, erasure or schema changes before importing");
       return events.length;
     });
   }
