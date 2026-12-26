@@ -368,14 +368,16 @@ export class Snapshot extends View {
     for (const [rev, m] of fitting) add(this.#docs.get(rev)![0]!, (best ? Math.min(m.weight, 1) : m.weight) * unit * FITS);
     return [...score].map(([doc, s]) => ({ doc, score: s })).sort((a, b) => b.score - a.score);
   }
-  /** Existing entries of this kind that read like the same thing. */
-  lookalikes(space: string, kind: CompiledKind, claim: string, value: unknown): { entry: Held; rev: Rev; score: number }[] {
-    const id = this.#spaceIds.get(space);
+  /** Existing entries of this kind that read like the same thing to a caller with these audiences, closest first, each once. Versions that ended do not count. */
+  lookalikes(can: Set<string>, space: string, kind: CompiledKind, claim: string, value: unknown, now: string): { entry: Held; rev: Rev; score: number }[] {
+    const id = this.#spaceIds.get(space), seen = new Set<string>();
     if (id === undefined) return [];
     this.#name();
     return this.kernel.lookalikes(id, this.#kindIds.get(kind.name)!, claim, kind.inline && value !== undefined ? SAME_VALUE : ALIKE).flatMap((h) => {
-      const slot = this.#slots[h.doc]!, entry = this.byId.get(slot.entry)!, rev = entry.periods.find((p) => p.rev.id === slot.rev)!.rev;
-      return h.score >= ALIKE || (kind.inline && value !== undefined && rev.data.value === value) ? [{ entry, rev, score: h.score }] : [];
+      const slot = this.#slots[h.doc]!, entry = this.byId.get(slot.entry)!, rev = entry.periods.find((p) => p.rev.id === slot.rev && p.to > now)?.rev;
+      if (!rev || !can.has(rev.audience) || seen.has(entry.id) || !(h.score >= ALIKE || (kind.inline && value !== undefined && rev.data.value === value))) return [];
+      seen.add(entry.id);
+      return [{ entry, rev, score: h.score }];
     });
   }
   /** Pairs of existing entries that may compete, closest first, as far as the kernel compares: it stops at 100,000 close pairs. Not yet cut to a caller's list, so what a caller may not see can be left out first. */

@@ -63,7 +63,7 @@ export class Kernel {
   setVector(doc: number, v: Float32Array) { this.#call(OP.vector, new Request().num(doc).floats(v)); }
   search(query: string, scope: Scope, limit: number) { return this.#hits(this.#call(OP.search, new Request().num(limit).scope(scope).text(fold(query)))); }
   nearest(v: Float32Array, scope: Scope, limit: number, floor: number) { return this.#hits(this.#call(OP.nearest, new Request().num(limit).float(floor).scope(scope).floats(v))); }
-  /** Existing entries whose name says the same thing as `claim`. */
+  /** Existing entries whose name says the same thing as `claim`, closest first. All of them, so leave out what does not count before stopping at a few. */
   lookalikes(space: number, kind: number, claim: string, threshold: number) { return this.#hits(this.#call(OP.lookalikes, new Request().num(space).num(kind).float(threshold).text(fold(claim)))); }
   /** Pairs of names that say the same thing, among documents in force or scheduled. Each comes with a number above 0 for its entry, whose own versions are never paired. */
   competing(threshold: number, limit: number, standing: [doc: number, entry: number][]): [number, number, number][] {

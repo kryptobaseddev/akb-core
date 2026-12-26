@@ -418,7 +418,8 @@ impl Index {
         top(hits, limit)
     }
 
-    /// Entries of the same kind and space whose name covers the same ground as `text`.
+    /// Entries of the same kind and space whose name covers the same ground as `text`, closest first. All of them: the
+    /// caller knows which ones count, and can only stop at a few once the others are gone.
     pub fn lookalikes(&mut self, space: u32, kind: u32, text: &str, threshold: f32) -> Vec<Hit> {
         self.settle();
         // A question leaves nothing behind: words not seen before get numbers past the end of the list.
@@ -451,7 +452,7 @@ impl Index {
                 hits.push(Hit { doc, score });
             }
         }
-        top(hits, 5)
+        top(hits, usize::MAX)
     }
     fn claim(&self, doc: u32) -> Option<&Claim> {
         self.docs[doc as usize].as_ref().and_then(|d| d.claim.as_ref())
@@ -667,7 +668,7 @@ mod tests {
                     .map(|doc| Hit { doc, score: x.sameness(&terms, &x.docs[doc as usize].as_ref().unwrap().claim.as_ref().unwrap().terms, threshold) })
                     .filter(|h| h.score >= threshold)
                     .collect();
-                assert_eq!(x.lookalikes(0, 0, n, threshold), top(all, 5), "{n}");
+                assert_eq!(x.lookalikes(0, 0, n, threshold), top(all, usize::MAX), "{n}");
             }
         }
     }

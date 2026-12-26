@@ -504,11 +504,11 @@ export class Akb<K extends KindMap = CoreKinds> {
     for (const op of fresh) {
       const kind = c.schema.kind(op.kind), { space, data } = op;
       if (kind.expiresDays !== null) continue;
-      const claim = claimOf(kind, op.key, op.title, data), hits: Lookalike[] = [];
+      const claim = claimOf(kind, op.key, op.title, data), can = c.schema.readable(actor.audience), hits: Lookalike[] = [];
       // Entries it already read like are old news, listed in the worklist.
-      const known = new Set(op.was === undefined ? [] : snap.lookalikes(space, kind, op.was, undefined).map((x) => x.entry.id));
-      for (const { entry, rev, score } of snap.lookalikes(space, kind, claim, data.value)) {
-        if (settled.has(`${space}/${entry.key}`) || entry.id === op.self || known.has(entry.id) || entry.key === op.key || !c.schema.canRead(actor.audience, rev.audience)) continue;
+      const known = new Set(op.was === undefined ? [] : snap.lookalikes(can, space, kind, op.was, undefined, c.now).map((x) => x.entry.id));
+      for (const { entry, rev, score } of snap.lookalikes(can, space, kind, claim, data.value, c.now)) {
+        if (settled.has(`${space}/${entry.key}`) || entry.id === op.self || known.has(entry.id) || entry.key === op.key) continue;
         hits.push({ wrote: op.key, existing: cite(space, entry.key, rev.rev), title: rev.title, score: Math.round(score * 100) / 100 });
       }
       if (batch) {
@@ -519,7 +519,8 @@ export class Akb<K extends KindMap = CoreKinds> {
         earlier.push(op);
       }
       const declared = new Set((op.distinct_from ?? []).map((k) => k.replace(/@\d+$/, "").replace(/^.*\//, "")));
-      const undeclared = hits.filter((h) => c.schema.competing === "refuse" || !declared.has(h.existing.replace(/@\d+$/, "").replace(/^.*\//, "")));
+      // A few are enough to act on. They are counted last, so what is hidden, ended or declared different lets nothing by unseen.
+      const undeclared = hits.filter((h) => c.schema.competing === "refuse" || !declared.has(h.existing.replace(/@\d+$/, "").replace(/^.*\//, ""))).slice(0, 5);
       if (hits.length) out.push({ op: op as Row, hits, undeclared });
     }
     return out;

@@ -532,6 +532,24 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
+  test("a lookalike is found behind hidden, ended and declared ones", async () => {
+    let t = Date.parse("2026-10-16T17:00:00Z"); const kb = await open(undefined, () => new Date(t += 1000)), put = as(kb, olivia), add = as(kb, bot), orders = (w: string[]): string[] => w.length < 2 ? w : w.flatMap((x, i) => orders(w.toSpliced(i, 1)).map((rest) => `${x}.${rest}`));
+    const same = orders(["ups", "pickup", "cutoff", "time"]), some = (from: number, n: number, more: object = {}) => same.slice(from, from + n).map((k, i) => fact(k, from + i, { title: "UPS pickup cutoff time", ...more })), near = (more: object = {}) => some(23, 1, more)[0]!;
+    const clash = async (op: Op) => ((await fails("COMPETING", add(op))).detail as { existing: { existing: string }[] }).existing.map((x) => x.existing);
+    // Other entries make the words common enough for the weaker match to count.
+    await put(...some(0, 8, { audience: "restricted" }), fact("ups.pickup-cutoff", -1, { title: "UPS pickup cutoff" }), ...["b", "c", "d", "f", "g", "h", "j", "k"].flatMap((x) => ["m", "n", "p", "r", "s", "t"].map((y) => fact(`q${x}${y}x.size`, 0, { title: `q${x}${y}x` }))));
+    assert.deepEqual(await clash(near()), ["ups.pickup-cutoff@1"]);
+    // Entries that ended, and versions of one that has another name now.
+    await put(...some(8, 8)); await put(...same.slice(8, 16).map((key): Op => ({ op: "retire", key, base: 1 })));
+    await put(...some(16, 1)); for (let i = 1; i < 9; i++) await put(change(same[16]!, i, { data: { value: 100 + i } }));
+    assert.deepEqual(await clash(near()), [`${same[16]}@9`, "ups.pickup-cutoff@1"]);
+    // Naming the first few that a refusal shows does not let the others by.
+    await put(...some(17, 6)); const first = await clash(near()); assert.equal(first.length, 5);
+    const rest = await clash(near({ distinct_from: first })); assert.equal(rest.length, 3); assert.ok(!rest.some((x) => first.includes(x)));
+    assert.equal((await add(near({ distinct_from: [...first, ...rest] }))).status, "published");
+    await kb.close();
+  });
+
   test("pairs a caller may not see take nobody's place in the worklist", async () => {
     const kb = await open(), orders = (w: string[]): string[] => w.length < 2 ? w : w.flatMap((x, i) => orders(w.toSpliced(i, 1)).map((rest) => `${x}.${rest}`));
     await as(kb, olivia)(...orders(["merger", "price", "plan", "harbour"]).slice(0, 22).map((k) => fact(k, 1, { title: "Merger price plan", audience: "restricted" })), fact("ups.pickup-cutoff", 1, { title: "UPS pickup cutoff" }), fact("ups.cutoff-pickup-time", 1, { title: "UPS pickup cutoff time" }));
