@@ -20,6 +20,23 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what a reader is w
     return { kb, set, agent: kb.as(bot), wait: (ms: number) => { t += ms; } };
   };
 
+  test("an empty change list makes no claim about erased entries or schema changes", async () => {
+    const { kb, agent } = await setup(), space = "user:42", key = "reply.style";
+    try {
+      const reader = kb.as({ ...bot, spaces: [space] }), person = { ...owner, spaces: [space, "main"] };
+      await kb.submit(person, { reason: "set up", ops: [{ op: "create", space, key, kind: "preference", title: "Reply style", data: { topic: "Reply style", value: "short" } }] });
+      assert.match(await reader.read([key]), /short/);
+      const before = await kb.head();
+      await kb.forget(person, space, key);
+      const erased = await kb.head();
+      assert.ok(erased > before);
+      for (const a of [reader, agent]) assert.equal(await a.changes(before), `No entry changes or reports to show.\n#${erased}`);
+      const adopted = await kb.setSchema(person, { akb: "1.0", name: "shop", version: "1.0.0", extends: "akb-core" });
+      assert.equal(adopted.status, "published");
+      assert.equal(await agent.changes(erased), `No entry changes or reports to show.\n#${adopted.seq}`);
+    } finally { await kb.close(); }
+  });
+
   test("neither a warning nor what changed names what a reader may not know", async () => {
     const { kb, set } = await setup(fact("open.fee", 1, "kg"), fact("shut.fee", 2, "kg"), qa("fee.sum", "What is the fee?", "It is {{shut.fee}}."), fact("gone.fee", 7, "kg")), head = await kb.head(), away: Actor = { id: "away", kind: "agent", audience: "internal", spaces: ["market:eu"] };
     await kb.submit({ ...owner, spaces: ["market:eu", "main"] }, { reason: "x", ops: [{ ...qa("fee.eu", "What is the fee there?", "It is {{open.fee}}."), space: "market:eu" }] });
@@ -100,14 +117,14 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what a reader is w
     assert.deepEqual(await since(head), ["- a.one@1 no longer applies from 2027-01-01 (30 days)"]);
     const [c] = (await kb.changes(bot, { since: head })).changes; assert.deepEqual([c!.what, c!.before!.citation, c!.after, c!.from], ["scheduled", "a.one@1", null, "2027-01-01T00:00:00.000Z"]);
     let mid = await kb.head(); await kb.undo(owner, end.id, "it stays");
-    assert.deepEqual(await since(mid), ["a.one@1 stays after 2027-01-01: 30 days"]); assert.deepEqual(await since(head), ["Nothing changed."]);
+    assert.deepEqual(await since(mid), ["a.one@1 stays after 2027-01-01: 30 days"]); assert.deepEqual(await since(head), ["No entry changes or reports to show."]);
     // Every scheduled version, each beside the one before it.
     head = await kb.head();
     const plan = await set(upd("b.two", 1, { value: 6 }, { from: "2027-01-01", to: "2027-02-01" }), upd("b.two", 1, { value: 9 }, { from: "2027-02-01" }), upd("c.three", 1, { value: 8 }, HOLIDAY, true));
     assert.deepEqual(await since(head), ["b.two@2 [until 2027-02-01] from 2027-01-01: 5 kg → 6 kg", "b.two@3 from 2027-02-01: 6 kg → 9 kg", "~ c.three@2 [temporary, until 2026-12-24] 7 km → 8 km"]);
     // A plan that was dropped is news to whoever knew of it.
     mid = await kb.head(); await kb.undo(owner, plan.id, "no");
-    assert.equal((await since(mid))[0], "b.two@1 stays after 2027-01-01: 5 kg"); assert.deepEqual(await since(head), ["Nothing changed."]);
+    assert.equal((await since(mid))[0], "b.two@1 stays after 2027-01-01: 5 kg"); assert.deepEqual(await since(head), ["No entry changes or reports to show."]);
     await kb.close();
   });
 

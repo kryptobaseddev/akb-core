@@ -284,7 +284,7 @@ export class AkbAgent<K extends object> {
       const line = changed(c, this.kb.schema);
       if (c.because && (room -= cost(line)) < 0) unsaid.push(id); else lines.push(line);
     }
-    return [...lines, ...[...same].map(([what, l]) => `${what}: ${l.join(", ")}`), follow.length ? `Also changed: ${follow.join(", ")}` : "", unsaid.length ? `New text too, so read them: ${unsaid.join(", ")}` : "", ...r.reports.map(reported), !told ? "Nothing changed." : r.more ? `and ${r.total - told} more; limit ${r.total} shows all, or narrow it with a key` : "", `#${r.head}`].filter(Boolean).join("\n");
+    return [...lines, ...[...same].map(([what, l]) => `${what}: ${l.join(", ")}`), follow.length ? `Also changed: ${follow.join(", ")}` : "", unsaid.length ? `New text too, so read them: ${unsaid.join(", ")}` : "", ...r.reports.map(reported), !told ? "No entry changes or reports to show." : r.more ? `and ${r.total - told} more; limit ${r.total} shows all, or narrow it with a key` : "", `#${r.head}`].filter(Boolean).join("\n");
   }
   /** What needs attention, the caller's own waiting and overtaken changes included. */
   async todo(most: number = BRIEF.todo): Promise<string> {

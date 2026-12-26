@@ -62,7 +62,7 @@ async function history(seed: number, kb: Akb, clock: { now: number }) {
         const plan = later.some((c, i) => dates[i]! > is.at && c !== old.later[i]), closed = !!old.cited && shut.get(who)!.has(old.cited.replace(/@\d+$/, "")), differs = text !== old.text, why = () => `seed ${seed}, ${who.id}, ${name}, since ${by} ${since} (look ${step})\nwas ${old.text}\nis  ${text}\nsaid ${said}\n${log.join("\n")}`;
         compared++;
         if (closed) assert.ok(everything.changes.every((c) => c.before?.citation !== old.cited), `told of what is closed: ${why()}`);
-        else if (differs || plan) assert.doesNotMatch(said, /^Nothing changed/, `not told: ${why()}`);
+        else if (differs || plan) assert.doesNotMatch(said, /^No entry changes or reports to show/, `not told: ${why()}`);
         // What it says now is spelled out, and not only that something about it changed.
         if (differs && body !== null && body !== old.body) { assert.ok(said.includes(body), `new text left out: ${why()}`); if (text.includes(`${name}@`) && !text.includes("replaces")) assert.ok(listed.includes(body), `only named: ${why()}\nin ${listed}`); }
         // "Current" is said, and a check passed, only where whoever cites it then would read the same now.
