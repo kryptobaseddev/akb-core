@@ -1776,7 +1776,9 @@ export class Akb<K extends object = CoreKinds> {
           // What a package says comes from elsewhere may be absent, though not end too soon, and what the law has erased stays gone. The entry says so when it is read.
           if (!had && ((!l.length && g.needs?.includes(key)) || (await c.db.all("SELECT r.data FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<? AND (p.retired_seq IS NULL OR p.retired_seq>=?) AND p.valid_from<=? AND ?<p.valid_to ORDER BY p.layer DESC LIMIT 1", [id, g.seq, g.seq, t, t])).some((r) => needs(before, p.kind, parsed(r.data)).includes(key)))) continue;
           if (!see(p.space, p.audience)) { blocked = true; break; }
-          const on = had && g.naming.find((n) => n.user === id && n.key === key)?.on;
+          // Undo can touch both ends of a replacement in either order. Prefer the name the dependent actually used.
+          const affected = g.naming.filter(n => n.user === id && n.key === key);
+          const on = had && (affected.find(n => n.on.key === key) ?? affected.find(n => n.on.id === had.entry.id) ?? affected[0])?.on;
           if (on) { left.set(on, (left.get(on) ?? new Set()).add(cite(p.space, p.key, p.rev))); break; }
           // Whoever did not write the name here and may not look there does not learn it.
           const named = g.fresh.has(`${id} ${key}`) || (l.length > 0 && l.every((x) => x.open)) || c.schema.audiences().every((a) => see(MAIN, a));

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Akb, AkbError, Schema, bundleDigest, composeSchemas, exportBundle, importBundle, openAkb, type Actor, type Driver, type Op, type SchemaFile } from "../src/index.ts";
 import { akbReview } from "../src/review.ts";
+import { Snapshot } from "../src/view.ts";
 import { canonical, sha256 } from "../src/util.ts";
 import { DRIVERS } from "./drivers.ts";
 
@@ -130,7 +131,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.close();
   });
 
-  test("what something rests on cannot go away under it, whichever way", async () => {
+  test("what something rests on cannot go away under it, whichever way", async t => {
     const { kb, put } = await setup(), rests = (key: string, on: string[], more: object = {}) => ({ op: "create", kind: "article", key, title: key.replaceAll(".", " "), data: { body: "Text", depends_on: on }, ...more }) as Op;
     const end = (key: string, base = 1, more: object = {}) => put({ op: "retire", key, base, ...more } as Op), refused = async (p: Promise<unknown>, about: RegExp) => assert.match((await fails("BROKEN_REFERENCE", p)).message, about);
     // Under the name of what it replaced.
@@ -146,7 +147,16 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const free = await put({ op: "update", key: "d.guide", base: 1, set: { data: { depends_on: null } } }); await end("d.old");
     await refused(kb.undo(owner, free.id, "x"), /^d\.guide rests on d\.old, which has nothing now; bring that back first, or submit the earlier text without it$/);
     await put(fact("e.old", 30, { valid: { to: "2026-12-05" } })); const heir = await put({ ...fact("e.fresh", 31, { valid: { from: "2026-12-05" } }), op: "supersede", replaces: [{ key: "e.old", base: 1 }] } as Op);
-    await put(rests("e.guide", ["e.old"])); await refused(kb.undo(owner, heir.id, "x"), /^e\.guide@1 still rests on e\.old/);
+    await put(rests("e.guide", ["e.old"]));
+    // The UNION of entries touched by undo can return the successor or predecessor first.
+    const naming = Snapshot.prototype.naming;
+    for (const first of ["e.fresh", "e.old"]) {
+      const order = t.mock.method(Snapshot.prototype, "naming", function(this: Snapshot, ids: Set<string>) {
+        return naming.call(this, ids).sort((a, b) => Number(b.on.key === first) - Number(a.on.key === first));
+      });
+      await refused(kb.undo(owner, heir.id, "x"), /^e\.guide@1 still rests on e\.old/);
+      order.mock.restore();
+    }
     // An end date: resting on what ends sooner, and staying longer than it does.
     await put(fact("f.old", 30, { valid: { to: "2026-12-20" } }));
     await refused(put(rests("f.guide", ["f.old"])), /^f\.guide rests on f\.old, which has nothing from 2026-12-20T00:00:00\.000Z; end it by then, or rest it on something that stays$/);
