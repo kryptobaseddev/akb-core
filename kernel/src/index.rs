@@ -478,7 +478,8 @@ impl Index {
             .filter_map(|t| distance(w, &self.terms[t as usize].chars, limit).map(|d| (d, t)))
             .filter(|&(_, t)| self.visible(t, scope))
             .collect();
-        near.sort_unstable();
+        // Term ids depend on insertion order. Choose the same eight spellings on every copy.
+        near.sort_unstable_by(|&(a, i), &(b, j)| a.cmp(&b).then_with(|| self.terms[i as usize].chars.cmp(&self.terms[j as usize].chars)));
         let Some(&(closest, _)) = near.first() else { return Vec::new() };
         near.into_iter()
             .take_while(|&(d, _)| d == closest)

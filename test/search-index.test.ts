@@ -54,6 +54,37 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   assert.equal(await kb.head(), head);
 });
 
+for (const [name, make] of Object.entries(DRIVERS)) test(name + " keeps ties independent of index insertion order", async t => {
+  const kb = await Akb.open(await make());
+  t.after(() => kb.close());
+  const ops = [..."abcdefghijklmnopqrstuvwyz"].reverse().map(k => ({
+    op: "create" as const, key: "test." + k, kind: "fact", title: "parcel" + k + " express", data: { value: k },
+  }));
+  await kb.submit(owner, { reason: "rates", ops });
+  const index = await kb.searchIndex(desk);
+  assert.ok(index);
+  const load = t.mock.method(Kernel.prototype, "loadSearch");
+  for (const [query, limit] of [["parcelx", 10], ["express", 1]] as const) {
+    const live = await kb.search(desk, query, { limit });
+    assert.ok(live.length);
+    assert.deepEqual(await kb.search(desk, query, { index, limit }), live);
+  }
+  assert.equal(load.mock.callCount(), 2);
+});
+
+for (const [name, make] of Object.entries(DRIVERS)) test(name + " keeps formerly readable words out of a saved index", async t => {
+  let ms = Date.parse("2026-04-02T00:00:00Z");
+  const kb = await Akb.open(await make(), { clock: () => new Date(ms) });
+  t.after(() => kb.close());
+  const key = "west.price";
+  await kb.submit(owner, { reason: "rate", ops: [{ op: "create", key, kind: "fact", title: "Overnight", data: { value: 5 } }] });
+  ms += 1000;
+  await kb.submit(owner, { reason: "limit access", ops: [{ op: "update", key, base: 1, set: { audience: "restricted" } }] });
+  assert.deepEqual(await kb.history(desk, key), []);
+  assert.equal(await kb.searchIndex(desk), null);
+  assert.ok(await kb.searchIndex(owner));
+});
+
 for (const [name, make] of Object.entries(DRIVERS)) test(name + " puts a project before shared hits without counting another project", async t => {
   const kb = await Akb.open(await make()), local = "project:shop", other = "project:depot";
   t.after(() => kb.close());

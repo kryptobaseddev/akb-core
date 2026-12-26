@@ -39,6 +39,8 @@ export function saveIndex(v: View, actor: Actor, spaces: string[], now: string, 
     const revisions = new Set(e.periods.filter(p => p.to > floor || e.successor).map(p => p.rev));
     for (const r of revisions) {
       if (!can.has(r.audience)) continue;
+      // History closes with the current or final revision. Omitting its old words would change scores.
+      if (!can.has(live?.audience ?? e.last_audience)) return null;
       const heir = !live && e.successor ? v.heir(e, r.id, now, can) : undefined;
       first.set(r.id, keys.length);
       for (const d of docsOf(v, v.schema.kind(e.kind), e.key, r)) {

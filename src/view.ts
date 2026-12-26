@@ -501,7 +501,12 @@ export function docsOf(view: View, kind: CompiledKind, key: string, r: Rev): { a
 /** Resolve superseded matches before combining scores. Live and saved indexes must use the same cutoff. */
 export function rankMatches(look: (ask: number) => Hit[], shown: (doc: number) => { doc: number; by: number } | null, want: number, alone: boolean) {
   for (let ask = alone ? want : want * RANK.slack; ; ask *= RANK.wider) {
-    const hits = look(ask), own: typeof hits = [], passed = new Map<number, number>();
+    const hits = look(alone ? ask + 1 : ask), own: typeof hits = [], passed = new Map<number, number>();
+    if (alone) {
+      // Only the caller knows the keys that decide a tie. Never cut through one in document order.
+      if (hits.length > ask && hits.pop()!.score === hits[ask - 1]!.score) continue;
+      want = ask;
+    }
     let floor = hits.length < ask ? 0 : hits.at(-1)?.score ?? 0;
     for (const h of hits) {
       const to = shown(h.doc);
