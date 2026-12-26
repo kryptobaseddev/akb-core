@@ -29,9 +29,13 @@ test("one file reads the live WAL with the host's permissions and never creates 
     assert.ok(await reader.get(path, owner, "staff.rate"));
     assert.doesNotMatch(await reader.read(path, desk, "staff.rate@1"), /73|overtime/);
     assert.deepEqual(await reader.search(path, desk, "overtime"), []);
+    const index = await kb.searchIndex(desk);
+    assert.ok(index);
+    assert.deepEqual(await reader.search(path, desk, "overnight", index), await kb.search(desk, "overnight"));
     await kb.submit(owner, { reason: "new price", ops: [{ op: "update", key: "parcel.fee", base: 1, set: { data: { value: 12 } } }] });
     const before = await kb.checkpoint();
     assert.equal((await reader.get(path, desk, "parcel.fee"))?.rev, 2);
+    assert.equal((await reader.search(path, desk, "overnight", index))[0]?.citation, "parcel.fee@2");
     assert.equal(await reader.read(path, desk, "parcel.fee@1"), await kb.as(desk).read(["parcel.fee@1"]));
     assert.deepEqual(await reader.search(path, desk, "overnight"), await kb.search(desk, "overnight"));
     await assert.rejects(reader.get(path, { ...desk, id: "" }, "parcel.fee"), { code: "DENIED" });

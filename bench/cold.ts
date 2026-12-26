@@ -2,7 +2,7 @@
 // Each sample starts a new Node process. The filesystem cache stays warm.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,6 +15,7 @@ assert.ok(Number.isSafeInteger(samples) && samples > 0);
 const writer = lib.endsWith("/read.js") ? new URL("index.js", lib).href : lib;
 const { Akb, sqlite }: typeof import("../src/index.ts") = await import(writer);
 const owner: Actor = { id: "owner", kind: "human", roles: ["owner"], audience: "restricted" };
+const desk: Actor = { id: "desk", kind: "agent", audience: "internal" };
 const dir = mkdtempSync(join(tmpdir(), "akb-cold-")), db = join(dir, "store.db");
 
 // Plain JS avoids charging the host for compiling this benchmark's TypeScript.
@@ -49,9 +50,11 @@ const clock = `
 const probe = clock + `
   const startup = elapsed(), api = await import(lib), imported = elapsed();
   const kb = api.Akb ? await api.Akb.open(api.sqlite(db)) : null, opened = elapsed();
-  const actor = { id: "desk", kind: "agent", audience: "internal" };
-  const key = { get: "parcel.window", read: "parcel.window@1", search: "overnight" }[op];
-  const run = !kb ? () => api[op](db, actor, key)
+  const actor = ${JSON.stringify(desk)};
+  const key = { get: "parcel.window", read: "parcel.window@1", search: "overnight", indexed: "overnight" }[op];
+  const index = op === "indexed" ? JSON.parse(process.getBuiltinModule("node:fs").readFileSync(db + ".idx", "utf8")) : null;
+  const run = index ? () => kb ? kb.search(actor, key, { index }) : api.search(db, actor, key, index)
+    : !kb ? () => api[op](db, actor, key)
     : op === "read" ? () => kb.as(actor).read([key]) : () => kb[op](actor, key);
   const value = await run(), first = elapsed(), peakMiB = process.resourceUsage().maxRSS / 1024;
   if (!(op === "get" ? value?.data.value === 45 : op === "read" ? value.includes("Still current: parcel.window@1") :
@@ -72,6 +75,7 @@ const probe = clock + `
 
 try {
   const kb = await Akb.open(sqlite(db));
+  const opsToTime = ["get", "read", "search"];
   try {
     for (let start = 0; start < 20000; start += 1000) {
       const ops = Array.from({ length: 1000 }, (_, n): Op => {
@@ -82,10 +86,16 @@ try {
       assert.equal((await kb.submit(owner, { ops, reason: "sample" })).status, "published");
     }
     assert.equal((await kb.warm()).entries, 20000);
+    if (typeof kb.searchIndex === "function") {
+      const index = await kb.searchIndex(desk);
+      assert.ok(index);
+      writeFileSync(db + ".idx", JSON.stringify(index), { mode: 0o600 });
+      opsToTime.push("indexed");
+    }
   } finally { await kb.close(); }
   console.log(process.version, cpus()[0]?.model, samples, "fresh processes per operation, paired with empty Node and profiled separately. ms except peakMiB and modules");
   const rows: Record<string, { p50: number; p95: number }> = {};
-  for (const op of ["get", "read", "search"]) {
+  for (const op of opsToTime) {
     const run = (code: string): Record<string, number> => JSON.parse(execFileSync(process.execPath,
       ["--no-warnings", "--input-type=module", "-e", code, lib, db, op, String(process.hrtime.bigint())], { encoding: "utf8" }));
     // Alternate which process starts first. Summarize paired differences, not differences of percentiles.

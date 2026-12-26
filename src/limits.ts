@@ -110,6 +110,8 @@ export const BRIEF = {
   ask: 800, edit: 300, read: 1_500, context: 2_000,
   /** Matches `ask` looks at, how many it gives in full, and how close to the best one those must be. */
   matches: 8, full: 3, close: 0.5, contextMatches: 12,
+  /** Omitted citations per page, so the list stays small even for a broad query. */
+  omissions: 32,
   /** How much of one long text an answer quotes: from a match, from what it rests on, and when `read` looks for something. */
   passage: 160, basis: 40, find: 300,
   /** How a long text is cut into passages, in tokens, and how many of them one index holds before it starts again. */

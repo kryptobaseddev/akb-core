@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Akb, sqlite, type Actor, type Submission } from "../src/index.ts";
+import { Akb, AkbError, sqlite, type Actor, type Submission } from "../src/index.ts";
+import { BRIEF } from "../src/limits.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 
 const owner: Actor = { id: "editor", kind: "human", roles: ["owner"], audience: "restricted" };
@@ -30,31 +31,52 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       assert.deepEqual((await kb.submit({ ...owner, audience: "public" }, first)).citations, []);
     } finally { await kb.close(); }
   });
-  test(`byte-bounded context lists every visible omission on ${name}`, async () => {
+  test(`byte-bounded context requires visible pins and pages omitted matches on ${name}`, async () => {
     const kb = await Akb.open(await open());
     try {
-      const keys = [..."abcdefghijklmnop"].map(s => "parcel." + s);
+      const matches = [..."abcdefghijklmnopqrst"].flatMap(s => ["parcel.x" + s, "parcel.y" + s]);
+      const keys = ["parcel.secret", "parcel.first", "parcel.next", ...matches];
       await kb.submit(owner, { reason: "seed", ops: keys.map((key, i) => ({
         op: "create", kind: "fact", key, pinned: i < 3, audience: i === 0 ? "restricted" : "internal",
         title: "Parcel " + key, data: { value: "紙📦" + key },
       })) });
-      const read = (maxBytes: number) => kb.as(desk).context("parcel", { maxBytes });
-      const none = await read(0);
-      assert.equal(none.text, "");
-      assert.deepEqual(none.omitted_pinned, ["parcel.b@1", "parcel.c@1"]);
-      assert.equal(none.omitted_count, 15);
-      assert.deepEqual([...none.left_out].sort(), keys.slice(1).map(k => k + "@1"));
+      const read = (maxBytes: number, omissionOffset?: number) => kb.as(desk).context("parcel", { maxBytes, omissionOffset });
+      const overflow = (e: unknown) => {
+        assert.ok(e instanceof AkbError && e.code === "PINNED_OVERFLOW");
+        assert.equal(e.detail, undefined);
+        assert.doesNotMatch(e.message, /parcel|\d/);
+        return true;
+      };
+      await assert.rejects(read(0), overflow);
+      const hidden = await kb.context({ ...desk, audience: "public" }, { query: "parcel", maxBytes: 0 });
+      assert.equal(hidden.omitted_count, 0);
+      assert.deepEqual(hidden.left_out, []);
       const all = await read(10000);
-      assert.doesNotMatch(JSON.stringify(all), /parcel\.a/);
-      assert.equal(all.citations.length, 15);
+      assert.doesNotMatch(JSON.stringify(all), /secret/);
+      assert.equal(all.citations.length, keys.length - 1);
+      assert.equal(all.omitted_count, 0);
       const firstTwo = all.text.split("\n\n").slice(0, 2).join("\n\n"), size = Buffer.byteLength(firstTwo);
-      assert.equal((await read(size)).text, firstTwo);
-      const less = await read(size - 1);
-      assert.deepEqual(less.omitted_pinned, ["parcel.c@1"]);
-      assert.ok(Buffer.byteLength(less.text) <= size - 1);
-      assert.equal((await kb.context(desk, { query: "parcel", maxBytes: size, budget: 1 })).text, "");
-      assert.equal((await kb.context(desk, { query: "parcel" })).more, true);
-      for (const bad of [-1, 0.5, NaN, Infinity]) await assert.rejects(read(bad), { code: "INVALID" });
+      await assert.rejects(read(size - 1), overflow);
+      await assert.rejects(kb.context(desk, { maxBytes: size, budget: 1 }), overflow);
+      const first = await read(size), last = await read(size, first.next_omission);
+      for (const page of [first, last]) {
+        assert.equal(page.text, firstTwo);
+        assert.deepEqual(page.citations, ["parcel.first@1", "parcel.next@1"]);
+        assert.equal(page.omitted_count, matches.length);
+      }
+      assert.equal(first.next_omission, BRIEF.omissions);
+      assert.equal(first.left_out.length, BRIEF.omissions);
+      assert.equal(last.next_omission, undefined);
+      assert.deepEqual([...first.left_out, ...last.left_out], all.citations.slice(2));
+      assert.deepEqual((await read(size, matches.length)).left_out, []);
+      const legacy = await kb.context(desk, { query: "parcel", budget: 1 });
+      assert.equal(legacy.more, true);
+      assert.equal(legacy.text, "");
+      assert.equal(legacy.omitted_count, undefined);
+      for (const bad of [-1, 0.5, NaN, Infinity]) {
+        await assert.rejects(read(bad), { code: "INVALID" });
+        await assert.rejects(read(size, bad), { code: "INVALID" });
+      }
     } finally { await kb.close(); }
   });
 }

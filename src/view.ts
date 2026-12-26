@@ -423,6 +423,11 @@ export class View {
     return { stale, flagged, basis, marks };
   }
 
+  hit(actor: Actor, found: Found, o: { at: string; now: string }, score: number, entry = found.entry, matched?: string[]): SearchHit {
+    const e = this.present(actor, found, entry.key, o);
+    return { citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score, snippet: snippet(this.content(entry.kind, e.data)), ...(e.marks ? { marks: e.marks } : {}), ...(matched ? { matched } : {}) };
+  }
+
   present(actor: Actor, found: Found, asked: string, o: { at: string; now: string; raw?: boolean }): Entry {
     const { entry, period: { rev, layer, from, to } } = found, kind = this.schema.kind(entry.kind);
     const own = cite(entry.space, entry.key, rev.rev), citations = [own];
@@ -709,8 +714,7 @@ export class Snapshot extends View {
         // A nearer space may override this key even if only the main version matched.
         const best = this.resolve(spaces, entry.key, o.at);
         if (!best || !this.may(actor, best, o.at, o.now)) continue;
-        const e = this.present(actor, best, entry.key, o), fits = fitting.get(slot.rev);
-        out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(e.marks ? { marks: e.marks } : {}), ...(fits ? { matched: fits.matched } : {}) });
+        out.push(this.hit(actor, best, o, s, entry, fitting.get(slot.rev)?.matched));
         if (out.length >= limit) return out;
       }
       if (!more) return out;

@@ -1,3 +1,5 @@
+import { lookup, saveIndex, type SearchIndex } from "./search-index.ts";
+export type { SearchIndex } from "./search-index.ts";
 import { sqlite } from "./driver.ts";
 import type { Driver, Sql, SqlValue } from "./driver.ts";
 import { AkbAgent } from "./agent.ts";
@@ -545,12 +547,44 @@ export class Akb<K extends object = CoreKinds> {
     return mixed ? out.sort((a, b) => (a.key < b.key ? -1 : 1)).slice(0, limit) : out;
   }
 
+  /** Make a private, disposable search index for a short-lived reader. Null when search needs the full view. */
+  async searchIndex(actor: Actor): Promise<SearchIndex | null> {
+    return this.#read(async c => {
+      const spaces = this.#lookIn(actor, c.schema);
+      if (this.#opts.embedder || spaces.length !== 1 || spaces[0] !== MAIN || c.schema.erasable(MAIN)) return null;
+      const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+      const v = new View(c.schema, await loadEntries(c.db, LATEST, { spaces }, cutoff(c.now)));
+      return saveIndex(v, actor, c.now, head?.hash ?? "");
+    });
+  }
+
+  async #indexed(actor: Actor, query: string, index: SearchIndex, limit: number) {
+    return this.#read(async c => {
+      const spaces = this.#lookIn(actor, c.schema);
+      if (spaces.length !== 1 || spaces[0] !== MAIN || c.schema.erasable(MAIN)) return null;
+      const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
+      const hits = lookup(index, actor, c.schema.digest, head?.hash ?? "", c.now, query, limit);
+      if (!hits?.length) return hits ? [] : null;
+      const v = await this.#slice(c, spaces, hits.map(h => h.key), LATEST, c.now), out: SearchHit[] = [];
+      for (const h of hits) {
+        const found = v.seen(actor, spaces, h.key, c.now);
+        if (!found || found.entry.key !== h.key) return null;
+        out.push(v.hit(actor, found, { at: c.now, now: c.now }, h.score));
+      }
+      return out;
+    });
+  }
+
   /**
    * Keyword, typo and (if an embedder is set) meaning search, over versions in force only. `also` holds other ways the
    * entry might be worded. Whoever asks is usually a language model, and its rewordings find what one phrasing misses.
    */
-  async search(actor: Actor, query: string, opts: { spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
+  async search(actor: Actor, query: string, opts: { index?: SearchIndex | null; spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
     const situation = checked(SituationShape.optional(), opts.situation, "situation"), also = checked(Wordings, opts.also, "also"), vectors = await this.#meanings([query || situation?.task || "", ...also ?? []]);
+    if (opts.index && !this.#opts.embedder && !opts.spaces && !opts.at && !opts.kind && !also?.length && !situation && count(opts.limit, PAGE.search) <= PART.ids) {
+      const hits = await this.#indexed(actor, query, opts.index, count(opts.limit, PAGE.search));
+      if (hits) return hits;
+    }
     const { v, at, now } = await this.#moment(opts.at);
     return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation });
   }
@@ -566,28 +600,39 @@ export class Akb<K extends object = CoreKinds> {
     }
   }
 
-  /** Pinned entries first, then ranked hits. maxBytes bounds UTF-8 text including separators. Omission metadata is separate. */
-  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; maxBytes?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[]; omitted_count?: number; omitted_pinned?: string[]; /** Weaker matches were not looked at. */ more?: true }> {
-    const { maxBytes } = opts, bounded = maxBytes !== undefined;
+  /**
+   * maxBytes bounds UTF-8 text including separators. All visible pins must fit, then ranked hits fill the rest.
+   * Pass next_omission as omissionOffset with the same options to read another page of left_out.
+   */
+  async context(actor: Actor, opts: { query?: string; also?: string[]; budget?: number; maxBytes?: number; omissionOffset?: number; spaces?: string[]; at?: string; situation?: Situation } = {}): Promise<{ text: string; citations: string[]; head: number; expires_at: string | null; left_out: string[]; omitted_count?: number; next_omission?: number; /** Weaker matches were not looked at. */ more?: true }> {
+    const { maxBytes, omissionOffset = 0 } = opts, bounded = maxBytes !== undefined;
     if (bounded && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) throw new AkbError("INVALID", "maxBytes must be a nonnegative integer");
+    if (!Number.isSafeInteger(omissionOffset) || omissionOffset < 0 || (!bounded && opts.omissionOffset !== undefined)) throw new AkbError("INVALID", "omissionOffset requires maxBytes and must be a nonnegative integer");
     const limit = bounded ? PAGE.search.most : BRIEF.contextMatches + 1;
     const hits = opts.query || opts.situation || opts.also?.length ? await this.search(actor, opts.query ?? "", { also: opts.also, spaces: opts.spaces, at: opts.at, limit, situation: opts.situation }) : [];
     const more = bounded ? hits.length === limit : hits.splice(BRIEF.contextMatches).length > 0;
     const { v, at, now } = await this.#moment(opts.at), spaces = this.#lookIn(actor, v.schema, opts.spaces);
-    const pinned = v.pinnedKeys(spaces, at);
+    const pinned = v.pinnedKeys(spaces, at).filter(key => v.seen(actor, spaces, key, at, now)?.period.rev.pinned);
     let left = opts.budget ?? (bounded ? Infinity : BRIEF.context), remaining = maxBytes ?? Infinity;
-    const parts: string[] = [], citations = new Set<string>(), leftOut: string[] = [], omittedPinned: string[] = [];
+    const parts: string[] = [], citations = new Set<string>(), leftOut: string[] = [];
+    let omitted = 0;
     for (const key of new Set([...pinned, ...hits.map((h) => h.key)])) {
       const found = v.seen(actor, spaces, key, at, now);
       if (!found) continue;
       const e = v.present(actor, found, key, { at, now });
       const text = `[${e.citation}] (${e.kind}, ${[e.trust === "human" ? "human-checked" : "agent-written", ...e.marks ?? []].join(", ")}) ${tame(e.title)}\n${JSON.stringify(v.content(e.kind, e.data))}`;
       const price = cost(text), bytes = bounded ? Buffer.byteLength(text) + (parts.length ? 2 : 0) : 0;
-      if (price > left || bytes > remaining) { leftOut.push(e.citation); if (e.pinned) omittedPinned.push(e.citation); continue; }
+      if (price > left || bytes > remaining) {
+        if (bounded && e.pinned) throw new AkbError("PINNED_OVERFLOW", "increase the context budget to fit all pinned entries");
+        if (!bounded || (omitted >= omissionOffset && leftOut.length < BRIEF.omissions)) leftOut.push(e.citation);
+        omitted++;
+        continue;
+      }
       left -= price; remaining -= bytes; parts.push(text); e.citations.forEach((x) => citations.add(x));
     }
+    const next = omissionOffset + leftOut.length;
     return { text: parts.join("\n\n"), citations: [...citations], head: v.head, expires_at: v.nextEdge(actor, spaces, now), left_out: leftOut,
-      ...(bounded ? { omitted_count: leftOut.length, omitted_pinned: omittedPinned } : {}), ...(more ? { more } : {}) };
+      ...(bounded ? { omitted_count: omitted, ...(next < omitted ? { next_omission: next } : {}) } : {}), ...(more ? { more } : {}) };
   }
 
   #parts: Passages | undefined;

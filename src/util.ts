@@ -102,7 +102,7 @@ export type ErrorCode =
   | "INVALID" | "INVALID_TIME" | "INVALID_SCHEMA" | "NOT_FOUND" | "EXISTS" | "DUPLICATE" | "STALE_BASE"
   | "EVIDENCE_REQUIRED" | "DENIED" | "BROKEN_REFERENCE" | "AUDIENCE_LEAK" | "MANAGED" | "SUPERSEDED"
   | "NOT_PENDING" | "UNDO_CONFLICT" | "IDEMPOTENCY_CONFLICT" | "SCHEMA_DRIFT" | "BAD_DIGEST"
-  | "VERSIONED_NAME" | "COMPETING" | "CONFLICT" | "STORE_FORMAT" | "BUSY";
+  | "VERSIONED_NAME" | "COMPETING" | "CONFLICT" | "STORE_FORMAT" | "BUSY" | "PINNED_OVERFLOW";
 
 /** Errors carry a stable code and enough detail for an agent to fix the call. */
 export class AkbError extends Error {

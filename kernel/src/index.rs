@@ -9,6 +9,8 @@ const HEAD_WEIGHT: f32 = 4.0;
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
 const QUESTION_WEIGHT: f32 = 0.3;
+/// Bump when the format or the meaning of the indexed words changes.
+const SEARCH_HEADER: &[u8] = b"AKBS1";
 
 #[derive(Clone, Copy)]
 struct Posting {
@@ -228,6 +230,84 @@ fn top(mut hits: Vec<Hit>, limit: usize) -> Vec<Hit> {
 }
 
 impl Index {
+    /// Only a fresh index of already visible documents, all in one scope, can be saved.
+    /// Keep both document and term order. The latter breaks ties between misspellings.
+    pub(crate) fn save_search(&self, out: &mut Vec<u8>) {
+        if !self.waiting.is_empty() || self.docs.iter().any(|d| d.as_ref().is_none_or(|d|
+            d.audience != 0 || d.space != 0 || d.claim.is_some() || d.vector.is_some()
+        )) || self.terms.iter().any(|t| t.postings.is_empty()) {
+            return;
+        }
+        out.extend_from_slice(SEARCH_HEADER);
+        crate::put(out, self.docs.len() as u32);
+        crate::put(out, self.terms.len() as u32);
+        for d in self.docs.iter().flatten() {
+            crate::put(out, d.length as u32);
+        }
+        for term in &self.terms {
+            crate::put_text(out, &term.chars.iter().collect::<String>());
+            crate::put(out, term.postings.len() as u32);
+            for p in &term.postings {
+                crate::put(out, p.doc);
+                crate::put(out, p.weight as u32);
+            }
+        }
+    }
+
+    /// The host checks the digest and scope. Check the structure here before using it.
+    pub(crate) fn load_search(bytes: &[u8]) -> Option<Self> {
+        let mut r = crate::Reader(bytes.strip_prefix(SEARCH_HEADER)?);
+        let docs = r.checked_num()? as usize;
+        let terms = r.checked_num()? as usize;
+        // Each term needs a length, at least one byte, a count and at least one posting.
+        if docs > r.0.len() / 4 || terms > (r.0.len() - docs * 4) / 17 {
+            return None;
+        }
+        let mut x = Self::default();
+        x.docs.try_reserve(docs).ok()?;
+        x.gists.try_reserve(docs).ok()?;
+        let mut size = 0.0;
+        for _ in 0..docs {
+            let length = r.checked_num()? as f32;
+            size += f64::from(length);
+            x.docs.push(Some(Doc { audience: 0, space: 0, length, terms: Vec::new(), claim: None, vector: None }));
+        }
+        x.sizes.insert((0, 0), (docs as u32, size));
+        x.gists.resize(docs, Gist::default());
+        x.ids.try_reserve(terms).ok()?;
+        x.terms.try_reserve(terms).ok()?;
+        let mut weights = vec![0u64; docs];
+        for id in 0..terms {
+            let len = r.checked_num()? as usize;
+            let word = str::from_utf8(r.bytes(len)).ok()?;
+            let count = r.checked_num()? as usize;
+            if word.is_empty() || count == 0 || count > docs || count > r.0.len() / 8 || x.intern(word) as usize != id {
+                return None;
+            }
+            let postings = &mut x.terms[id].postings;
+            postings.try_reserve(count).ok()?;
+            for _ in 0..count {
+                let doc = r.checked_num()?;
+                let weight = r.checked_num()?;
+                let d = x.docs.get_mut(doc as usize)?.as_mut()?;
+                if weight == 0 || postings.last().is_some_and(|p| p.doc >= doc) {
+                    return None;
+                }
+                d.terms.push(id as u32);
+                weights[doc as usize] += u64::from(weight);
+                postings.push(Posting { doc, weight: weight as f32 });
+            }
+        }
+        for (d, weight) in x.docs.iter().flatten().zip(weights) {
+            let length = d.length as u64;
+            if weight < length || weight > length * HEAD_WEIGHT as u64 || d.terms.len() as u64 > length
+                || !(weight - length).is_multiple_of(HEAD_WEIGHT as u64 - 1) {
+                return None;
+            }
+        }
+        r.0.is_empty().then_some(x)
+    }
+
     fn intern(&mut self, w: &str) -> u32 {
         if let Some(&id) = self.ids.get(w) {
             return id;
@@ -705,6 +785,71 @@ mod tests {
         x.add(0, 0, "How long to return", "You have 30 days from delivery", Some((1, "returns how long")));
         x.add(1, 0, "Margin target", "secret margin", Some((0, "margin target")));
         x
+    }
+    #[test]
+    fn search_image_preserves_scores_ties_and_misspellings() {
+        let mut x = Index::default();
+        x.add(0, 0, "", "", None);
+        x.add(0, 0, "How to return", "Return items in 30 days 返送", None);
+        x.add(0, 0, "How to return", "Return items in 30 days 返送", None);
+        x.add(0, 0, "Window", "return window window", None);
+        for i in (0..10).rev() {
+            x.add(0, 0, &format!("parcel{i}"), "", None);
+        }
+        assert_eq!(x.search("parcelx", &all(), 20).len(), 8);
+        let mut bytes = Vec::new();
+        x.save_search(&mut bytes);
+        let mut y = Index::load_search(&bytes).unwrap();
+        for scope in [all(), Scope { audiences: vec![1], spaces: vec![0] }, Scope { audiences: vec![0], spaces: vec![1] }] {
+            for q in ["how to return", "retrun windw", "returning 30", "返送", "parcelx", "unknown"] {
+                for limit in [1, 20] {
+                    assert_eq!(x.search(q, &scope, limit), y.search(q, &scope, limit), "{q}");
+                }
+            }
+        }
+        let mut again = Vec::new();
+        y.save_search(&mut again);
+        assert_eq!(again, bytes);
+    }
+    #[test]
+    fn search_image_rejects_damaged_records() {
+        let mut x = Index::default();
+        x.add(0, 0, "one", "", None);
+        x.add(0, 0, "one", "", None);
+        let mut bytes = Vec::new();
+        x.save_search(&mut bytes);
+        let n = bytes.len();
+        for i in 0..n {
+            assert!(Index::load_search(&bytes[..i]).is_none());
+        }
+        for (offset, value) in [(SEARCH_HEADER.len(), u32::MAX), (n - 20, u32::MAX), (n - 8, 0), (n - 8, 2), (n - 4, 0), (n - 4, 2), (n - 4, 5)] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(Index::load_search(&bad).is_none());
+        }
+        let mut bad = bytes.clone();
+        bad[n - 21] = 0xff;
+        assert!(Index::load_search(&bad).is_none());
+        bytes.push(0);
+        assert!(Index::load_search(&bytes).is_none());
+    }
+    #[test]
+    fn search_image_only_saves_plain_documents_in_one_scope() {
+        let mut bytes = Vec::new();
+        for (audience, space, claim) in [(1, 0, None), (0, 1, None), (0, 0, Some((0, "name")))] {
+            let mut x = Index::default();
+            x.add(audience, space, "one", "", claim);
+            x.save_search(&mut bytes);
+            x.settle();
+            x.save_search(&mut bytes);
+        }
+        let mut x = Index::default();
+        x.add(0, 0, "one", "", None);
+        x.set_vector(0, vec![1.0]);
+        x.save_search(&mut bytes);
+        x.remove(0);
+        x.save_search(&mut bytes);
+        assert!(bytes.is_empty());
     }
     #[test]
     fn finds_words_stems_and_misspellings() {
