@@ -26,7 +26,7 @@ export async function editContext(kb: Akb, question: string) {
 export function compactServer(kb: Akb) {
   const tools = akbTools(kb, desk), server = new McpServer({ name: "akb", version: "1" });
   server.registerTool("akb", {
-    description: "Omit args for one operation's full schema. ask {q,also?,at?:date}. read {keys:[key or key@rev to check or prefix.*],why?:true for history,known?:date}. more {do:changes,since} or {do:report,key,problem,note}. write {changes:[{key,value,unit} or {key,data} or {key,add:{field:[items]}} or {key,restore:number}],source:['document:name']}. Use key@rev to edit, plain key to create, no key and data:{text} for a private note. Use numeric amounts with separate units. Never put a title in the value. Keep {{key}} references. Batch related edits.",
+    description: "Omit args for one operation's full schema. ask {q,also?,at?:date}. read {keys:[key or key@rev to check or prefix.*],why?:true for history,known?:date}. more {do:changes,since} or {do:report,key,problem,note}. write {changes:[{key,value,unit?} or {key,data} or {key,add:{field:[items]}} or {key,restore:number}],source:['document:name']}. Use key@rev to edit, plain key to create, no key and data:{text} for a private note. Preserve existing value types. Omit unchanged units. Use numeric amounts with separate units for new facts. Never put a title in the value. Keep {{key}} references. Batch related edits.",
     inputSchema: z.strictObject({ op: z.enum(["ask", "read", "write", "more"]), args: z.record(z.string(), z.unknown()).optional() }),
   }, async ({ op, args }) => {
     const tool = tools.find(t => t.name === "akb_" + op)!;
