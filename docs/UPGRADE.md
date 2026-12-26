@@ -1,3 +1,32 @@
+# From 0.9 to 0.10
+
+The store stays at format 2. Keep a verified backup before the first open, including any live SQLite WAL. A stopped writer and a consistent snapshot are the safest way to copy a file. Run `akb dump before.json` for a portable copy. Check your schema and restore procedure on a separate database.
+
+## Compatibility and rollback
+
+These paths passed opening, reading, writing and verifying integrity on SQLite with the default schemas in the published older packages and the 0.10.0 candidate.
+
+| Original file | Versions checked in order | Result |
+| --- | --- | --- |
+| 0.9.0 | 0.9.0 → 0.10.0 → 0.9.0 → 0.10.0 | Passed |
+| 0.10.0 | 0.10.0 → 0.9.0 → 0.10.0 | Passed |
+| 0.8.1 | 0.8.1 → 0.10.0 → 0.8.1 → 0.10.0 | Passed with the original stored schema |
+| 0.10.0 | 0.10.0 → 0.8.1 | Refused with `INVALID_SCHEMA` on `x-akb-relation`. Reopening on 0.10.0 passed. |
+
+**To go back to 0.9**, remove calls to the new APIs and use the default four tools or `--tools full`. Stop 0.10 writers before switching binaries. Discard saved search indexes. A project schema can have its own compatibility limits. Test a copy before changing the live writer. For 0.8.1, retain the earlier schema or restore the pre-upgrade backup. A restore loses changes made since the backup unless you carry them forward separately. The older 0.8.0 restrictions below still apply.
+
+## What changes for hosts
+
+- Four tools remain the default. Select `{ tools: "compact" }` or `--tools compact` for one dispatcher. `editContext` supplies current revisions and visible field names. Hosts can also supply a direct answer from `ask` without attaching tools.
+- A repeated published submission can now return its original visible citations. Use `receipt.seq` with `trace` to verify an earlier commit. Rebuild a reader if its scope changes.
+- With `maxBytes`, context may throw `PINNED_OVERFLOW`. Handle that error before sending a prompt. Pages of `left_out` carry up to 32 omitted citations. Without a byte limit the existing token-budget behavior remains.
+- The new `/read` export reads a live SQLite file through Node. Build optional indexes with `searchIndex`, write them into a private directory with `writeSearchIndex` and retain each digest separately. `spaceFirst` prioritizes a project over shared results. A changed log, reader or schema requires a fresh index for the shortcut.
+- `reconcile` and `importRecords` preview changes first. Keep the plan or receipt. A lost common checkpoint requires manual reconciliation. Reserve the `migration-` run prefix for imports. The older release can read the published entries but lacks these planning and retry APIs.
+
+## Measurements
+
+With 20,000 entries, the median of three SQLite runs on Node 26 took 0.006 ms for a warm `get`, 0.158 ms for a prefix list, 0.376 ms to build context, 403 ms to check all history and 0.821 ms to recheck after one change. See the README for fresh-process timings, agent comparisons and commands to repeat them.
+
 # From 0.8 to 0.9
 
 For most programs: raise the version, run your type check, and look at the first two points. The tables are the same (format 2), so an existing store opens as it is. Make a copy first all the same: `akb dump before.json`.

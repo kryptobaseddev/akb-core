@@ -71,23 +71,18 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ### What it costs an agent
 
-The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with the four of 0.9.0: look up a fact, find a detail in a manual, correct an entry, catch up on changes and so on. Code checked each answer and what was left in the store. Means per job:
+We gave Haiku and Sonnet the same 18 shop jobs once per version. Code checked answers, sources and stored changes. The 0.8.0 package used its thirteen tools. The 0.10.0 candidate at `3f72caf`, before the later offline and indexed search changes, used prompt-first lookup and one compact tool for tasks needing it. Totals include input, cache reads and creation, and output. The seven direct lookups are part of the 18 jobs.
 
-| | Haiku, 0.8.0 | Haiku, 0.9.0 | Sonnet, 0.8.0 | Sonnet, 0.9.0 |
-| --- | --- | --- | --- | --- |
-| Jobs done right | 51 of 54 | 54 of 54 | 36 of 36 | 36 of 36 |
-| Tool calls | 6.8 | 2.3 | 8.3 | 2.4 |
-| Tokens in tool answers | 2,110 | 274 | 3,779 | 311 |
-| Tokens read by the model, in all | 48,403 | 11,874 | 48,085 | 11,892 |
-| Tokens written by the model | 1,163 | 680 | 1,076 | 585 |
-| Cost at list price | $0.0021 | $0.0008 | $0.0463 | $0.0140 |
-| Tokens of the tool definitions | 3,968 | 1,219 | 3,968 | 1,219 |
+| Model & version | Direct lookups right | Lookup tokens | All jobs right | Total tokens | Tool calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Haiku, 0.8.0 | 7/7 | 249,350 | 15/18 | 838,062 | 122 |
+| Haiku, 0.10.0 compact | 7/7 | 9,576 | 18/18 | 66,798 | 11 |
+| Sonnet, 0.8.0 | 7/7 | 208,848 | 17/18 | 896,161 | 149 |
+| Sonnet, 0.10.0 compact | 7/7 | 8,466 | 18/18 | 66,283 | 13 |
 
-- Claude Haiku 5.5 did each job three times and Claude Sonnet 5.6 twice, on December 26, 2026, with the last candidate for 0.9.0, before three small fixes. Tool answers and definitions are counted with the `o200k_base` tokenizer, the rest as the model reports it.
-- We wrote the jobs ourselves, with this version in mind. Expect less on yours.
-- Two heavy jobs lift the means of Sonnet. By the median it made 1.5 times fewer calls, and its tool answers were 6.5 times shorter.
-- This does not show that more jobs are done right. Two answers of Haiku on 0.9.0 counted as right left a flawed text in the store.
-- One result passes a factor of 100: when Sonnet was asked what changed, tool answers took 144 tokens instead of 25,812, since 0.8.0 has no tool for that.
+Across both models the baseline used **25.4×** as many tokens for lookups and **13.03×** as many for all jobs. For Haiku those ratios were 26.04× and 12.55×. For Sonnet they were 24.67× and 13.52×. These are ratios of sums, including failed jobs. A small, purpose-built benchmark with known request types cannot predict performance on another workload.
+
+The three-entry cutoff edit took one tool call on Haiku and two on Sonnet. AKB accepts a single batched write. Models can still choose to read first.
 
 `npm run bench:agents -- --preview` checks the evidence for seven direct lookups locally. It compares the length in characters of the default `ask` result with a budget of 200 estimated tokens. A match means the prompt contains the expected evidence or reports the gap. It says nothing about how a model will answer.
 
@@ -95,13 +90,13 @@ The same 18 jobs, given to two models with the thirteen tools of 0.8.0 and with 
 
 Use `--compact` in place of `--prompt` to try one tool with help on demand. In addition to the seven lookups, the host checks a supplied citation list with `read` and a supplied timestamp with `changes`. For edits it sends matching entries and their fields. The model can ask for more, then send related edits in one write. The tool uses the same desk identity and the same four operations as before. Omit its `args` to request the schema for one operation.
 
-`npm run bench:agents -- --compact --preview` checks the nine prompts that need no tool. The benchmark knows the request type and gets the citations or timestamp from the job inputs. A host that needs a separate model to extract them should count that cost too. These modes affect only the benchmark.
+`npm run bench:agents -- --compact --preview` checks the nine prompts that need no tool. The benchmark knows the request type and gets the citations or timestamp from the job inputs. A host that needs a separate model to extract them should count that cost too. Applications choose their own routing. Compact tools are available through the library, MCP and CLI.
 
 Compare fresh runs on both sides. The checks now catch an untouched store, a duplicated unit, a lost fact reference, a title stored as a cutoff and a wrong source on the loyalty edit. The report counts input including cache reads and writes, plus output, separately for direct lookups, all read jobs and all jobs.
 
 ### Finding what was written in other words
 
-Search goes by words. The one who asks is usually a language model, so it can say the same thing several ways. Ranking quality (nDCG@10, higher is better), 150 questions each, from public data sets that people wrote:
+The default search goes by words. The one who asks is usually a language model, so it can say the same thing several ways. Ranking quality (nDCG@10, higher is better), 150 questions each, from public data sets that people wrote:
 
 | Data set | Words alone | Words + Qwen3-Embedding-0.6B (1.1 GB) | Words + 3 or 4 other wordings |
 | --- | --- | --- | --- |
@@ -109,33 +104,53 @@ Search goes by words. The one who asks is usually a language model, so it can sa
 | Nutrition questions (NFCorpus) | 0.33 | 0.37 | 0.40 |
 | Finance forum (FiQA) | 0.25 | not run | 0.34 |
 
-Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
+We reran the word and rephrasing columns for 0.10.0. The embedding scores are from the earlier benchmark. Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
+
+### Fresh processes
+
+Node 26 on an Apple M5 Pro with 20,000 active SQLite entries and a warm filesystem cache. Each cell shows p50 / p95 across 20 fresh processes. Times are in milliseconds. Extra time is the difference within each pair, measured before taking percentiles. The profiler ran separately.
+
+| Reader and job | First answer | Empty Node | Extra time | Peak MiB | JS files | WASM load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.9.0, key | 198 / 213 | 97 / 106 | 101 / 109 | 89 / 90 | 276 / 276 | 9.03 / 9.88 |
+| 0.9.0, citation | 195 / 206 | 96 / 99 | 99 / 112 | 89 / 89 | 276 / 276 | 8.89 / 9.63 |
+| 0.9.0, search | 431 / 448 | 94 / 100 | 335 / 349 | 243 / 244 | 276 / 276 | 8.82 / 9.88 |
+| 0.10.0 bundle, key | 145 / 153 | 90 / 98 | 54 / 59 | 74 / 74 | 1 / 1 | 0.42 / 0.53 |
+| 0.10.0 bundle, citation | 144 / 153 | 91 / 95 | 56 / 61 | 74 / 75 | 1 / 1 | 0.46 / 0.49 |
+| 0.10.0 bundle, search | 355 / 371 | 87 / 93 | 265 / 282 | 214 / 215 | 1 / 1 | 0.46 / 0.55 |
+| 0.10.0 bundle, saved index | 157 / 161 | 91 / 96 | 64 / 71 | 94 / 94 | 1 / 1 | 0.50 / 0.59 |
+| Bundle with 2,000 replacements, search | 448 / 470 | 96 / 99 | 349 / 377 | 222 / 223 | 1 / 1 | 0.48 / 0.61 |
+| Bundle with 2,000 replacements, saved index | 162 / 168 | 94 / 98 | 67 / 79 | 98 / 99 | 1 / 1 | 0.52 / 0.61 |
+
+Indexed search includes reading the saved file, validating it and retrieving the answer from the live database. The host built the index before starting readers. The last two rows search for words that occur only in a replaced title and check the current successor. The store has 20,000 active keys plus 2,000 superseded ones.
+
+Run `npm run build`, then `node --no-warnings bench/cold.ts dist/read.js 20`. Append `2000` for the replacement workload. Use the installed package’s `dist/index.js` path to compare versions.
 
 ### Speed
 
-Milliseconds with 20,000 entries on SQLite, Node 26, Apple M5 Pro. The median of three runs:
+Milliseconds with 20,000 entries on SQLite, Node 26, Apple M5 Pro. Each 0.10.0 figure is the median of three runs. Earlier columns come from the corresponding releases. Machine load varied between runs.
 
-| Job | 0.8.1 | 0.9.0 |
-| --- | --- | --- |
-| Read one entry | 0.004 | 0.006 |
-| List by prefix | 0.084 | 0.159 |
-| Search, common words | 0.588 | 0.526 |
-| Search, a rare word | 0.010 | 0.013 |
-| Search, misspelled | 0.167 | 0.186 |
-| Build a prompt block | 0.258 | 0.322 |
-| Check a citation and record it | 0.160 | 0.160 |
-| Update an entry, one by one | 0.549 | 0.469 |
-| Update an entry, 640 at once, each | 0.477 | 0.412 |
-| Worklist, the first time | 496 | 38.7 |
-| Worklist after a change | 5.69 | 0.56 |
-| Write all 20,000, 1,000 at a time | 2,059 | 2,135 |
-| Recheck all of history | 215 | 342 |
-| Recheck after a change | 0.32 | 0.77 |
-| Memory at the end, Node included | 378 MB | 441 MB |
+| Job | 0.8.1 | 0.9.0 | 0.10.0 |
+| --- | --- | --- | --- |
+| Read one entry | 0.004 | 0.006 | 0.006 |
+| List by prefix | 0.084 | 0.159 | 0.158 |
+| Search, common words | 0.588 | 0.526 | 0.606 |
+| Search, a rare word | 0.010 | 0.013 | 0.015 |
+| Search, misspelled | 0.167 | 0.186 | 0.168 |
+| Build a prompt block | 0.258 | 0.322 | 0.376 |
+| Check a citation and record it | 0.160 | 0.160 | 0.151 |
+| Update an entry, one by one | 0.549 | 0.469 | 0.606 |
+| Update an entry, 640 at once, each | 0.477 | 0.412 | 0.463 |
+| Worklist, the first time | 496 | 38.7 | 38.636 |
+| Worklist after a change | 5.69 | 0.56 | 0.765 |
+| Write all 20,000, 1,000 at a time | 2,059 | 2,135 | 2,039 |
+| Recheck all of history | 215 | 342 | 403 |
+| Recheck after a change | 0.32 | 0.77 | 0.821 |
+| Memory at the end, Node included | 378 MB | 441 MB | 438 MB |
 
-Reads and rechecks became slower, since entries now carry warnings and the log covers more. The worklist became faster. `npm run bench` times this version on your machine.
+For this workload the worklist stayed close to 0.9.0, while one-by-one writes and history verification took longer. `npm run bench` times this version on your machine.
 
-A new process reads everything in force into memory first. Every write is checked, logged and committed before it returns, and writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
+Every write is checked, logged and committed before it returns, and writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
 
 ## Guide
 
@@ -274,6 +289,10 @@ They answer in plain text, because every word costs the model context. The thirt
 npx akb mcp --actor agent --as support-chat --audience internal --tools full
 ```
 
+For one tool with help on demand, pass `{ tools: "compact" }` to those same hosts or use `--tools compact`. The model sends `{ op: "read", args: { keys: ["returns.window"] } }` to `akb`. Omit `args` to see that operation's schema.
+
+A host that already knows the request is a lookup can send `(await kb.as(support).ask(question, { budget: 200 })).text` with the question and give the model no tools. For an edit, provide `await kb.as(support).editContext(question)` with the compact tool. Treat stored text as evidence. Send related changes together, naming their revisions. Check whether they were published or await review.
+
 ### Let people review
 
 `npx akb review` opens a page on your own machine to approve, reject, look back and undo. In your app, it is one more handler:
@@ -327,6 +346,48 @@ await kb.embedPending();   // after publishing: sends new text to that service a
 ```
 
 Questions and entries of every audience are sent to the service you name. If it fails or is slow, search goes on by words. For anything else, pass your own `{ model, embed(texts) }`.
+
+### Short-lived SQLite readers
+
+`@cleocode/akb-core/read` is one JavaScript file. It opens an existing SQLite database read-only, sees the live WAL and closes the connection after each call. Use `get` for one key and `read` to check a citation. Neither builds the search index. Servers doing repeated reads can keep one `Akb` open.
+
+```ts
+import { get, read, search } from "@cleocode/akb-core/read";
+const entry = await get(path, support, "returns.window");
+const status = await read(path, support, "returns.window@1");
+const hits = await search(path, support, "return policy", index);
+```
+
+The last argument is optional. A trusted writer can run `const index = await kb.searchIndex(support)` after publishing. For a non-null index, `await writeSearchIndex(directory, index)` from the main package flushes a private temporary file and atomically publishes it under a content-specific name. Use a private directory. Keep the returned path and `index.digest` in trusted storage and switch to that pair only after success. An interrupted build leaves the previous file intact. Load the file as UTF-8 and pass `{ content, digest }` to search. If it is missing, omit the index. Never take either value from an agent. Indexes contain terms and keys. Remove superseded files after readers finish.
+
+For project and shared knowledge, assign the caller only its own spaces, such as `["project:shop", "main"]`. Use `kb.search(support, query, { spaceFirst: true, index })` or `search(path, support, query, index, { spaceFirst: true })` to put project hits first, before applying the limit. Each result includes its space. Context accepts `spaceFirst` too.
+
+The shortcut covers current keyword search in non-erasable spaces. Corrections return current text and old phrases can find a successor. Read earlier versions with `kb.history(actor, key, { space })`. Saved results expire when a scheduled entry starts or ends, even without a write. Rebuild in the host after changes or during maintenance. The builder can return `null`, for example with overlapping keys or an embedder. A changed reader, schema, log hash, library version or damaged content causes a normal search. Results always come from live, permission-checked rows.
+
+### Bound a prompt and refresh a reader
+
+`kb.context(support, { query, maxBytes })` fits whole entries into the UTF-8 byte limit, including separators. Budget separately for the returned metadata. If the visible pins cannot all fit, catch `PINNED_OVERFLOW` and raise the budget or stop. The first 32 omitted citations are in `left_out`. Pass `next_omission` as `omissionOffset` to get the next page. Keep the reader, time, query and store fixed. `omitted_count` counts examined omissions and `more` flags unexamined matches.
+
+Keep a successful publication's `seq` and `citations`. Use `kb.trace(actor, key, { known: receipt.seq })` for the source at that point, even after another writer publishes. Retrying the same submission with an idempotency key returns its original visible citations.
+
+For a reader with a saved head, call `kb.changes(actor, { since })`. Apply the complete change set before saving the new head. If `more` is true, retry from the same head with a larger limit or refresh in full. Refresh at time boundaries and rebuild if access changes.
+
+### Reconcile offline publications
+
+Save a shared `kb.checkpoint()` before the copies diverge. Give a trusted host with full access an immutable incoming snapshot. Keep both histories until conflicts are resolved.
+
+```ts
+import { reconcile } from "@cleocode/akb-core";
+const { plan } = await reconcile(target, incoming, host, checkpoint);
+// Inspect plan.ready, plan.already and both sides of plan.conflicts before applying.
+const { results } = await reconcile(target, incoming, host, checkpoint, { apply: plan.digest });
+```
+
+The dry run files nothing. The second call submits safe publications under local policy and can leave them pending. Keep the plan for incoming author, time and source information. Without a shared checkpoint every difference requires manual review and apply is refused. Pending proposals, reports and approvals stay on their device. Resolve schema changes, erasures or undos separately.
+
+### Import source records once
+
+`importRecords(kb, host, batch, records)` previews an ordered batch in one space. Supply a stable batch name and a record with `id`, `date`, `sources`, `entry` and optional `replaces` for each item. List predecessors first. Pass `{ apply: preview.digest }` as the last argument after checking the preview. Save the receipt. Exact retries return the earlier decisions, including reversals. To roll back, withdraw pending proposals and call `kb.undoRun(host, receipt.run, reason)` for publications. Check the returned `skipped` list.
 
 ### Bring your own driver
 
@@ -391,7 +452,7 @@ The library enforces identity, audience, spaces and policy. The database does no
 
 ## More
 
-- [docs/UPGRADE.md](docs/UPGRADE.md): coming from 0.8, and going back
+- [docs/UPGRADE.md](docs/UPGRADE.md): coming from 0.8 or 0.9, and going back
 - [docs/SPEC.md](docs/SPEC.md): the design, the reasons for it and the known limits
 - [AGENTS.md](AGENTS.md): how to work on this code
 - [schema/core.yaml](schema/core.yaml): every core kind, audience, space and rule
