@@ -320,11 +320,23 @@ export class Snapshot extends View {
       for (const h of list) { const to = this.#shown(h.doc, o.at, can, heirs, o.kind); if (to) best.set(to.doc, Math.max(best.get(to.doc) ?? 0, h.score * to.by)); }
       return [...best].map(([doc, score]) => ({ doc, score })).sort((a, b) => b.score - a.score);
     };
+    // One list adds up with nothing, so the first that fill the answer will do.
+    const alone = !doing && !fitting.size && !o.also?.length && !o.vectors?.length;
     // Dates and kinds are checked afterwards, so ask for more until enough survive or nothing is left.
     for (let ask = Math.max(limit * 4 + 20, o.also?.length ? DEEP : 0); ; ask *= 8) {
-      const found = [query, ...o.also ?? []].map((q) => this.kernel.search(q, scope, ask)), near = (o.vectors ?? []).map((v) => this.kernel.nearest(v, scope, ask, 0.25));
-      const asked = added(found.map(shown)), around = doing ? this.kernel.search(doing, scope, ask) : [];
-      const lists = [doing || fitting.size ? this.#weigh(asked, shown(around), fitting) : asked, ...(near.length ? [added(near.map(shown))] : [])];
+      let more = false;
+      // Each list by itself, before they are added up: otherwise old versions fill one, and what is in force is missing from the sum.
+      const deep = (look: (n: number) => { doc: number; score: number }[]) => {
+        for (let n = ask; ; n *= 8) {
+          const hits = look(n), list = shown(hits), all = hits.length < n;
+          if (!all && !alone && list.length < ask) continue;
+          more ||= !all || list.length > ask;
+          return list.slice(0, ask);
+        }
+      };
+      const words = (q: string) => deep((n) => this.kernel.search(q, scope, n)), near = (o.vectors ?? []).map((v) => deep((n) => this.kernel.nearest(v, scope, n, 0.25)));
+      const asked = added([query, ...o.also ?? []].map(words)), around = doing ? words(doing) : [];
+      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(near.length ? [added(near)] : [])];
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       if (lists.length === 1) for (const h of lists[0]!) score.set(h.doc, h.score);
@@ -343,7 +355,7 @@ export class Snapshot extends View {
         out.push({ citation: e.citation, space: e.space, key: e.key, kind: e.kind, title: e.title, trust: e.trust, stale: e.stale, score: s, snippet: snippet(this.content(entry.kind, e.data)), ...(fitting.has(slot.rev) ? { matched: fitting.get(slot.rev)!.matched } : {}) });
         if (out.length >= limit) return out;
       }
-      if (ask > this.#slots.length || [...found, around, ...near].every((l) => l.length < ask)) return out;
+      if (!more) return out;
     }
   }
   /** Where a match counts: its own document while its version is in force, its successor's once it was replaced, or nowhere. */

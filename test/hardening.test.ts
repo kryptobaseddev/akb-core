@@ -714,3 +714,17 @@ test("two entries that were each updated hundreds of times are still one pair", 
   await kb.close();
 });
 
+test("old versions do not change how a search adds up its wordings and meanings", async () => {
+  const word = (i: number) => `q${[...String(i)].map((d) => "bcdfghjklm"[Number(d)]).join("")}x`, many = <X>(n: number, f: (i: number) => X) => Array.from({ length: n }, (_, i) => f(i));
+  const embed = async (t: string[]) => t.map((s) => [/zephyr/i.test(s) ? 1 : 0, /old|^(zephyr|quartz)$/i.test(s) ? 0.2 : 0]), note = (key: string, title: string, body: string) => ({ op: "create", key, kind: "article", title, data: { body } }) as Op;
+  for (const opts of [{}, { embedder: { model: "toy", embed } }]) {
+    let t = Date.parse("2026-10-16T17:00:00Z"); const kb = await Akb.open<any>(sqlite(":memory:"), { clock: () => new Date(t += 1000), ...opts }), put = (...ops: Op[]) => kb.submit(olivia, { ops, reason: "r" });
+    const first = async (how: object) => { if ("embedder" in opts) while (await kb.embedPending()); return (await kb.search(bot, "zephyr", { ...how, limit: 1 })).map((h) => h.key); }, ways = [{ also: ["quartz"] }, { situation: { task: "quartz" } }];
+    await put(note("wind.good", "Zephyr quartz", "calm"), note("rock.close", "Quartz quartz", "quartz"), ...many(400, (i) => note(`rest.${word(i)}`, word(i), "calm")));
+    for (const how of ways) assert.deepEqual(await first(how), ["wind.good"]);
+    // One entry that was about the same thing through many versions, and no longer is.
+    await put(note("gone.one", "Zephyr zephyr old", "zephyr")); for (let i = 1; i < 260; i++) await put(change("gone.one", i, { data: { body: `zephyr ${word(i)}` } })); await put(change("gone.one", 260, { title: "Nothing", data: { body: "nothing" } }));
+    for (const how of ways) assert.deepEqual(await first(how), ["wind.good"], JSON.stringify(how));
+    await kb.close();
+  }
+});
