@@ -85,7 +85,8 @@ export class View {
   }
   find(space: string, key: string) { return this.spaces.get(space)?.held.get(key); }
   keys(space: string): string[] { const s = this.spaces.get(space); if (!s) return []; if (!s.order) { s.order = [...s.held.keys()].sort(); s.rows = s.order.map((k) => s.held.get(k)!); } return s.order; }
-  inForce(e: Held, at: string): Period | undefined { for (const p of e.periods) if (p.from <= at && at < p.to) return p; return undefined; }
+  /** Most often the last, so look there first: periods of one layer never overlap. */
+  inForce(e: Held, at: string): Period | undefined { const last = e.periods.at(-1); if (last && last.layer === e.periods[0]!.layer && last.from <= at && at < last.to) return last; for (const p of e.periods) if (p.from <= at && at < p.to) return p; return undefined; }
   /** The version in force, following supersession when the old key has nothing. */
   resolve(spaces: string[], key: string, at: string): Found | undefined {
     for (const space of spaces) for (let e = this.find(space, key); e; e = e.successor ? this.byId.get(e.successor) : undefined) {
