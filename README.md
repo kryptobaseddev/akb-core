@@ -55,6 +55,8 @@ console.log(text);
 | [HTTP for a website](#show-public-knowledge-on-a-website) | `akbPublic(kb)`: public entries only, read only |
 | [Review screen](#let-people-review) | `npx akb review`, or `akbReview` and `<akb-review>` in your app |
 
+Start this CLI example in a fresh folder with AKB installed. The `init` command creates a project schema. If you already ran `app.ts` above, its `akb.db` uses the core schema and `init` will refuse to change it.
+
 ```bash
 npx akb init --mcp --agents   # schema file, database, .mcp.json entry, notes in AGENTS.md
 npx akb write '{"key": "shipping.cutoff", "value": "4 pm"}' --source "document:courier memo"
@@ -262,7 +264,11 @@ const handler = akbHttp(kb, {                 // (Request) => Response, for any 
 | `akb_write` | Recording or fixing knowledge, and private notes |
 | `akb_more` | Catching up on changes, reports, what needs attention, taking a change back, kinds |
 
-They answer in plain text, because every word costs the model context. The thirteen older tools, which answer in JSON, are there for code that reads them or prompts that name them: pass `{ tools: "full" }` to `akbTools`, `akbMcpServer` or `akbHttp`, or run `akb mcp --tools full`. They were the default up to 0.8.
+They answer in plain text, because every word costs the model context. The thirteen older tools answer in JSON and were the default up to 0.8. To use them, pass `{ tools: "full" }` to `akbTools`, `akbMcpServer` or `akbHttp`. On the command line, specify the agent and the audience it may read.
+
+```bash
+npx akb mcp --actor agent --as support-chat --audience internal --tools full
+```
 
 ### Let people review
 
