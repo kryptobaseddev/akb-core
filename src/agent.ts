@@ -133,7 +133,7 @@ export class AkbAgent<K extends object> {
       const e = await this.#get(n.key, { spaces: [n.space] });
       if (e?.citation !== citation) continue;
       fields.push(e.kind === "fact" ? { key: citation, value: e.data.value, unit: e.data.unit }
-        : { key: citation, kind: e.kind, fields: Object.keys(e.data).map(k => "data." + k + (Array.isArray(e.data[k]) ? "[]" : "")) });
+        : { key: citation, kind: e.kind, dataFields: Object.keys(e.data), appendFields: Object.keys(e.data).filter(k => Array.isArray(e.data[k])) });
     }
     return fields.length ? text + "\nCurrent fields: " + JSON.stringify(fields) : text;
   }

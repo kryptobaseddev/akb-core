@@ -153,7 +153,7 @@ const FULL_TOOLS: Tool[] = [
 ];
 
 // Keep the validated operations and the actor's read history shared with the four-tool interface.
-const COMPACT = tool("akb", "Omit args for one operation's full schema. ask {q,also?,at?:date}. read {keys:[key or key@rev to check or prefix.*],why?:true for history,known?:date}. more {do:changes,since} or {do:report,key,problem,note}. write {changes:[{key,value,unit?} or {key,data} or {key,add:{field:[items]}} or {key,restore:number}],source:['document:name']}. Use key@rev to edit, plain key to create, no key and data:{text} for a private note. Preserve existing value types. Omit unchanged units. Use numeric amounts with separate units for new facts. Never put a title in the value. Keep {{key}} references. Batch related edits.",
+const COMPACT = tool("akb", "Omit args for one operation's full schema. ask {q,also?,at?:date}. read {keys:[key or key@rev to check or prefix.*],why?:true for history,known?:date}. more {do:changes,since} or {do:report,key,problem,note}. write {changes:[{key,value,unit?} or {key,data} or {key,add:{exceptions:['new item']}} or {key,restore:number}],source:['document:name']}. Use bare field names in data and add. Use key@rev to edit, plain key to create, no key and data:{text} for a private note. Preserve existing value types. Omit unchanged units. Use numeric amounts with separate units for new facts. Never put a title in the value. Keep {{key}} references. Batch related edits.",
   z.strictObject({ op: z.enum(["ask", "read", "write", "more"]), args: JsonObject.optional() }), false,
   async (kb, actor, { op, args }, agent) => {
     const t = LEAN_TOOLS.find(t => t.name === "akb_" + op)!;

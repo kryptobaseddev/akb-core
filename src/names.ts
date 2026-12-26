@@ -83,7 +83,7 @@ export const CALLERS = ["human", "agent", "system"] as const;
 export type Caller = typeof CALLERS[number];
 /** What an import does with an entry that changed both here and in the package. */
 export const CONFLICTS = ["stop", "ours", "theirs"] as const;
-/** `lean` (the default): four tools that answer in short text. `full`: thirteen that answer in JSON. */
+/** Four short tools by default. Full gives thirteen JSON tools and compact gives one tool with help on demand. */
 export const TOOL_SETS = ["lean", "full", "compact"] as const;
 export type ToolSet = typeof TOOL_SETS[number];
 /** A standing version, and a temporary one that wins while it lasts. */
