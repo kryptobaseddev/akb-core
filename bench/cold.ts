@@ -1,4 +1,4 @@
-// Run after building: node bench/cold.ts [path/to/dist/index.js] [samples per operation]
+// Run after building: node bench/cold.ts [path/to/dist/index.js or dist/read.js] [samples per operation]
 // Each sample starts a new Node process. The filesystem cache stays warm.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,7 +11,9 @@ import type { Actor, Op } from "../src/index.ts";
 const lib = pathToFileURL(resolve(process.argv[2] ?? "dist/index.js")).href;
 const samples = Number(process.argv[3] ?? 20);
 assert.ok(Number.isSafeInteger(samples) && samples > 0);
-const { Akb, sqlite }: typeof import("../src/index.ts") = await import(lib);
+// Only the parent needs the writer when measuring the standalone reader.
+const writer = lib.endsWith("/read.js") ? new URL("index.js", lib).href : lib;
+const { Akb, sqlite }: typeof import("../src/index.ts") = await import(writer);
 const owner: Actor = { id: "owner", kind: "human", roles: ["owner"], audience: "restricted" };
 const dir = mkdtempSync(join(tmpdir(), "akb-cold-")), db = join(dir, "store.db");
 
@@ -40,27 +42,32 @@ const profile = `
     }
   });
 `;
-const probe = `
+const clock = `
   const [lib, db, op, start] = process.argv.slice(1);
   const elapsed = () => Number(process.hrtime.bigint() - BigInt(start)) / 1e6;
-  const startup = elapsed(), { Akb, sqlite } = await import(lib), imported = elapsed();
-  const kb = await Akb.open(sqlite(db)), opened = elapsed();
+`;
+const probe = clock + `
+  const startup = elapsed(), api = await import(lib), imported = elapsed();
+  const kb = api.Akb ? await api.Akb.open(api.sqlite(db)) : null, opened = elapsed();
   const actor = { id: "desk", kind: "agent", audience: "internal" };
-  const run = op === "get" ? () => kb.get(actor, "parcel.window")
-    : op === "read" ? () => kb.as(actor).read(["parcel.window@1"])
-    : () => kb.search(actor, "overnight");
+  const key = { get: "parcel.window", read: "parcel.window@1", search: "overnight" }[op];
+  const run = !kb ? () => api[op](db, actor, key)
+    : op === "read" ? () => kb.as(actor).read([key]) : () => kb[op](actor, key);
   const value = await run(), first = elapsed(), peakMiB = process.resourceUsage().maxRSS / 1024;
   if (!(op === "get" ? value?.data.value === 45 : op === "read" ? value.includes("Still current: parcel.window@1") :
     value[0]?.citation === "parcel.window@1")) throw new Error("unexpected answer");
   if (typeof files !== "undefined") console.log(JSON.stringify({ modules: files.size, wasm }));
   else {
-    await kb.warm();
-    const t = performance.now();
-    await run();
-    console.log(JSON.stringify({ first, startup, import: imported - startup, open: opened - imported,
-      operation: first - opened, peakMiB, warm: performance.now() - t }));
+    const times = { first, startup, import: imported - startup, peakMiB };
+    if (kb) {
+      await kb.warm();
+      const t = performance.now();
+      await run();
+      Object.assign(times, { open: opened - imported, operation: first - opened, warm: performance.now() - t });
+    } else times.openReadClose = first - imported;
+    console.log(JSON.stringify(times));
   }
-  await kb.close();
+  await kb?.close();
 `;
 
 try {
@@ -76,12 +83,17 @@ try {
     }
     assert.equal((await kb.warm()).entries, 20000);
   } finally { await kb.close(); }
-  console.log(process.version, cpus()[0]?.model, samples, "fresh processes + as many profiles per operation, ms except peakMiB and modules");
+  console.log(process.version, cpus()[0]?.model, samples, "fresh processes per operation, paired with empty Node and profiled separately. ms except peakMiB and modules");
   const rows: Record<string, { p50: number; p95: number }> = {};
   for (const op of ["get", "read", "search"]) {
     const run = (code: string): Record<string, number> => JSON.parse(execFileSync(process.execPath,
       ["--no-warnings", "--input-type=module", "-e", code, lib, db, op, String(process.hrtime.bigint())], { encoding: "utf8" }));
-    const data = Array.from({ length: samples }, () => ({ ...run(probe), ...run(profile + probe) }));
+    // Alternate which process starts first. Summarize paired differences, not differences of percentiles.
+    const empty = clock + "console.log(JSON.stringify({ empty: elapsed() }));";
+    const data: Record<string, number>[] = Array.from({ length: samples }, (_, i) => {
+      const pair = i % 2 ? { ...run(empty), ...run(probe) } : { ...run(probe), ...run(empty) };
+      return { ...pair, extra: pair.first! - pair.empty!, ...run(profile + probe) };
+    });
     for (const k of Object.keys(data[0]!)) {
       const sorted = data.map(d => d[k]!).sort((a, b) => a - b);
       const at = (p: number) => +sorted[Math.ceil(samples * p) - 1]!.toFixed(3);
