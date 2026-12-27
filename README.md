@@ -71,7 +71,19 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ### Read-only references in 0.11.0
 
-After `npm run build`, run `node --no-warnings bench/reference.ts 20` for 15 synthetic sections or append a path to a CLEO reference template. The benchmark checks every ID and section against direct text extraction and rebuilds in reverse order to check identical bytes. It measures fresh Node processes with a warm filesystem, including source hashing for the verified read. Warm lookups reuse a verified source digest. The agent and database measurements below cover earlier releases.
+All 15 section IDs and texts matched direct extraction from the public CLEO reference at `c04cc16a7c`. The 73,927-byte template produced 73,370 bytes of JSON, identical when rebuilt in reverse order.
+
+We ran 20 fresh Node 26.12.1 processes per mode with a warm filesystem. Verified lookup includes reading and hashing the source and checking the artifact.
+
+| Mode | Median ms | p95 ms | Median peak MiB |
+| --- | ---: | ---: | ---: |
+| Bare Node | 89.04 | 105.61 | 37.17 |
+| Read and scan text | 90.85 | 95.86 | 37.58 |
+| Verified lookup | 96.26 | 100.28 | 44.22 |
+
+In a running process, repeated scans of the template took 2.4554 µs per call and exact `get` took 0.0225 µs with an already verified source digest. The **109×** ratio applies only to these two warm operations. A fresh verified lookup took longer than reading the text directly. Offline search took 2.2558 µs and building the reference in memory took 203.6 µs. These are medians of batch averages. The comparison excludes a cached map, Git calls, network access and SQLite writes.
+
+After `npm run build`, run `node --no-warnings bench/reference.ts 20` for 15 synthetic sections or append the path to `packages/core/templates/CLEO-REFERENCE.md` from the indicated CLEO commit. The agent and database measurements below cover earlier releases.
 
 ### What it costs an agent
 
@@ -377,6 +389,43 @@ console.log(reader.get("publish").citation);
 Only regular `.md` and `.txt` blobs from that commit qualify. A dirty working copy cannot supply new text. The host should verify `reader.ids` against the complete expected set and compare every section with its approved input. Then publish the path and digest together in trusted release metadata. At runtime obtain the digest independently of the file. A branch switch, a reset to a different commit or a changed scope invalidates the next lookup. Git retains the decision history. Rebuild on release and after restoring the source.
 
 Use `checkGitIndex` before committing and in CI. It checks tracked filenames, including already tracked files that ignore rules would skip. Keep live databases, WALs and other side files outside Git. The check cannot identify a database disguised as arbitrary text or remove files already pushed.
+
+### Bind public Git documents to one project
+
+Use `GitDocs` when the host knows each approved document's permanent ID, current revision and lowercase SHA-256 of its exact committed UTF-8 bytes, including line endings. This adapter accepts **public documents only**. Each key, document ID and path must be unique in the manifest. The publisher must compare against the prior manifest, preserve `documentId` (CLEO’s `docUid`) across renames and increase the positive integer revision whenever the approved bytes change.
+
+```ts
+import { buildGitDocs, openGitDocs, type GitDocs } from "@cleocode/akb-core/git";
+import { readFileSync } from "node:fs";
+
+// Release job. Take the commit and document hash from an approved release record.
+const config: GitDocs = {
+  root: process.cwd(), projectId: "orchard", space: "project:orchard", audience: "public",
+  files: [{ key: "publish", documentId: "release-guide", path: "guides/publish.md",
+    title: "Publishing", rev: 3, sha256: process.env.APPROVED_DOCUMENT_SHA256! }]
+};
+const artifact = buildGitDocs(config, process.env.APPROVED_COMMIT!);
+
+// Server. The host authorizes the session and selects a protected release record.
+const currentPin = () => readFileSync(process.env.TRUSTED_PIN_FILE!, "utf8").trim() || null;
+const pin = currentPin();
+if (!pin) throw new Error("No approved release");
+const docs = openGitDocs(config, {
+  id: "public-reader", kind: "agent", projectId: "orchard",
+  audience: "public", spaces: ["project:orchard"]
+}, artifact.content, pin, currentPin);
+const guide = docs.get("publish");
+const hits = docs.search("release checks", 3);
+const check = docs.read("project:orchard/publish@2");
+```
+
+The server independently pins `artifact.digest` for the approved commit, project ID, space and complete manifest, including the file allowlist. Each document's `sha256` covers only its own bytes. The actor must match the project ID and its single project space, with no roles or `main` fallback. A mismatch raises `DENIED`. Protect the file itself and never accept a manifest or identity from a tool argument.
+
+Open verifies every selected Git blob once. Each valid read then checks HEAD and the optional `currentPin` callback. Return `null` on revoked access, missing approvals or unresolved upstream conflicts. Rotate the trusted pin on replacement, invalidate readers when permissions change and scope caches by project ID, space, authorized subject and pin. Discard cached readers on replacement or verification error.
+
+`get` returns the current text. Search returns snippets and scores. Each result carries the project, space, revision, citation and provenance with the document ID, path, commit and content digest. Keep the project ID with each citation. For revision 3, the example check reports `changed` and returns **current** text. This says only that 2 is lower than 3. Consult the authoritative history to prove revision 2 existed. An exact match reports `current`. Missing keys, malformed citations, future revisions and citations outside the bound space return `null`.
+
+A mismatch between the artifact bytes and pinned digest raises `BAD_DIGEST`. A changed HEAD or a mismatched or unavailable current pin raises `STALE_BASE`. Report the failure and stop until the authorized source can be verified. The standalone in-memory benchmark excludes these Git checks.
 
 ### Read a reference without Git or SQLite
 

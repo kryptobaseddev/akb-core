@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, rmdirSync, writeFileSync } from "node:fs";
+import { hash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildGitReference, checkGitIndex, gitSource } from "../src/git.ts";
+import { buildGitDocs, buildGitReference, checkGitIndex, gitSource, openGitDocs, type GitDocs } from "../src/git.ts";
 import { Akb, sqlite, type Actor } from "../src/index.ts";
 import { openReference } from "../src/reference.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
@@ -11,8 +12,8 @@ import { DRIVERS, tmp } from "./drivers.ts";
 const owner: Actor = { id: "publisher", kind: "human", roles: ["owner"], audience: "restricted", spaces: ["project:*", "main"] };
 const worker = (project: string): Actor => ({ id: "worker", kind: "agent", audience: "internal", spaces: ["project:" + project, "main"] });
 
-test("Git reads approved blobs, checks the scope, stops across checkouts and refuses tracked stores", () => {
-  const root = tmp(), path = "release guide.md", config = { root, scope: "orchard/project/docs", files: [{ id: "publish", path }] };
+function checkout() {
+  const root = tmp();
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (key.toUpperCase().startsWith("GIT_")) delete env[key];
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8",
@@ -26,6 +27,12 @@ test("Git reads approved blobs, checks the scope, stops across checkouts and ref
     git("commit", "--quiet", "-m", "review");
     return git("rev-parse", "HEAD");
   };
+  return { root, git, commit, env };
+}
+
+test("Git reads approved blobs, checks the scope, stops across checkouts and refuses tracked stores", () => {
+  const { root, git, commit, env } = checkout();
+  const path = "release guide.md", config = { root, scope: "orchard/project/docs", files: [{ id: "publish", path }] };
   const save = (text: string) => writeFileSync(join(root, path), text);
   save("Use staging first.\n");
   writeFileSync(join(root, "second.txt"), "📝\r\nNext line");
@@ -99,6 +106,79 @@ test("Git reads approved blobs, checks the scope, stops across checkouts and ref
   }
   const unsafe = commit();
   assert.throws(() => buildGitReference(config, unsafe), { code: "DENIED" });
+});
+
+test("public Git docs bind the portable project, space, approved bytes and current revision", () => {
+  const { root, commit } = checkout(), key = "publish", path = "guide.md", text = "📝 Staging first.\r\n";
+  const save = (value: string) => { writeFileSync(join(root, path), value); return commit(); };
+  const first = save(text), space = "project:orchard", projectId = "orchard-id";
+  const doc = { key, path, title: "Publish procedure", rev: 3, documentId: "doc-17", sha256: hash("sha256", text) };
+  const config: GitDocs = { root, space, projectId, audience: "public", files: [doc] };
+  const actor = { ...worker("orchard"), projectId, audience: "public", spaces: [space] };
+  const file = buildGitDocs(config, first);
+  const view = openGitDocs(config, actor, file.content, file.digest);
+  let pin: string | null = file.digest;
+  const pinned = openGitDocs(config, actor, file.content, file.digest, () => pin);
+  assert.equal(pinned.search("staging")[0]?.key, key);
+  pin = hash("sha256", "rotated");
+  assert.throws(() => pinned.get(key), { code: "STALE_BASE" });
+  pin = null;
+  assert.throws(() => pinned.read("project:orchard/publish@3"), { code: "STALE_BASE" });
+  writeFileSync(join(root, path), "private draft");
+  assert.equal(view.get(key)?.text, text);
+  writeFileSync(join(root, path), text);
+  const [hit] = view.search("staging");
+  assert.ok(hit && hit.key === key && hit.projectId === projectId && hit.space === space);
+  assert.equal(hit.citation, "project:orchard/publish@3");
+  assert.deepEqual(hit.citations, [hit.citation]);
+  assert.equal(hit.snippet, text);
+  assert.equal("text" in hit, false);
+  assert.deepEqual(hit.provenance, { documentId: doc.documentId, path, commit: first, digest: doc.sha256, algorithm: "sha256" });
+  assert.equal(view.get(key)?.text, text);
+  assert.equal(view.get("main/publish"), null);
+  assert.equal(view.read(hit.citation)?.status, "current");
+  const prior = view.read("project:orchard/publish@1");
+  assert.equal(prior?.status, "changed");
+  assert.equal(prior?.requestedCitation, "project:orchard/publish@1");
+  assert.equal(prior?.citation, hit.citation);
+  assert.equal(prior?.text, text);
+  for (const bad of ["publish@3", "main/publish@3", "project:quarry/publish@3", "project:orchard/missing@1",
+    "project:orchard/publish@0", "project:orchard/publish@03", "project:orchard/publish@4"])
+    assert.equal(view.read(bad), null);
+  for (const override of [{ projectId: "other" }, { roles: ["owner"] }, { audience: "internal" }, { spaces: ["main"] },
+    { spaces: ["project:quarry"] }, { spaces: ["project:*"] }, { spaces: [space, "main"] }])
+    assert.throws(() => openGitDocs(config, { ...actor, ...override }, file.content, file.digest), { code: "DENIED" });
+  for (const override of [{ audience: "restricted" }, { space: "main" }, { projectId: "other" }, { rev: 0 }, { redirect: "hidden" }])
+    assert.throws(() => buildGitDocs({ ...config, files: [{ ...doc, ...override }] }, first), { code: "INVALID" });
+  assert.throws(() => buildGitDocs({ ...config, space: "main" }, first), { code: "INVALID" });
+  assert.throws(() => buildGitDocs({ ...config, audience: "restricted" } as never, first), { code: "INVALID" });
+  assert.throws(() => buildGitDocs({ ...config, files: [{ ...doc, sha256: hash("sha256", text.trim()) }] }, first), { code: "BAD_DIGEST" });
+  assert.throws(() => openGitDocs(config, actor, file.content + " ", file.digest), { code: "BAD_DIGEST" });
+  const forged = file.content.replace("Staging first", "Skip staging");
+  assert.throws(() => openGitDocs(config, actor, forged, hash("sha256", forged)), { code: "STALE_BASE" });
+  const other = { ...config, projectId: "other" };
+  assert.notEqual(buildGitDocs(other, first).source, file.source);
+  assert.throws(() => openGitDocs(other, { ...actor, projectId: "other" }, file.content, file.digest), { code: "STALE_BASE" });
+  for (const override of [{ rev: 4 }, { documentId: "other" }, { title: "Hidden" }])
+    assert.throws(() => openGitDocs({ ...config, files: [{ ...doc, ...override }] }, actor, file.content, file.digest), { code: "STALE_BASE" });
+  renameSync(join(root, ".git"), join(root, "offline"));
+  try {
+    assert.throws(() => view.get("missing"), { code: "STALE_BASE" });
+    assert.throws(() => view.search("staging"), { code: "STALE_BASE" });
+  } finally { renameSync(join(root, "offline"), join(root, ".git")); }
+  writeFileSync(join(root, "another.md"), "Unrelated change");
+  const newer = buildGitDocs(config, commit());
+  assert.notEqual(newer.digest, file.digest);
+  assert.throws(() => openGitDocs(config, actor, file.content, newer.digest), { code: "BAD_DIGEST" });
+  assert.throws(() => openGitDocs(config, actor, file.content, file.digest), { code: "STALE_BASE" });
+  assert.throws(() => view.get(hit.key), { code: "STALE_BASE" });
+  const fresh = openGitDocs(config, actor, newer.content, newer.digest);
+  assert.equal(fresh.search("staging")[0]?.key, key);
+  const change = save("Replacement");
+  assert.throws(() => fresh.get(key), { code: "STALE_BASE" });
+  assert.throws(() => fresh.search("staging"), { code: "STALE_BASE" });
+  assert.throws(() => fresh.read(hit.citation), { code: "STALE_BASE" });
+  assert.throws(() => buildGitDocs(config, change), { code: "BAD_DIGEST" });
 });
 
 test("a live WAL makes immutable delivery unsafe, a bare copy can be older, a verified restore is current", async () => {

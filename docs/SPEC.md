@@ -574,6 +574,12 @@ The README has timings. `AGENTS.md` lists what to build next.
 
 `node --no-warnings bench/reference.ts 20` after a build compares fresh Node processes for empty startup, direct text extraction and verified lookup. Supply a template path as the last argument to use actual sections. The benchmark checks IDs, exact text and deterministic rebuilds. The warm timings reuse the verified source digest.
 
+For the public CLEO template at `c04cc16a7c`, all 15 IDs and section texts matched direct extraction. Reversing the input order produced the same 73,370-byte artifact from 73,927 bytes of source. The source SHA-256 was `5e468b4f17b4f8e814940e7bb022384d7de1578571d3bb45880fbc615091f84c`.
+
+With 20 fresh Node 26.12.1 processes per mode and a warm filesystem, median and p95 startup through first answer were 90.85 and 95.86 ms for direct extraction, and 96.26 and 100.28 ms for verified lookup including source hashing. Bare Node took 89.04 and 105.61 ms. Median peak memory was 37.17 MiB for bare Node, 37.58 MiB for direct extraction and 44.22 MiB for verified lookup.
+
+Warm medians of batch averages were 2.4554 µs per text scan, 0.0225 µs per exact lookup with a verified digest already in memory, 2.2558 µs per offline search and 203.6 µs per in-memory build. Only the warm scan and exact lookup show a ratio of about 109×. The experiment excludes a cached map baseline, Git calls, network access and SQLite writes.
+
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
