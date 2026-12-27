@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildGitReference, checkGitIndex, gitSource } from "../src/git.ts";
@@ -13,19 +13,35 @@ const worker = (project: string): Actor => ({ id: "worker", kind: "agent", audie
 
 test("Git reads approved blobs, checks the scope, stops across checkouts and refuses tracked stores", () => {
   const root = tmp(), path = "release guide.md", config = { root, scope: "orchard/project/docs", files: [{ id: "publish", path }] };
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.toUpperCase().startsWith("GIT_")) delete env[key];
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8",
-    env: { ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-config") } }).trim();
+    env: { ...env, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-config") } }).trim();
   git("init", "--quiet", "-b", "stable");
-  const commit = () => {
-    git("add", "-A");
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "review");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  git("config", "core.autocrlf", "false");
+  const commit = (all = true) => {
+    if (all) git("add", "-A");
+    git("commit", "--quiet", "-m", "review");
     return git("rev-parse", "HEAD");
   };
   const save = (text: string) => writeFileSync(join(root, path), text);
   save("Use staging first.\n");
+  writeFileSync(join(root, "second.txt"), "📝\r\nNext line");
   const first = commit(), file = buildGitReference(config, first);
   const reader = openReference(file.content, file.digest, () => gitSource(config));
+  const multi = buildGitReference({ ...config, files: [{ id: "second", path: "second.txt" }, ...config.files] }, first);
+  const both = openReference(multi.content, multi.digest, () => multi.source);
+  assert.equal(both.get("second").text, "📝\r\nNext line");
+  assert.equal(both.get("publish").text, "Use staging first.\n");
+  const child = join(root, "nested");
+  mkdirSync(join(child, ".git"), { recursive: true });
+  assert.throws(() => gitSource({ ...config, root: child }), { code: "INVALID" });
+  rmdirSync(join(child, ".git"));
+  rmdirSync(child);
   save("unreviewed draft");
+  git("add", path);
   assert.deepEqual(buildGitReference(config, first), file);
   assert.equal(reader.get("publish").text, "Use staging first.\n");
   for (const scope of ["orchard/global/docs", "orchard/project/decisions", "quarry/project/docs"])
@@ -45,9 +61,36 @@ test("Git reads approved blobs, checks the scope, stops across checkouts and ref
   const retired = commit();
   assert.throws(() => reader.get("publish"), { code: "STALE_BASE" });
   assert.throws(() => buildGitReference(config, retired), { code: "NOT_FOUND" });
+  assert.throws(() => git("merge", "--no-edit", "--no-commit", "next"));
+  assert.throws(() => gitSource(config), { code: "CONFLICT" });
+  git("merge", "--abort");
+  const target = git("rev-parse", "HEAD:second.txt");
+  git("update-index", "--add", "--cacheinfo", "120000," + target + "," + path);
+  const link = commit(false);
+  assert.throws(() => buildGitReference(config, link), { code: "NOT_FOUND" });
+  git("rm", "-q", "--cached", path);
+  for (const content of ["", "SQLite format 3\0binary", Buffer.from([255])]) {
+    writeFileSync(join(root, path), content);
+    const damaged = commit();
+    assert.throws(() => buildGitReference(config, damaged), { code: "INVALID" });
+  }
   save("Use staging.");
   mkdirSync(join(root, ".cleo"));
   writeFileSync(join(root, ".gitignore"), "*.db\n*.sqlite3-*\n");
+  const previous = process.env.GIT_INDEX_FILE;
+  try {
+    const index = join(root, ".git", "partial-index");
+    process.env.GIT_INDEX_FILE = index;
+    env.GIT_INDEX_FILE = index;
+    git("update-index", "--add", "--cacheinfo", "100644," + target + ",hidden.sqlite");
+    assert.throws(() => checkGitIndex(root), { code: "DENIED" });
+    delete process.env.GIT_INDEX_FILE;
+    delete env.GIT_INDEX_FILE;
+    checkGitIndex(root);
+  } finally {
+    if (previous === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = previous;
+  }
   for (const p of [".cleo/cleo.db", "data.sqlite3-wal", "data.sqlite-shm", "store.DB-journal"]) {
     writeFileSync(join(root, p), "fake store");
     git("add", "-f", p);

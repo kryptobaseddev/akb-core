@@ -61,12 +61,16 @@ if (process.argv[2] === "--publish") {
   });
 
   test("both boundaries refuse empty, malformed and duplicate sections, stale or damaged files", () => {
-    for (const bad of [[], [rows[0], rows[0]], [{ id: "../bad", text: "x" }], [{ id: "a", text: " " }],
+    for (const bad of [[], [null], [{ text: "missing id" }], [{ id: "../bad", text: "x" }], [{ id: "a", text: " " }],
       [{ id: "a", text: "\ud800" }], [{ id: "a", text: 3 }], [{ id: "a", text: "x", title: false }]]) {
-      assert.throws(() => buildReference(bad as never, source));
+      assert.throws(() => buildReference(bad as never, source), { code: "INVALID" });
       const raw = JSON.stringify({ format: 1, source, sections: bad });
-      assert.throws(() => openReference(raw, sha256(raw), () => source));
+      assert.throws(() => openReference(raw, sha256(raw), () => source), { code: "INVALID" });
     }
+    const duplicate = [...rows, { id: "ui.layers", text: "conflicting text" }];
+    const raw = JSON.stringify({ format: 1, source, sections: duplicate });
+    assert.throws(() => buildReference(duplicate, source), { code: "DUPLICATE" });
+    assert.throws(() => openReference(raw, sha256(raw), () => source), { code: "DUPLICATE" });
     for (const bad of ["bad", "", "a".repeat(63)]) assert.throws(() => buildReference(rows, bad), { code: "BAD_DIGEST" });
     for (const raw of ["{", "null", '{"format":2}', '{"format":1}']) assert.throws(() => openReference(raw, sha256(raw), () => source));
     assert.throws(() => openReference(file.content + " ", file.digest, () => source), { code: "BAD_DIGEST" });

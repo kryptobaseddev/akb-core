@@ -1,3 +1,36 @@
+# From 0.10 to 0.11
+
+Pin `npm install --save-exact @cleocode/akb-core@0.11.0`. AKB keeps database format 2. The optional reference file has its own format 1. It needs no SQLite connection or migration. Build and read with the same pinned package. See the [Git and standalone examples](../README.md#ship-approved-text-from-git).
+
+## Shipping a reference
+
+- Compile approved sections with `buildReference` from the main package, or read an explicit list of committed files with `buildGitReference` from `@cleocode/akb-core/git`. Use one artifact per project and audience. Treat it as plaintext. The host grants access before calling `openReference` from `@cleocode/akb-core/reference` or passing the reader to `referenceMcpServer` from `@cleocode/akb-core/mcp`.
+- Verify the sorted ID set, text and source against the approved input. A matching hash cannot prove the extractor included the right sections. Publish the artifact path and SHA-256 digest together via trusted release metadata separate from the file. Recompute the source digest after every change, including rollback and retirement. A host reading a checkout can pass `() => gitSource(config)`.
+- Catch errors by `code` across the standalone bundle boundary. Handle missing files (`ENOENT`), absent sections (`NOT_FOUND`), damaged or unsupported inputs (`BAD_DIGEST`, `INVALID`, `DUPLICATE`, `STORE_FORMAT`) and unavailable or changed sources (`STALE_BASE`). Announce the fallback and read the current approved source directly. Stop if its authority or contents cannot be established.
+- Retain the Git commit and the source digest with a decision citation. The reference exposes a single approved state. Use Git history for older text, or `kb.history` for decisions managed by the database.
+
+## SQLite recovery and rollback
+
+Keep live stores and their side files outside Git. Ignore `*.db`, `*.sqlite`, `*.sqlite3` and their `-*` variants. Run `checkGitIndex` from the Git entry point before committing and in CI. Ignore patterns cannot untrack earlier commits. If a database is already tracked, stop writers and verify a separate backup before any branch switch or index cleanup. Review earlier disclosures separately.
+
+A shipped SQLite copy now fails with `BUSY` if a `-wal`, `-shm` or `-journal` file exists. Never delete these files to force an open. For live data, use `sqlite(path, { readOnly: true })`. Copying the main file alone can silently omit committed changes even when the copy opens. Keep a portable `akb dump` and a separate trusted `kb.checkpoint()`. Restore to a separate destination. Verify integrity and compare the checkpoint before accepting the restore. A result of `older` or `forked` requires reconciliation.
+
+To roll back the reference, load current verified source text directly or select a previously verified artifact that still matches it. To roll back the package, remove imports of the new APIs and pin 0.10.0. Keep using the live reader on active databases. The earlier release lacks the new side-file guard.
+
+## CLEO and Nexus Cloud
+
+CLEO owns its live task and memory stores. Use approved CLI exports or `cleo docs fetch <slug> --full` for a managed document and check its version and digest. Keep the Git mirror and the canonical document in agreement. A reference build never needs direct access to `cleo.db`. Keep generated files outside `.cleo/`, which may be included in cloud checkpoints.
+
+For machine-only data, use local retrieval and local model processing. Private Git remotes, hosted prompts and cloud synchronization all send data off-device. The AKB package signs in to no service.
+
+For CLEO 2026.12.19, inspect `cleo login --help`, `cleo project link --help` and `cleo sync enable --help` locally first. Signing in inside a project can link it, back it up and enable both project and global sync. After obtaining authorization for the transfer, verify the account, devices, project identity and sharing settings. `cleo cloud status` contacts Nexus. A project link sends the ID and plaintext label. Checkpoints may carry project memory, managed documents and ordinary files in `.cleo/`. Keys are escrowed by Nexus. Confirm that the recipients, backup model and scope are acceptable before enabling uploads.
+
+On an approved, linked project with a verified local backup, `cleo sync enable push --scope project` can upload immediately. `cleo cloud sync --scope project` can also apply incoming changes. Inspect held rows, refusals, conflicts and attachment warnings before rebuilding. Project scope on that command leaves other sessions and existing global sync settings in place. A zero lag count cannot prove every change applied. If freshness is uncertain, have the host return `null` and block decisions that require the missing knowledge. Synchronizing a CLEO project does not mirror the Git repositories beneath it.
+
+## Measuring the upgrade
+
+Run `node --no-warnings bench/reference.ts 20` after building. Fresh-process results include Node startup and source hashing on the verified path. Repeated exact reads reuse a verified digest. Previous release measurements follow under their original versions.
+
 # From 0.9 to 0.10
 
 The store stays at format 2. Keep a verified backup before the first open, including any live SQLite WAL. A stopped writer and a consistent snapshot are the safest way to copy a file. Run `akb dump before.json` for a portable copy. Check your schema and restore procedure on a separate database.

@@ -69,6 +69,10 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ## What was measured
 
+### Read-only references in 0.11.0
+
+After `npm run build`, run `node --no-warnings bench/reference.ts 20` for 15 synthetic sections or append a path to a CLEO reference template. The benchmark checks every ID and section against direct text extraction and rebuilds in reverse order to check identical bytes. It measures fresh Node processes with a warm filesystem, including source hashing for the verified read. Warm lookups reuse a verified source digest. The agent and database measurements below cover earlier releases.
+
 ### What it costs an agent
 
 We gave Haiku and Sonnet the same 18 shop jobs once per version. Code checked answers, sources and stored changes. The 0.8.0 package used its thirteen tools. The 0.10.0 candidate at `3f72caf`, before the later offline and indexed search changes, used prompt-first lookup and one compact tool for tasks needing it. Totals include input, cache reads and creation, and output. The seven direct lookups are part of the 18 jobs.
@@ -148,7 +152,7 @@ Milliseconds with 20,000 entries on SQLite, Node 26, Apple M5 Pro. Each 0.10.0 f
 | Recheck after a change | 0.32 | 0.77 | 0.821 |
 | Memory at the end, Node included | 378 MB | 441 MB | 438 MB |
 
-For this workload the worklist stayed close to 0.9.0, while one-by-one writes and history verification took longer. `npm run bench` times this version on your machine.
+For this workload the 0.10.0 worklist stayed close to 0.9.0, while one-by-one writes and history verification took longer. `npm run bench` times the installed checkout on your machine.
 
 Every write is checked, logged and committed before it returns, and writes that wait for each other share a commit. On macOS a commit survives a crash of the program, but SQLite's default there may not survive a power cut.
 
@@ -347,6 +351,81 @@ await kb.embedPending();   // after publishing: sends new text to that service a
 
 Questions and entries of every audience are sent to the service you name. If it fails or is slow, search goes on by words. For anything else, pass your own `{ model, embed(texts) }`.
 
+### Ship approved text from Git
+
+Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
+
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.11.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+
+```js
+import { writeReference } from "@cleocode/akb-core";
+import { buildGitReference, checkGitIndex, gitSource } from "@cleocode/akb-core/git";
+import { openReference } from "@cleocode/akb-core/reference";
+import { readFileSync } from "node:fs";
+
+const config = {
+  root: process.cwd(), scope: "orchard/project/internal",
+  files: [{ id: "publish", path: "guides/publish.md" }]
+};
+checkGitIndex(config.root);
+const file = buildGitReference(config, process.env.APPROVED_COMMIT);
+const path = await writeReference(process.env.PRIVATE_OUTPUT, file);
+const reader = openReference(readFileSync(path), file.digest, () => gitSource(config));
+console.log(reader.get("publish").citation);
+```
+
+Only regular `.md` and `.txt` blobs from that commit qualify. A dirty working copy cannot supply new text. The host should verify `reader.ids` against the complete expected set and compare every section with its approved input. Then publish the path and digest together in trusted release metadata. At runtime obtain the digest independently of the file. A branch switch, a reset to a different commit or a changed scope invalidates the next lookup. Git retains the decision history. Rebuild on release and after restoring the source.
+
+Use `checkGitIndex` before committing and in CI. It checks tracked filenames, including already tracked files that ignore rules would skip. Keep live databases, WALs and other side files outside Git. The check cannot identify a database disguised as arbitrary text or remove files already pushed.
+
+### Read a reference without Git or SQLite
+
+A host can compile approved sections directly. Here one UTF-8 source supplies one public section. When combining sources, bind the project, audience, ID mapping and every approved input into the source digest.
+
+```js
+import { hash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { buildReference } from "@cleocode/akb-core";
+import { openReference } from "@cleocode/akb-core/reference";
+import { referenceMcpServer } from "@cleocode/akb-core/mcp";
+
+const readSource = () => readFileSync("publish.md");
+const bytes = readSource();
+const decode = bytes => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+const file = buildReference([{ id: "publish", text: decode(bytes) }], hash("sha256", bytes));
+const reader = openReference(file.content, file.digest, () => hash("sha256", readSource()));
+const procedure = reader.get("publish");
+const matches = reader.search("release checks", 3);
+const server = referenceMcpServer(reader);
+```
+
+The standalone reader checks the pinned artifact hash on open, then calls the source function on open and every access to `ids`, `get` or `search`. The source digest alone cannot prove that an extractor supplied the right text. During the build, compare each returned section byte-for-byte with the canonical input and reject missing or extra IDs.
+
+Return `null` while the source is unavailable, damaged or in conflict, or when a sync operation is pending or refused. A cached digest is safe only while the host can guarantee the source is unchanged. The MCP server exposes only `akb_get` and `akb_search`.
+
+For a required instruction, use its exact ID. In the single-section example below, the host's `approvedBytes()` returns current, verified source bytes or `null` when unavailable, unapproved or conflicted. The fallback reports even a missing file (`ENOENT`) and stops if it cannot obtain approved text.
+
+```js
+function publishProcedure(path, pinnedDigest, approvedBytes) {
+  const current = () => {
+    const bytes = approvedBytes();
+    if (!bytes) throw new Error("No approved procedure available");
+    return bytes;
+  };
+  try {
+    const ref = openReference(readFileSync(path), pinnedDigest, () => hash("sha256", current()));
+    return ref.get("publish").text;
+  } catch (error) {
+    console.warn("Reference failed, checking the approved source", error.code ?? "INVALID");
+    const text = decode(current());
+    if (!text.trim()) throw new Error("Empty procedure");
+    return text;
+  }
+}
+```
+
+A search miss never lifts a stop or approval requirement. See [upgrade and recovery](docs/UPGRADE.md) for CLEO and Nexus Cloud precautions.
+
 ### Short-lived SQLite readers
 
 `@cleocode/akb-core/read` is one JavaScript file. It opens an existing SQLite database read-only, sees the live WAL and closes the connection after each call. Use `get` for one key and `read` to check a citation. Neither builds the search index. Servers doing repeated reads can keep one `Akb` open.
@@ -452,7 +531,7 @@ The library enforces identity, audience, spaces and policy. The database does no
 
 ## More
 
-- [docs/UPGRADE.md](docs/UPGRADE.md): coming from 0.8 or 0.9, and going back
+- [Upgrading from 0.8, 0.9 or 0.10 and rolling back](docs/UPGRADE.md)
 - [docs/SPEC.md](docs/SPEC.md): the design, the reasons for it and the known limits
 - [AGENTS.md](AGENTS.md): how to work on this code
 - [schema/core.yaml](schema/core.yaml): every core kind, audience, space and rule
