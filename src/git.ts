@@ -163,7 +163,8 @@ export function openGitDocs(config: GitDocs, actor: Actor & { projectId: string 
       const row = ref.get(key);
       return { ...describe(row), text: row.text };
     } catch (e) {
-      if (e instanceof AkbError && e.code === "NOT_FOUND") return null;
+      // The standalone reader in the installed package has its own AkbError class.
+      if (e instanceof Error && "code" in e && e.code === "NOT_FOUND") return null;
       throw e;
     }
   };

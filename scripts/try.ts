@@ -14,11 +14,13 @@ if (!text.includes("30") || !(await kb.as(me).check(citations, "message-1")).ok)
 await kb.close();
 `;
 const reference = `import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { buildReference, writeReference } from "@cleocode/akb-core";
-import { buildGitReference, checkGitIndex, gitSource } from "@cleocode/akb-core/git";
+import { buildGitDocs, buildGitReference, checkGitIndex, gitSource, openGitDocs } from "@cleocode/akb-core/git";
 for (const fn of [buildGitReference, checkGitIndex, gitSource]) assert.equal(typeof fn, "function");
 const text = "Verify staging.\\r\\n";
 let source = hash("sha256", text);
@@ -36,6 +38,30 @@ assert.equal(reader.get("publish").text, text);
 source = hash("sha256", "new revision");
 assert.throws(() => sync.get("publish"), { code: "STALE_BASE" });
 assert.throws(() => reader.get("publish"), { code: "STALE_BASE" });
+const root = resolve("checkout"), path = "guide.md", projectId = "fixture", space = "project:orchard";
+mkdirSync(root);
+const env = { ...process.env };
+for (const key of Object.keys(env)) if (key.toUpperCase().startsWith("GIT_")) delete env[key];
+const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", timeout: 10000,
+  env: { ...env, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: resolve(root, "no-config") } }).trim();
+git("init", "--quiet");
+git("config", "core.autocrlf", "false");
+writeFileSync(resolve(root, path), text);
+git("add", path);
+git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "review");
+const config = { root, projectId, space, audience: "public",
+  files: [{ key: "publish", documentId: "guide", path, rev: 1, sha256: hash("sha256", text) }] };
+const actor = { id: "reader", projectId, kind: "human", audience: "public", spaces: [space] };
+const docs = buildGitDocs(config, git("rev-parse", "HEAD"));
+let pin = docs.digest;
+const view = openGitDocs(config, actor, docs.content, docs.digest, () => pin);
+assert.equal(view.get("publish").text, text);
+assert.equal(view.read(space + "/publish@1").status, "current");
+assert.equal(view.get("missing"), null);
+assert.equal(view.read(space + "/missing@1"), null);
+pin = hash("sha256", "changed pin");
+assert.throws(() => view.get("missing"), { code: "STALE_BASE" });
+assert.throws(() => view.read(space + "/publish@1"), { code: "STALE_BASE" });
 `;
 try {
   writeFileSync(join(dir, "package.json"), '{"type":"module"}'); writeFileSync(join(dir, "app.ts"), app);
