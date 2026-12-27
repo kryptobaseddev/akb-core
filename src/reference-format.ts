@@ -9,7 +9,9 @@ export const REFERENCE_FORMAT = 1;
 
 export function sectionsOf(rows: readonly JsonValue[], source: JsonValue | undefined) {
   if (typeof source !== "string" || !SHA256_HEX.test(source)) throw new AkbError("BAD_DIGEST", "expected a source SHA-256");
-  if (!Array.isArray(rows) || !rows.length || rows.length > MOST.sections) throw new AkbError("INVALID", "invalid reference size");
+  // Keep the array guard's mutable element type out of the readonly JSON loop.
+  const input = rows;
+  if (!Array.isArray(input) || !rows.length || rows.length > MOST.sections) throw new AkbError("INVALID", "invalid reference size");
   const sections = new Map<string, Section>();
   let bytes = 0;
   for (const row of rows) {
