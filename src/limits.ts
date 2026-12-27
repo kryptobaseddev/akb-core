@@ -11,6 +11,10 @@ export const RECENT_MS = 60 * 1000;
 
 /** The longest a caller may send, in characters, or in items where the name is a plural. */
 export const MOST = {
+  /** A shipped reference fits in one read and one kernel batch. */
+  sections: 2_000, referenceBytes: 16_000_000,
+  /** A local Git object read should finish even on a slow disk. */
+  gitTimeout: 10_000,
   key: 200, name: 100, title: 500, slug: 100, time: 40, tags: 100, distinctFrom: 100, distinctName: 400,
   /** One entry's data, and one whole change set. */
   data: 1_000_000, changeSet: 64_000_000,

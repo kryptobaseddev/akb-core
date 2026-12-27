@@ -104,6 +104,12 @@ const pause = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms); });
  * `shipped` opens a finished copy that nobody writes, such as one deployed with a website, even from a read-only folder.
  */
 export function sqlite(path: string, opts: { shipped?: boolean; readOnly?: boolean } = {}): Driver {
+  // Immutable SQLite ignores recovery files. Only a closed, self-contained copy is safe here.
+  if (opts.shipped) {
+    const file = realpathSync(path);
+    if (["-wal", "-shm", "-journal"].some(s => existsSync(file + s)))
+      throw new AkbError("BUSY", "unfinished SQLite copy, use readOnly for a live store");
+  }
   // Loaded on use, so the package also works where only another driver is available.
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const at = opts.shipped ? new URL(`${pathToFileURL(path).href}?immutable=1`) : path;
