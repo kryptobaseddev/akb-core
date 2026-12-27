@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/akb-core",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Knowledge and memory for AI agents, as one TypeScript package: typed, dated, reviewed and searchable, on SQLite or Postgres.",
   "keywords": [
     "ai",
@@ -33,6 +33,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./git": {
+      "types": "./dist/git.d.ts",
+      "default": "./dist/git.js"
+    },
+    "./reference": {
+      "types": "./dist/reference.d.ts",
+      "default": "./dist/reference.js"
     },
     "./read": {
       "types": "./dist/read.d.ts",

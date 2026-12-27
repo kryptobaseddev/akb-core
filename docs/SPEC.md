@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Describes release 0.10.0 · December 2026
+Describes release 0.11.0 · December 2026
 
 ## 1. What AKB is
 
@@ -438,6 +438,21 @@ An import is an ordinary change set, so it passes the same policy and checks. `-
 
 `importRecords` previews one ordered batch per space and checks its digest before applying. Source ids, dates and predecessor ids are in the change reason. Source documents travel as evidence. The source date sets the default start date. Replacements refer to earlier records in the same batch. Retrying unchanged input returns the original decisions. Reserve the `migration-` run prefix, save the receipt and check pending proposals separately from publications when reversing a run.
 
+### Shipped text references
+
+A reference is a replaceable, read-only view of approved text for **one audience**. Its standalone reader opens no database. The host controls who receives the file and verifies every section against the authoritative source before shipping. Anyone with the JSON can read all its contents.
+
+1. The host chooses the project, scope, audience and set of IDs. `buildReference(sections, source)` accepts a nonempty list of `{ id, text, title? }` and a lowercase SHA-256 hex digest of the authoritative input. For a single fixed public template this can be the digest of its original UTF-8 bytes. For multiple sources, bind each record's project, scope, table, stable ID and content to the digest. Keep global and project knowledge separate.
+2. Format 1 is canonical UTF-8 JSON with `format`, `source` and `sections` sorted by ID. Section text preserves whitespace and line endings. IDs use the same syntax as AKB keys. Duplicates, blank text and malformed Unicode fail the build. The limits are 2,000 sections, 16,000,000 bytes for the encoded file, 200 characters per ID, 500 per title and 1,000,000 per text in JavaScript string lengths.
+3. `writeReference` uses the same temporary file, flush and rename path as the saved search index. Only switch trusted release metadata to the new path and digest after verification. Retain the old file for existing readers. A killed writer may leave a temporary file. Exclude builders before removing such files from a dedicated directory.
+4. `openReference(bytes, digest, currentSource)` verifies the artifact bytes against the host's independently pinned digest. On open and on every `ids`, `get` and `search`, it compares the embedded source digest against the host's current value. An unavailable, throwing or mismatched source fails with `STALE_BASE`. The host must return `null` on a damaged store, conflicting change or refused apply. A zero lag count alone cannot establish freshness.
+5. Before releasing, compare the frozen, sorted `ids` with an independently enumerated set of required IDs. Check every `get(id).text` against the canonical source. A correct source digest cannot catch a faulty extractor. A reference citation combines the ID, `@` and the lowercase SHA-256 of the canonical section including any title. Retain the source digest alongside it for provenance. The citation identifies content and is distinct from a database revision number.
+6. Exact lookup returns a section or raises `NOT_FOUND`. Offline keyword search builds the kernel index on first use. The dedicated `referenceMcpServer` exposes only `akb_get` and `akb_search`. The host must select the permitted reference before opening the server. For required instructions, use exact lookup and visibly fall back to the current approved text on any failure. Stop if that text is unavailable. Search cannot waive an approval or a stop.
+
+The optional Git adapter checks out no files. `buildGitReference` checks HEAD against a trusted commit, reads the selected regular Markdown or text blobs outside `.cleo/` and checks the source again. `gitSource` binds the commit, scope and ordered file mapping. Changes to the working copy enter only after review, commit and rebuild. `checkGitIndex` rejects tracked database names and side files. The build checks the selected commit's tree too. These filename checks cannot remove earlier commits or detect every renamed database.
+
+Keep live SQLite files out of Git. A `shipped: true` open refuses a copy with a WAL, shared-memory file or rollback journal beside it. A stripped copy can still be incomplete. Compare an independently saved checkpoint, verify integrity and use a consistent backup or AKB dump for recovery. For a live store use `readOnly: true`, which follows the WAL.
+
 ## 8. Storage: SQLite first
 
 Start with SQLite, and move to Postgres only when more than one server must write. `akb dump` and `akb restore` carry everything across, history and hashes included. A store made by an older release is refused by name; dump it with that release and restore it with this one.
@@ -555,11 +570,21 @@ The test matrix includes Node’s SQLite, better-sqlite3, Postgres compiled to W
 
 The README has timings. `AGENTS.md` lists what to build next.
 
+### Measuring a shipped reference
+
+`node --no-warnings bench/reference.ts 20` after a build compares fresh Node processes for empty startup, direct text extraction and verified lookup. Supply a template path as the last argument to use actual sections. The benchmark checks IDs, exact text and deterministic rebuilds. The warm timings reuse the verified source digest.
+
+For the public CLEO template at `c04cc16a7c`, all 15 IDs and section texts matched direct extraction. Reversing the input order produced the same 73,370-byte artifact from 73,927 bytes of source. The source SHA-256 was `5e468b4f17b4f8e814940e7bb022384d7de1578571d3bb45880fbc615091f84c`.
+
+With 20 fresh Node 26.12.1 processes per mode and a warm filesystem, median and p95 startup through first answer were 90.85 and 95.86 ms for direct extraction, and 96.26 and 100.28 ms for verified lookup including source hashing. Bare Node took 89.04 and 105.61 ms. Median peak memory was 37.17 MiB for bare Node, 37.58 MiB for direct extraction and 44.22 MiB for verified lookup.
+
+Warm medians of batch averages were 2.4554 µs per text scan, 0.0225 µs per exact lookup with a verified digest already in memory, 2.2558 µs per offline search and 203.6 µs per in-memory build. Only the warm scan and exact lookup show a ratio of about 109×. The experiment excludes a cached map baseline, Git calls, network access and SQLite writes.
+
 ### Known limits
 
 - Evidence is only as honest as the agent citing it, until the app supplies the `checkEvidence` hook that confirms a source exists.
 - Without a matching saved index, a new process builds the full search index on demand.
-- The current state must fit in memory. The median memory use at the end of three SQLite benchmark runs with 20,000 entries was 438 MB, Node included.
+- The current state must fit in memory. The median memory use at the end of three 0.10.0 SQLite benchmark runs with 20,000 entries was 438 MB, Node included.
 - The words of an entry that was retired or hidden can affect the scores of others for up to 60 seconds. The entry itself is gone from results at once.
 - `forget` does not reach reviewers' comments, and a hash of the idempotency key stays, or the key itself if its call also wrote something that stays. Keep personal data out of both.
 - The search for pairs that read alike stops at 100,000 candidates and says so.

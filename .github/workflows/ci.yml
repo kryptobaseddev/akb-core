@@ -34,6 +34,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add wasm32-unknown-unknown
       - run: npm ci
       - run: npm run build
+      - name: Measure verified delivery on synthetic reference sections
+        if: matrix.node == '24'
+        run: node --no-warnings bench/reference.ts 10
+      - name: Refuse tracked SQLite databases and side files
+        run: node --input-type=module -e "import { checkGitIndex } from '@cleocode/akb-core/git'; checkGitIndex('.')"
       - run: npm run check
       - run: npm test
         env: { TEST_POSTGRES: "postgres://postgres:test@localhost:5432/postgres" }

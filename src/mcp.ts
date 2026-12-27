@@ -1,8 +1,33 @@
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { z } from "zod";
 import type { Actor, Akb } from "./engine.ts";
+import { MOST, TOOL } from "./limits.ts";
+import { KEY } from "./names.ts";
+import type { Reference } from "./reference.ts";
 import { Stopped, refusal, toolset, type ToolSet } from "./tools.ts";
 import { AkbError, errorOf } from "./util.ts";
 import { VERSION } from "./version.ts";
+
+/** One approved reference per audience. This server has no connection to a writable store. */
+export function referenceMcpServer(reference: Reference): McpServer {
+  const server = new McpServer({ name: "akb-reference", version: VERSION });
+  const annotations = { readOnlyHint: true, destructiveHint: false };
+  const answer = (run: () => object) => {
+    try { return { content: [{ type: "text" as const, text: JSON.stringify(run()) }] }; }
+    catch (e) {
+      // The standalone reader has its own copy of AkbError.
+      const code = e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : "INVALID";
+      return { isError: true, content: [{ type: "text" as const, text: code }] };
+    }
+  };
+  server.registerTool("akb_get", { description: "Read a reference section by exact ID.", annotations,
+    inputSchema: z.strictObject({ id: z.string().max(MOST.key).regex(KEY) }) },
+    ({ id }) => answer(() => reference.get(id)));
+  server.registerTool("akb_search", { description: "Find reference sections by words.", annotations,
+    inputSchema: z.strictObject({ query: z.string().max(MOST.question), limit: z.int().positive().max(TOOL.search).optional() }) },
+    ({ query, limit }) => answer(() => reference.search(query, limit)));
+  return server;
+}
 
 /** One server per caller: the actor is fixed here by the host and cannot be changed by a tool argument. */
 export function akbMcpServer<K extends object>(kb: Akb<K>, actor: Actor, opts: { tools?: ToolSet } = {}): McpServer {

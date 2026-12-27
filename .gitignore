@@ -5,5 +5,9 @@ src/kernel-wasm.ts
 *.tgz
 *.db
 *.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 .DS_Store
 .env*

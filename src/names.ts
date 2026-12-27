@@ -28,6 +28,9 @@ export const SPACE = new RegExp(`^${SPACE_SHAPE}$`);
 export const KEY_PATTERN = `^${KEY_SHAPE}$`;
 export const KEY = new RegExp(KEY_PATTERN);
 export const SHA256_HEX = /^[a-f0-9]{64}$/;
+export const GIT_COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+export const STORE_FILE = /\.(?:db|sqlite3?)(?:-.*)?$/i;
+export const REFERENCE_FILE = /\.(?:md|txt)$/i;
 /** A fact embedded in text: {{returns.window}}. */
 export const REF = new RegExp(`\\{\\{\\s*(${KEY_SHAPE})\\s*\\}\\}`, "g");
 

@@ -66,3 +66,42 @@ if (process.argv[2] === "--build-index") {
   assert.equal((await kb.search(owner, "overnight", { index }))[0]?.citation, "parcel.rate@1");
   assert.equal(load.mock.calls[0]?.result, true);
 });
+
+if (process.argv[2] !== "--build-index") test("a refused rename accepts only an identical private publication", async t => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "akb-collision-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const index = { digest: "a".repeat(64), content: "café\n" }, path = await writeSearchIndex(dir, index);
+  const rename = fs.rename, publish = () => writeSearchIndex(dir, index);
+  const collision = Object.assign(new Error("rename refused"), { code: "EPERM" });
+  fs.rename = async () => { throw collision; };
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await publish(), path);
+    collision.code = "EEXIST";
+    assert.equal(await publish(), path);
+    collision.code = "EIO";
+    const refused = () => assert.rejects(publish(), e => e === collision);
+    await refused();
+    collision.code = "EPERM";
+    await fs.writeFile(path, "cafè\n");
+    await refused();
+    assert.equal(await fs.readFile(path, "utf8"), "cafè\n");
+    await fs.rm(path);
+    await refused();
+    if (process.platform !== "win32") {
+      await fs.writeFile(path, index.content, { mode: 0o600 });
+      await fs.chmod(path, 0o644);
+      await refused();
+      await fs.chmod(path, 0o600);
+      const other = join(dir, "other");
+      await fs.link(path, other);
+      await refused();
+      await fs.rm(path);
+      await fs.symlink(other, path);
+      await refused();
+      await fs.rm(path);
+      await fs.rm(other);
+    }
+    assert.deepEqual(await fs.readdir(dir), []);
+  } finally { fs.rename = rename; syncBuiltinESMExports(); }
+});
