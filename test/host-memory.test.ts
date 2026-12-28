@@ -335,7 +335,7 @@ if (process.argv[2] === "--carry") {
     assert.match((await kb.get(loader, A.observation("O-1"), o1))!.data.text, /Moved while nobody carried/);
     whole(await prove(kb, loader, read()));
     // So many rows that the ledger is in parts, and every one of them comes back.
-    assert.ok((await kb.list(loader, { spaces: [A.space], prefix: "host.ledger.", limit: 1000 })).length > 1);
+    assert.ok((await kb.list(loader, { spaces: [A.space], prefix: "host.ledger", limit: 1000 })).length > 1);
     assert.deepEqual(await writeBack(kb, loader, "project-a", blank(s).db), { written: rows, left: [] });
     const head = await kb.head(), last = await carry(kb, loader, read());
     assert.deepEqual([last.receipts, last.same], [[], rows]);
@@ -557,7 +557,14 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([to.db.prepare("SELECT count(*) AS n FROM brain_learnings").get()!.n, to.rows(), back.written], [0, s.read().rows.length - STAYS - 1, s.read().rows.length - STAYS - 1]);
     // Small again, it is carried and comes back.
     change(s.path, "UPDATE brain_learnings SET insight='Short' WHERE id='L-1'");
+    // To tell readers again of what was closed to them takes a person, and until then the old bytes are still the ones here.
+    const small = await carry(kb, loader, s.read()), wait = blank(s.path), [asked] = small.receipts.filter((r) => r.pending).flatMap((r) => r.ids);
+    assert.match(found(small, id("project-a", "brain_learnings", "L-1")), /waits for a person to agree/);
+    assert.deepEqual((await writeBack(kb, loader, "project-a", wait.db)).left.map((x) => x.row), [l1]);
+    assert.deepEqual((await carry(kb, loader, s.read())).receipts, []);
+    await kb.review(person, asked!, "approve");
     await carry(kb, loader, s.read());
+    whole(await prove(kb, loader, s.read()));
     const all = blank(s.path);
     assert.deepEqual((await writeBack(kb, loader, "project-a", all.db)).left, []);
     assert.equal(all.db.prepare("SELECT insight FROM brain_learnings").get()!.insight, "Short");
