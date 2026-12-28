@@ -57,6 +57,29 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`the review screen 
     await kb.close();
   });
 
+  test("the period an author read is shown, and holds when a reviewer approves", async () => {
+    const { kb, get, post } = await setup(), read = { from: null, to: null }, id: string[] = [];
+    for (const key of ["points.rule", "returns.window"]) id.push((await kb.submit(who.bot!, { reason: "Memo", evidence, ops: [{ op: "update", key, base: 1, read, set: { audience: "public" } }] })).id);
+    await kb.submit(who.olivia!, { reason: "x", ops: [{ op: "retire", key: "points.rule", base: 1, from: "2099-01-01" }] });
+    for (const c of (await get("olivia", "/api/pending")).body.changes) assert.ok(c.entries[0].notes.includes("When the author read this, it applied without an end. Approving it will be refused if that has changed.") && !c.entries[0].fields.some((f: any) => f.field === "read"), JSON.stringify(c.entries[0]));
+    assert.deepEqual([(await post("olivia", "/review", { id: id[0], decision: "approve" })).body.status, (await post("olivia", "/review", { id: id[1], decision: "approve" })).body.status], ["stale", "published"]);
+    await kb.close();
+  });
+
+  test("the period that was read is shown only to those who may read that version", async () => {
+    const { kb, get } = await setup(), day = "2026-02-03", say = (op: object) => kb.submit(who.olivia!, { reason: "Opened", evidence, ops: [op as never] });
+    await say({ op: "create", key: "office.address", kind: "fact", title: "Office address", audience: "restricted", valid: { from: day }, data: { value: "9 Mill Lane" } });
+    const old = (await kb.get(who.olivia!, "office.address"))!; assert.match(old.valid.from!, /^2026-02-03/);
+    const { id } = await say({ op: "update", key: "office.address", base: 1, read: old.valid, set: { audience: "internal", data: { value: "2 High Street" } } });
+    const own = (await kb.published(who.nina!)).find((c) => c.id === id)!, op = own.ops[0]!; assert.deepEqual([op.op, op.op === "update" && op.base, "read" in op], ["update", 1, false]);
+    const seen = [await kb.published(who.nina!), await kb.pending(who.nina!), await kb.history(who.nina!, "office.address"), await kb.trace(who.nina!, "office.address"), await kb.get(who.nina!, "office.address"), await kb.worklist(who.nina!), (await get("nina", "/api/published")).body, (await get("nina", "/api/entry?key=office.address")).body];
+    for (const [i, x] of seen.entries()) assert.doesNotMatch(JSON.stringify(x), /2026-02-03|Mill Lane|the author read this/, String(i));
+    // It is stored as it was sent, and whoever may read the version sees it.
+    const full = (await kb.published(who.omar!)).find((c) => c.id === id)!.ops[0]!; assert.deepEqual(full.op === "update" && full.read, old.valid);
+    assert.match(JSON.stringify((await get("omar", "/api/published")).body), /2026-02-03/); assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
   test("a rejection reaches its author with the reason", async () => {
     const { kb, post } = await setup(), { id } = await kb.submit(who.bot!, { reason: "Points memo", evidence, ops: [{ op: "retire", key: "points.rule", base: 1 }] });
     assert.equal((await post("olivia", "/review", { id, decision: "reject", comment: "The memo is about gift cards" })).body.status, "rejected");
@@ -181,7 +204,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what someone may n
         // Someone who has not read an entry gets back what they came with.
         _moved: async (a, x) => (await kb._moved(a, { space, key: x.key, rev: 1, citations: [cited(x), "margin.other@1"] } as unknown as Entry, new Set())).moved,
         _versions: async (a, x) => (await kb._versions(a, space, x.key)).live, "_versions, at a change": async (a, x) => (await kb._versions(a, space, x.key, { after: 1, at: 1 })).live,
-        _ended: (a, x) => kb._ended(a, space, x.key),
+        _edited: async (a, x) => { const { now: _, ...what } = await kb._edited(a, space, x.key); return what; }, "_edited, at a change": async (a, x) => { const { now: _, ...what } = await kb._edited(a, space, x.key, {}, 1); return what; }, _waits: (a) => kb._waits(a, "x"),
         _submitAll: (a, x) => kb._submitAll(a, [{ reason: "x", evidence, ops: [{ op: "verify", key: x.key, space, base: 1 }] }]), _sent: (a, x) => kb._sent(a, [{ key: x.run, sent: x.done }]),
         _marks: async (a, x) => [...await kb._marks(a, space, x.key, 1)], _same: (a, x) => kb._same(a, space, x.key, 1, 1),
         _publishRehearsal: (a, x) => kb._publishRehearsal(a, x.waits),
@@ -213,6 +236,20 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what someone may n
       await kb.closeSignal(boss, report); assert.deepEqual((await kb.worklist(boss)).signals.filter((s) => s.id === report), []);
       await kb.close();
     }
+  });
+
+  test("the page shows a change to whoever may read the versions it is about", async () => {
+    const kb = await Akb.open(await open()), { get } = screenOf(kb), rule = (statement: string) => ({ data: { statement } }), send = (a: Actor, reason: string, op: object) => kb.submit(a, { reason, evidence, ops: [op as never] });
+    await send(who.olivia!, "Set up", { op: "create", key: "rate.card", kind: "policy", title: "Rates", audience: "restricted", ...rule("Early words") });
+    await send(who.olivia!, "Early edit", { op: "update", key: "rate.card", base: 1, set: rule("Early words, again") }); await send({ ...who.bot!, audience: "restricted" }, "Early draft", { op: "update", key: "rate.card", base: 2, set: rule("Early words, drafted") });
+    await send(who.olivia!, "Opened", { op: "update", key: "rate.card", base: 2, set: { audience: "internal", ...rule("Open words") } }); await send(who.bot!, "Late draft", { op: "update", key: "rate.card", base: 3, set: rule("Open words, drafted") });
+    const reasons = async (as: string, path: string) => (await get(as, path)).body.changes.map((c: any) => c.reason);
+    assert.deepEqual([await reasons("nina", "/api/published"), await reasons("nina", "/api/pending")], [["Opened"], ["Late draft"]]); assert.deepEqual([await reasons("omar", "/api/published"), await reasons("omar", "/api/pending")], [["Opened", "Early edit", "Set up"], ["Early draft", "Late draft"]]);
+    const pages = async (as: string) => JSON.stringify(await Promise.all(["published", "pending", "attention", "entry?key=rate.card"].map(async (x) => (await get(as, `/api/${x}`)).body)));
+    assert.doesNotMatch(await pages("nina"), /Early/); assert.match(await pages("omar"), /Early words, drafted/);
+    const field = async (as: string, path: string) => (await get(as, path)).body.changes.flatMap((c: any) => c.entries[0].fields.filter((f: any) => f.field === "statement").map((f: any) => [f.before, f.after]));
+    assert.deepEqual([await field("nina", "/api/published"), await field("nina", "/api/pending")], [[[null, "Open words"]], [["Open words", "Open words, drafted"]]]);
+    await kb.close();
   });
 
   test("someone who sees part of a change can neither undo it nor learn of it", async () => {
@@ -400,11 +437,13 @@ describe("the screen in a page", () => {
       kind: ["policy", "fact", /fact/], title: ["Points", "Other title", /Other title/], data: [{ statement: "2 points." }, { statement: "9 points." }, /9/], audience: [undefined, "public", /Public: anyone can read this/],
       tags: [undefined, ["loyalty"], /tags.*loyalty/], pinned: [undefined, true, /Pinned: everyone who may read this gets it with every question/], override: [undefined, true, /Overrides the standing version/], correct: [undefined, true, /Corrects the past too/],
       valid: [undefined, { from: "2030-01-01", to: "2031-01-01" }, /Applies from 2030-01-01 until 2031-01-01/], from: [undefined, "2030-01-01", /Stops applying on 2030-01-01/],
+      read: [undefined, { from: "2030-01-01", to: "2031-01-01" }, /When the author read this, it applied from 2030-01-01 until 2031-01-01\. Approving it will be refused if that has changed\./],
       distinct_from: [undefined, ["points.other"], /different topic from points\.other/], replaces: [[{ key: "a.a", base: 1 }], [{ key: "returns.rule", base: 1 }], /Replaces returns\.rule/],
     };
     /** The same for the parts inside a part, and for what stands beside the changes. */
     const inner: Record<string, [other: object, shows: RegExp]> = {
       "valid.from": [{ valid: { from: "2030-01-01" } }, /Applies from 2030-01-01\./], "valid.to": [{ valid: { to: "2031-01-01" } }, /Applies until 2031-01-01\./],
+      "read.from": [{ read: { from: "2030-01-01", to: null } }, /it applied from 2030-01-01 without an end\./], "read.to": [{ read: { from: null, to: "2031-01-01" } }, /it applied until 2031-01-01\./],
       "replaces.space": [{ space: "project:x", replaces: [{ space: "project:x", key: "a.a", base: 1 }] }, /Replaces project:x\/a\.a/], "replaces.key": [{ replaces: [{ key: "returns.rule", base: 1 }] }, /Replaces returns\.rule/], "replaces.base": [{ replaces: [{ key: "points.rule", base: 1 }] }, /written for version 1 of points\.rule, and what it would change now is version 2/],
     };
     const beside: Record<string, [other: object, shows: RegExp | null]> = {

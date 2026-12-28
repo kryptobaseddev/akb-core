@@ -119,7 +119,7 @@ Search ranks by words, which is exact, fast and explainable, and misses an entry
 | The entry | `phrasings`: how someone who has not seen the entry would ask | Whoever publishes the entry |
 
 - The question leads. Each other wording counts for 0.4 of it, and an entry that several of them find rises. That weight was chosen on public data sets that people wrote, not on our own.
-- Phrasings are searched like a headline. Prompt text leaves them out, so they cost no tokens. `learn` adds new ones to those already there.
+- Phrasings are searched like a headline. Prompt text leaves them out, so they cost no tokens. `learn` adds new ones to those of the version it edits, and starts again from what the entry says by then when someone else changes or ends it at the same moment.
 - An embedding model remains optional. We measured six, from 1 MB to 1.1 GB. The two we tried beside other wordings on public data (MiniLM and BGE small) added 0.01 or less in ranking quality, so none ships.
 - With an embedder, the other wordings are compared by meaning too. If the embedder fails, search goes on by words and warns once.
 
@@ -243,7 +243,11 @@ Every change is a change set: one or more operations with a reason and evidence,
 
 ### What happens to a change set
 
-1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again. An entry that has ended comes back with the text that is named: the newest, scheduled and temporary ones included, or what it said last. Where the change leaves the choice between the two open, `write` and `learn` show both with their dates and ask. To take the older one, name it in `write` and put the newer in `replaces`. A text that was undone does not come back.
+1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again. Every version counts for this, whoever may read it, so none is replaced unnoticed. Whether a change is refused can therefore depend on a version its author may not read. The refusal gives the newest that both the caller and the author may read. A change limited to the time of one version needs only that one as its base. An entry that has ended comes back with the text that is named: the newest, scheduled and temporary ones included, or what it said last. Where the change leaves the choice between the two open, `write` and `learn` show both with their dates and ask. To take the older one, name it in `write` and put the newer in `replaces`. A text that was undone does not come back.
+
+   Ending an entry makes no revision, so the revision alone does not show that someone ended it. An edit without dates keeps an end still to come, but brings an entry that has already ended back from now on. An edit with dates sets the period anew, so it can also undo an end still to come. To have both refused when they publish at once, give `read` in the `update`: the entry's `valid` as it was read, both `from` and `to`. If no period of the `base` revision that the author may read is still exactly that, the answer is `STALE_BASE`. An entry that was ended before it ever applied has no period left: any `read` is refused, and an edit that means to bring it back leaves `read` out. Whoever may see the change but not the `base` revision is not shown its `read`.
+
+   A change that waited for review needs no `read` for what happened while it waited. If it would put back time that was taken from the entry since it was sent, it goes stale, with or without dates. The same holds for each entry a waiting `supersede` replaces, or its old name would answer again after someone ended it. A `verify` that names the version its own change set makes goes stale too if the entry got another version since it was sent. Only time the author may read counts. An edit without dates that waited also never applies for time the entry did not have when the edit was sent. If the entry has run out by the approval, or an end it had was taken back, the edit goes stale. If it had already ended when the edit was sent, the edit brings it back from the approval on, without an end unless its kind expires. Dates in the edit say what is meant and are not held to this. An end set before the change was sent is only checked against `read`, and `supersede` has no `read`: replacing an entry that has already ended is allowed.
 2. **Policy.** The first matching rule says publish now, wait for reviewers, or refuse. The strictest answer across the set wins, and a stricter `approval` also applies to changes already waiting. Every version a change replaces or hides must meet the rule for that version, scheduled and temporary ones included. One that would hide an entry in `main` its author may not read always waits, for whoever could judge any entry there, and the answer does not say why. A fact that a policy or decision embeds is judged as part of it.
 3. **Rehearsal.** A change that needs review is fully tried and rolled back first, so a broken one fails for its author and not the reviewer.
 4. **Consistency.** Before anything commits: fields are valid, no name carries a version, no duplicate exists, every embedded fact has a value for the whole period, everything an entry rests on (`depends_on`) is there for as long as the entry is, and nothing leaks to a wider audience. A tie that was already broken, as an erasure can leave it, or a package that says it needs something from elsewhere, does not stop an unrelated edit.
@@ -336,8 +340,8 @@ So nobody can switch `team` off alone, by editing the file, importing a package 
 | Call | What it gives |
 | --- | --- |
 | `changes(actor, { since })` | What is new, changed, ended or scheduled since a change number or a time, with each entry before and after. Versions that started or ended by their dates count too. The cost follows what changed, not what was read |
-| `trace(actor, key)` | Where the version in force comes from: sources, author, approvals, confirmations, open reports, and what embeds it or rests on it. Who and why are for staff |
-| `published(actor, { before })` | Published change sets, newest first, page by page. Agents see only their own |
+| `trace(actor, key)` | Where the version in force comes from: sources, author, approvals, confirmations, open reports, and what embeds it or rests on it. Who and why are for staff who may see the whole change set |
+| `published(actor, { before })` | Published change sets, newest first, page by page. Only those whose every part the caller may see ([how that is decided](#6-time-history-and-undo)). Agents see only their own |
 | `withdraw(actor, id)` | Takes back a change of the caller's own that still waits |
 
 ### Policy that ships
@@ -372,6 +376,7 @@ await kb.get(actor, "returns.window", { at: "2026-12-10", known: 412 });   // as
 ```
 
 - **Who may read the past is decided today.** Once an entry is restricted, its earlier versions are too, in `at`, `known`, history and `changes`.
+- **A change is for those who may read what it is about.** `published`, `pending`, `review`, `undo` and the review screen judge each part of a change set twice: by what the entry says today, and by the versions of the part itself. For a published edit those are the versions it wrote, so one that opens an entry is shown to those it was opened to, without the `read` period and without the names of fields it took out. For an end, a confirmation or a replacement they are the versions it touched. A change that has not been published also counts by the `base` it names. Of what was erased, every version counts. If one part is not for the caller, the whole change set is as good as not there. A version it wrote still shows to those who may read that version, but `trace`, `history`, `read` with `why` and the review screen then leave out its reason, run, sources, author and approvers, and the name of who confirmed something in it. `ask`, `changes` and the public pages never give any of these for a change. A reviewer therefore needs access to the base as well as to the new text. There is one exception: authors still hear about their own rejected and overtaken changes in the worklist. An author who loses access to an entry can still withdraw a waiting change to it by its id through the host.
 - **A past version speaks for its own time.** With `known`, its source, author, confirmations, reports and marks, and what rests on it, are those of that moment. `trace` and `history` take `known` too.
 - **Scheduled changes need no timer.** A holiday policy is published early and takes effect by its dates.
 - **What is to come is told.** `ask` and `read` add a line to an entry with a scheduled change, `From 2027-03-01 fee.cod@2: 1 eur → 2 eur`, and nothing to any other. One too long for a line is cut, has no revision number and says how to read it. A version the reader may not see is not mentioned.
@@ -530,7 +535,7 @@ With `maxBytes`, context counts UTF-8 bytes of whole entries and separators. If 
 | `akb_search` | Finds entries by word, other wordings, misspelling, meaning or situation |
 | `akb_get` | Reads one entry, for any date |
 | `akb_list` | Browses keys by prefix, kind or tag, page by page with `after` |
-| `akb_history` | Shows every version, with who and why |
+| `akb_history` | Shows every version, with who and why where the caller may see the whole change set |
 | `akb_describe` | Lists the kinds and fields an agent may write |
 | `akb_learn` | Records one fact or answer: creates, updates or confirms it, and returns what it said before and who can read it. `note` says when it replaced other text that the session had not shown, and where to see it |
 | `akb_remember` | Keeps a note, episode, lesson or preference in private memory |
@@ -540,7 +545,7 @@ With `maxBytes`, context counts UTF-8 bytes of whole entries and separators. If 
 | `akb_check` | Confirms citations are current, and records what a reply relied on |
 | `akb_worklist` | Lists what needs attention |
 
-Errors come back with a stable code and the way to fix them, such as `CONFLICT` with both texts, or `STALE_BASE` with the current revision. An agent can correct itself without a person.
+Errors come back with a stable code and the way to fix them, such as `CONFLICT` with both texts, or `STALE_BASE` with the newest revision that the caller may read. An agent can correct itself without a person.
 
 ### The maintenance loop
 

@@ -41,7 +41,7 @@ export type CreateFields<K extends object = CoreKinds> = { [N in keyof K & strin
 export type Op<K extends object = CoreKinds, D = Loose> =
   | ({ op: "create" } & CreateFields<K>)
   | ({ op: "supersede"; replaces: { space?: string; key: string; base: number }[] } & CreateFields<K>)
-  | ({ op: "update"; base: number; correct?: boolean; distinct_from?: string[]; set: { title?: string; audience?: string; tags?: string[]; pinned?: boolean; data?: D } } & Common)
+  | ({ op: "update"; base: number; /** `valid` of the entry as it was read. Refuses the edit when that has changed: ending an entry makes no revision, so `base` cannot tell. */ read?: { from: string | null; to: string | null }; correct?: boolean; distinct_from?: string[]; set: { title?: string; audience?: string; tags?: string[]; pinned?: boolean; data?: D } } & Common)
   | { op: "retire"; space?: string; key: string; base: number; from?: string }
   | { op: "verify"; space?: string; key: string; base: number };
 export type Submission<K extends object = CoreKinds> = { ops: Op<K>[]; reason: string; evidence?: Evidence[]; run?: string; idempotency_key?: string };
@@ -125,7 +125,8 @@ export type OpenOptions = {
 
 type Ctx = { db: Db; schema: Schema; now: string; /** Periods this change put in force and took out again. Nobody ever saw them, so the states in the log do not tell of them. */ empty?: number;
   /** What `#lives` read for one submission, so deciding, comparing and publishing share it. `#put` and `#cut` drop what they change. */ lives?: Map<string, Promise<Live[]>>;
-  /** Why a submission is refused, so far, and the keys of its changes that were left out for that. Nothing is said of what only follows from their absence. */ wrong?: AkbError[]; without?: Set<string> };
+  /** Why a submission is refused, so far, and the keys of its changes that were left out for that. Nothing is said of what only follows from their absence. */ wrong?: AkbError[]; without?: Set<string>;
+  /** For each change, the revision whose text the caller made it from, where it was worked out here. Never kept. */ built?: (number | undefined)[] };
 /** A change to an entry of any kind the schema knows. */
 export type ContentOp = Op<Record<string, Json>, Json>;
 /** What `forget` did. */
@@ -153,6 +154,8 @@ type EntryName = Pick<EntryRow, "id" | "space" | "key" | "kind">;
 type Live = RevisionRow & { pid: string; pl: Layer; pf: string; pt: string };
 /** An entry with who may read what is in force or to come, or its last version when there is nothing. */
 type Standing = { e: EntryRow; lives: Pick<Live, "pl" | "pf" | "pt" | "audience">[]; last: { audience: string }[] };
+/** A version that an edit builds on or could bring back, with the time it was for. */
+type Reached = { rev: number; from: string | null; to: string | null };
 /** What deciding on versions needs to know of each. */
 type Span = Pick<Live, "id" | "rev" | "pl" | "pf" | "pt">;
 /** A version as a reviewer reads it. */
@@ -210,7 +213,7 @@ const made = { ...keyed, valid: Valid, override: z.boolean().optional(), kind: t
 const Changes = z.array(z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("create"), ...made }),
   z.strictObject({ op: z.literal("supersede"), ...made, replaces: z.array(z.strictObject({ ...keyed, base: revision })).min(1) }),
-  z.strictObject({ op: z.literal("update"), ...keyed, valid: Valid, override: z.boolean().optional(), base: revision, correct: z.boolean().optional(), distinct_from: Others,
+  z.strictObject({ op: z.literal("update"), ...keyed, valid: Valid, override: z.boolean().optional(), base: revision, read: z.strictObject({ from: text(MOST.time).nullable(), to: text(MOST.time).nullable() }).optional(), correct: z.boolean().optional(), distinct_from: Others,
     set: z.strictObject({ title: text(MOST.title).optional(), audience: text(MOST.name).optional(), tags: Tags.optional(), pinned: z.boolean().optional(), data: Data.optional() }) }),
   z.strictObject({ op: z.literal("retire"), ...keyed, base: revision, from: time }),
   z.strictObject({ op: z.literal("verify"), ...keyed, base: revision }),
@@ -244,13 +247,17 @@ const stateHash = (e: Pick<EntryRow, "space" | "key" | "kind" | "managed_by">, s
 const rounded = (score: number) => Math.round(score * LIKENESS_PARTS) / LIKENESS_PARTS;
 /** Is something published for the whole of this stretch? */
 const layerOf = (o: { override?: boolean }): Layer => o.override ? OVERRIDE : STANDING;
-const holds = (live: Span[], [from, to]: Stretch) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
+const holds = (live: Pick<Span, "pf" | "pt">[], [from, to]: Stretch) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
+/** What is left of these versions once a stretch of one layer is cleared, or of both. */
+const cleared = <L extends Span>(live: L[], [a, b]: Stretch, layer?: Layer): L[] => live.flatMap((p) => (layer !== undefined && p.pl !== layer) || p.pf >= b || p.pt <= a ? [p] : [...(p.pf < a ? [{ ...p, pt: a }] : []), ...(b < p.pt ? [{ ...p, pf: b }] : [])]);
 /** The caller must have read what it changes. Naming the newest version always does; so does naming the only one touched. Gives the version it should have read, or undefined when it did. */
 function overtaken(op: Touch, base: number, s: { max: number; live: Set<number> }, reach: Reach<Span>): number | undefined {
   const top = s.live.size ? Math.max(...s.live) : s.max, meets = [...new Set([...(reach.content ? [reach.content] : []), ...reach.cut].map((p) => p.rev))].filter((r) => r <= s.max);
   const read = op.op === "verify" ? reach.cut.length > 0 : base === top || (meets.every((r) => r === base) && (meets.length > 0 || s.live.has(base)));
   return read ? undefined : op.op !== "verify" && meets.length === 1 ? meets[0] ?? top : top;
 }
+/** The refusal of a change whose base has been overtaken. `told` is the newest version that whoever hears it may read. Where they named that one already, there is no other to name, and what gets them on is a change to the time of one version. */
+const outdated = (name: string, told: number, base: number) => new AkbError("STALE_BASE", told === base ? `${name} no longer applies for the time this change was based on; read it again and redo the change, or limit the change to the time of one version, with from and to` : `${name} is at revision ${told}, not ${base}; read it again and redo the change`, { current: told });
 /** Said with every answer of `undoRun`, so its silence about what the caller may not see misleads nobody. */
 export const UNDO_RUN_NOTE = "Undoes the changes in this run that you may see in full. Others are neither undone nor listed, so this cannot confirm that the whole run is undone. To be sure, use access to every audience and space.";
 /** Refuses text that holds a mark, for wherever a mark means nothing. */
@@ -396,7 +403,9 @@ export class Akb<K extends object = CoreKinds> {
     const byKey = async (where: string[], list: string[]) => {
       const news = list.filter((k) => !asked.has(`${where} ${k}`));
       for (const k of news) asked.add(`${where} ${k}`);
-      return news.length ? (await c.db.all(`SELECT id FROM akb_entry WHERE space IN (${marks(where.length)}) AND key IN (${marks(news.length)})`, [...where, ...news])).map((r) => r.id) : [];
+      const found: string[] = [];
+      for (const part of chunks(news)) for (const r of await c.db.all(`SELECT id FROM akb_entry WHERE space IN (${marks(where.length)}) AND key IN (${marks(part.length)})`, [...where, ...part])) found.push(r.id);
+      return found;
     };
     if (keys.length) ids = [...ids, ...await byKey(spaces, keys)];
     const read = new Set(ids);
@@ -756,30 +765,30 @@ export class Akb<K extends object = CoreKinds> {
       this.#allowed(actor, c.schema, space);
       const e = KEY.test(key) ? await this.#entry(c, space, key) : undefined;
       if (!e) return [];
-      const staff = isStaff(c.schema, actor);
       const lives = (await this.#lives(c, e.id)).filter((p) => p.pt > c.now), then = opts.known === undefined ? undefined : await this.#asOf(c, opts.known);
       const live = new Set((then ? await c.db.all("SELECT r.rev FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) AND p.valid_to>?", [e.id, then.seq, then.seq, then.now]) : lives).map((p) => p.rev));
       const kind = c.schema.kind(e.kind), v = new View(c.schema);
-      const rows = await c.db.all(`SELECT r.*, cs.reason, cs.run, cs.published_seq AS written FROM akb_revision r JOIN akb_changeset cs ON cs.id=r.changeset_id WHERE r.entry_id=? ORDER BY r.rev DESC`, [e.id]);
+      const rows = await c.db.all(`SELECT r.*, cs.published_seq AS written FROM akb_revision r JOIN akb_changeset cs ON cs.id=r.changeset_id WHERE r.entry_id=? ORDER BY r.rev DESC`, [e.id]);
       // Whoever may not read what it says today, or said last, does not read what it said before.
       const today = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0] ?? rows[0];
       if (!today || !c.schema.canRead(actor.audience, today.audience)) return [];
       const out = [], open = rows.filter((x) => c.schema.canRead(actor.audience, x.audience) && (!then || (x.written !== null && x.written <= then.seq))).map((r) => ({ r, data: v.visible(kind, parsed(r.data), r.audience, actor.audience) }));
       const names = v.seesAll(actor) ? [] : [...new Set(open.flatMap(({ data }) => [...refsIn(data), ...v.related(kind, data)]))], near = names.length ? await this.#slice(c, around(space), names, LATEST, c.now) : v;
+      const told = await this.#told(c, actor, open.map(({ r }) => r.changeset_id));
       for (const { r, data } of open) {
-        const reviews = await c.db.all("SELECT reviewer_id FROM akb_review WHERE changeset_id=? AND decision='approve'", [r.changeset_id]);
-        out.push({ citation: cite(space, key, r.rev), rev: r.rev, at: r.recorded_at, /** In force or scheduled. */ live: live.has(r.rev), kind: e.kind, author: staff ? r.author_id : null, approved_by: staff ? reviews.map((x) => x.reviewer_id) : [], reason: staff ? r.reason : null, run: staff ? r.run : null, changeset: r.changeset_id, title: r.title, audience: r.audience, tags: parsed(r.tags), pinned: r.pinned === 1, override: r.layer === OVERRIDE, data: near.written(actor, space, kind, data, cite(space, key, r.rev), r.valid_from > c.now ? r.valid_from : c.now, c.now), erased: r.erased_at !== null });
+        const from = told.get(r.changeset_id);
+        out.push({ citation: cite(space, key, r.rev), rev: r.rev, at: r.recorded_at, /** In force or scheduled. */ live: live.has(r.rev), kind: e.kind, author: from ? r.author_id : null, approved_by: from?.by ?? [], reason: from?.cs.reason ?? null, run: from?.cs.run ?? null, changeset: r.changeset_id, title: r.title, audience: r.audience, tags: parsed(r.tags), pinned: r.pinned === 1, override: r.layer === OVERRIDE, data: near.written(actor, space, kind, data, cite(space, key, r.rev), r.valid_from > c.now ? r.valid_from : c.now, c.now), erased: r.erased_at !== null });
       }
       return out;
     });
   }
 
-  /** Where the version a read with the same `at` and `known` finds comes from: its sources, who wrote, approved and confirmed it, and what rests on it, as known then. Who and why are for staff. */
+  /** Where the version a read with the same `at` and `known` finds comes from: its sources, who wrote, approved and confirmed it, and what rests on it, as known then. Who and why are for staff who may see the whole change set. */
   async trace(actor: Actor, key: string, opts: Omit<ReadOptions, "raw"> = {}): Promise<Trace | null> {
     // What rests on it may be in any space of the caller.
     const { v, at, now } = opts.known === undefined ? await this.#moment(opts.at) : await this.#state(actor, { ...opts, spaces: [...new Set([...opts.spaces ?? [], ...this.#lookIn(actor, this.#schema)])] }), found = v.seen(actor, this.#lookIn(actor, v.schema, opts.spaces), key, at, now);
     if (!found) return null;
-    const { entry: e, period: { rev } } = found, staff = isStaff(v.schema, actor);
+    const { entry: e, period: { rev } } = found;
     const naming = (u: Held, p: Found["period"], keys: (data: Json) => string[]) => keys(v.visible(v.schema.kind(u.kind), p.rev.data, p.rev.audience, actor.audience)).some((k) => v.seen(actor, around(u.space), k, at, now)?.entry === e);
     // Only the copies in memory know who names what. The past is looked through.
     const users = v instanceof Snapshot ? v.users(e, at, actor) : [...v.byId.values()].flatMap((entry) => { const period = v.inForce(entry, at); return period && naming(entry, period, (d) => v.related(v.schema.kind(entry.kind), d)) ? [{ entry, period }] : []; });
@@ -790,12 +799,12 @@ export class Akb<K extends object = CoreKinds> {
     }).sort();
     return this.#read(async (c) => {
       const seq = await this.#seqAt(c, opts.known), { opened, closed } = opts.known === undefined ? {} : await this.#reportsSince(c, seq);
-      const cs = must((await c.db.all("SELECT cs.* FROM akb_changeset cs JOIN akb_revision r ON r.changeset_id=cs.id WHERE r.id=?", [rev.id]))[0], "a change set"), open = staff && await this.#sees(c, actor, cs);
-      const by = (await c.db.all("SELECT reviewer_id FROM akb_review WHERE changeset_id=? AND decision='approve' ORDER BY at", [cs.id])).map((r) => r.reviewer_id);
-      const confirmed = await c.db.all("SELECT v.by_id, v.by_kind, v.at FROM akb_verification v JOIN akb_changeset c ON c.published_seq=v.seq WHERE v.revision_id=? AND v.seq<=? AND (c.undone_seq IS NULL OR c.undone_seq>?) ORDER BY v.seq", [rev.id, seq, seq]);
+      const { changeset_id: wrote } = must((await c.db.all("SELECT changeset_id FROM akb_revision WHERE id=?", [rev.id]))[0], "a revision");
+      const confirmed = await c.db.all("SELECT v.by_id, v.by_kind, v.at, c.id AS sent FROM akb_verification v JOIN akb_changeset c ON c.published_seq=v.seq WHERE v.revision_id=? AND v.seq<=? AND (c.undone_seq IS NULL OR c.undone_seq>?) ORDER BY v.seq", [rev.id, seq, seq]);
+      const told = await this.#told(c, actor, [wrote, ...confirmed.map((x) => x.sent)]), from = told.get(wrote);
       const reports = (await c.db.all("SELECT * FROM akb_signal WHERE space=? AND key=? ORDER BY id", [e.space, e.key])).filter((s) => (s.status === "open" || closed?.has(s.id)) && !opened?.has(s.id) && mayKnow(c.schema, actor, s.actor_id, s.audience));
-      return { reports: reports.map((s) => { const open = mayQuote(c.schema, actor, s.actor_id); return { kind: s.kind, by: open ? s.actor_id : "", at: s.at, note: open ? s.note : "" }; }), citation: cite(e.space, e.key, rev.rev), at: rev.recorded_at, author: staff ? rev.author : null, approved_by: staff ? by : [], reason: open ? cs.reason : null, sources: open ? (await this.#shown(c, actor, cs)).evidence : null,
-        confirmed: confirmed.map((x) => ({ by: staff ? x.by_id : "", kind: x.by_kind, at: x.at })), used_by, shown_in };
+      return { reports: reports.map((s) => { const open = mayQuote(c.schema, actor, s.actor_id); return { kind: s.kind, by: open ? s.actor_id : "", at: s.at, note: open ? s.note : "" }; }), citation: cite(e.space, e.key, rev.rev), at: rev.recorded_at, author: from ? rev.author : null, approved_by: from?.by ?? [], reason: from?.cs.reason ?? null, sources: from ? (await this.#shown(c, actor, from.cs)).evidence : null,
+        confirmed: confirmed.map((x) => ({ by: told.has(x.sent) ? x.by_id : "", kind: x.by_kind, at: x.at })), used_by, shown_in };
     });
   }
   /**
@@ -879,10 +888,10 @@ export class Akb<K extends object = CoreKinds> {
   /** @internal Shared with package import. */
   async _submit(actor: Actor, sub: Proposed, options: InternalOptions): Promise<SubmitResult> { return must((await this._submitAll(actor, [sub], options))[0], "a result"); }
   /** @internal Several change sets at once. If one is refused, none is filed. */
-  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
+  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string; built?: (number | undefined)[] })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
     this.assertActor(actor);
     const wrong: AkbError[] = [];
-    const all = subs.map(({ sent, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent }));
+    const all = subs.map(({ sent, built, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent, built }));
     for (const { said: { ops, evidence } } of all) {
       if (JSON.stringify(ops).length > MOST.changeSet) throw new AkbError("INVALID", `this change set is over ${MOST.changeSet.toLocaleString("en")} characters; send it in parts`);
       for (const e of evidence) if (this.#opts.checkEvidence && !(await this.#opts.checkEvidence(e, actor))) wrong.push(new AkbError("EVIDENCE_REQUIRED", `evidence ${e.type}:${e.ref} could not be confirmed`));
@@ -895,9 +904,9 @@ export class Akb<K extends object = CoreKinds> {
       }
       c.lives = new Map<string, Promise<Live[]>>(); c.wrong = [...wrong]; c.without = new Set(trial);
       const out: SubmitResult[] = [];
-      for (const { said, sent } of all) {
+      for (const { said, sent, built } of all) {
         // After a problem the rest is only looked through for more, and may stumble over what the first left behind.
-        try { out.push(await this.#take(c, actor, said, options, sent)); } catch (e) { if (e instanceof AkbError) { if (!c.wrong.includes(e)) c.wrong.push(e); } else if (!c.wrong.length) throw e; }
+        try { out.push(await this.#take(c, actor, said, options, sent, built)); } catch (e) { if (e instanceof AkbError) { if (!c.wrong.includes(e)) c.wrong.push(e); } else if (!c.wrong.length) throw e; }
         // They were filed together, so if the first is there, all were.
         if (out[0]?.repeated) return out;
       }
@@ -952,7 +961,7 @@ export class Akb<K extends object = CoreKinds> {
   async #sentAs(c: Ctx, actor: Actor, key: string): Promise<ChangeRow | undefined> {
     return (await c.db.all("SELECT * FROM akb_changeset WHERE author_id=? AND idempotency_key IN (?,?) ORDER BY erased", [actor.id, key, erasedKey(sha256(key))]))[0];
   }
-  async #take(c: Ctx, actor: Actor, said: z.output<typeof Submitted>, options: InternalOptions, sent?: string): Promise<SubmitResult> {
+  async #take(c: Ctx, actor: Actor, said: z.output<typeof Submitted>, options: InternalOptions, sent?: string, built?: (number | undefined)[]): Promise<SubmitResult> {
     const { evidence } = said, body = { ops: said.ops, reason: said.reason, evidence };
     if (said.idempotency_key) {
       const old = await this.#sentAs(c, actor, said.idempotency_key);
@@ -964,7 +973,8 @@ export class Akb<K extends object = CoreKinds> {
       }
     }
     const { need, ops } = await this.#decide(c, actor, said.ops, evidence, options), alike = await attempt(c, undefined, () => this.#alike(c, actor, ops, options)) ?? [];
-    const undeclared = alike.flat();
+    const undeclared = alike.flat(), all: ContentOp[] = said.ops;
+    c.built = built && ops.map((o) => built[all.indexOf(o)]);
     if (actor.kind === "agent" && undeclared.length) {
       const names = undeclared.map((u) => `${u.wrote} reads like ${u.existing}`).join("; ");
       refuse(c, new AkbError("COMPETING", c.schema.competing === "refuse" ? `${names}; update or supersede the existing entry` : `${names}; update or supersede the existing entry, or list its key in distinct_from if it is about something else`, { existing: undeclared }));
@@ -985,7 +995,7 @@ export class Akb<K extends object = CoreKinds> {
     }
     // Rehearse it now, so a broken proposal fails for its author and not for the reviewer.
     await c.db.all("SAVEPOINT rehearse");
-    await this.#publish(c, cs, actor);
+    await this.#publish(c, cs, actor, true);
     await c.db.all("ROLLBACK TO SAVEPOINT rehearse");
     await c.db.all("RELEASE SAVEPOINT rehearse");
     await this.#event(c, actor, "changeset.submitted", id, { ops: sub.ops.length, reviews_needed: need.reviews, review_by: need.by, content: contentHash(secret, sub), row: filedRow(cs), spaces: [...new Set(sub.ops.map((o) => typeOf(o.op === "schema" ? MAIN : o.space ?? MAIN)))] });
@@ -1112,14 +1122,22 @@ export class Akb<K extends object = CoreKinds> {
     if (live.some((p) => p.pt > c.now)) return undefined;
     return (await c.db.all("SELECT r.id AS pid, r.layer AS pl, r.valid_from AS pf, r.valid_to AS pt, r.* FROM akb_revision r JOIN akb_changeset cs ON cs.id=r.changeset_id WHERE r.entry_id=? AND cs.undone_seq IS NULL ORDER BY r.rev DESC LIMIT 1", [entryId]))[0];
   }
-  /** @internal The versions an edit could bring back of an entry that has ended, as `#reach` says, with the time each was for. */
-  async _ended(actor: Actor, space: string, key: string, how: { override?: boolean; correct?: boolean } = {}): Promise<{ rev: number; from: string | null; to: string | null }[]> {
-    return this.#read(async (c) => {
-      this.#allowed(actor, c.schema, space);
-      const e = await this.#entry(c, space, key), live = e ? await this.#lives(c, e.id) : [];
-      if (!e) return [];
-      return this.#reach(c, live, { op: "update", key, base: 0, set: {}, ...how }, null, await this.#newest(c, e.id, live)).back.filter((p) => c.schema.canRead(actor.audience, p.audience))
-        .map((p) => ({ rev: p.rev, from: p.pf === MIN_TIME ? null : p.pf, to: p.pt === MAX_TIME ? null : p.pt }));
+  /**
+   * @internal Which version an edit with these dates, in this layer, would build on, as `#reach` says, and the number to send with it: its own where the guard asks for no more,
+   * and otherwise the newest this caller may read. `back` holds what could come back of an entry that has ended. With `before`, all of it as things stood just before that change.
+   */
+  async _edited(actor: Actor, space: string, key: string, how: { valid?: Period; override?: boolean; correct?: boolean } = {}, before?: number): Promise<{ now: string; on?: Reached; base?: number; back: Reached[] }> {
+    return this.#read(async (today) => {
+      this.#allowed(actor, today.schema, space);
+      const e = await this.#entry(today, space, key);
+      if (!e) return { now: today.now, back: [] };
+      const c: Ctx = before === undefined ? today : { ...today, now: must((await today.db.all("SELECT at FROM akb_event WHERE seq=?", [before]))[0], "an event").at };
+      const live: Live[] = before === undefined ? await this.#lives(c, e.id) : await c.db.all("SELECT p.id AS pid, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.* FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) ORDER BY p.valid_from", [e.id, before - 1, before - 1]);
+      const op: Touch = { op: "update", key, base: 0, set: {}, valid: how.valid, override: how.override, correct: how.correct }, left = live.filter((p) => p.pt > c.now);
+      const reach = this.#reach(c, live, op, c.schema.kind(e.kind).expiresDays, before === undefined ? await this.#newest(c, e.id, live) : undefined), { content } = reach;
+      const can = (p: Live) => c.schema.canRead(actor.audience, p.audience), told = (p: Live): Reached => ({ rev: p.rev, from: p.pf === MIN_TIME ? null : p.pf, to: p.pt === MAX_TIME ? null : p.pt }), open = left.filter(can).map((p) => p.rev);
+      const more = content && open.length > 0 && overtaken(op, content.rev, { max: Math.max(...live.map((p) => p.rev)), live: new Set(left.map((p) => p.rev)) }, reach) !== undefined;
+      return { now: c.now, ...(content && can(content) ? { on: told(content), base: more ? Math.max(...open) : content.rev } : {}), back: reach.back.filter(can).map(told) };
     });
   }
   /**
@@ -1143,7 +1161,9 @@ export class Akb<K extends object = CoreKinds> {
         }
         return known.get(name);
       };
-      const clear = (s: Stands, [a, b]: Stretch, layer?: Layer) => { s.live = s.live.flatMap((p) => (layer !== undefined && p.pl !== layer) || p.pf >= b || p.pt <= a ? [p] : [...(p.pf < a ? [{ ...p, pt: a }] : []), ...(b < p.pt ? [{ ...p, pf: b }] : [])]); };
+      /** May this reader be told that a change would now meet version `top`? */
+      const tells = (s: Stands, top: number) => s.live.every((p) => can(p.audience)) && (top !== s.last?.rev || can(s.last.audience));
+      const clear = (s: Stands, x: Stretch, layer?: Layer) => { s.live = cleared(s.live, x, layer); };
       const place = (s: Stands, v: Version, layer: Layer, pieces: Stretch[]) => {
         const rev = (s.last?.rev ?? 0) + 1, made: Step[] = pieces.map(([pf, pt]) => ({ ...v, id: `next ${rev}`, rev, pl: layer, pf, pt }));
         for (const x of pieces) clear(s, x, layer);
@@ -1172,7 +1192,7 @@ export class Akb<K extends object = CoreKinds> {
             const s = await stands(r.space ?? MAIN, r.key), over: Touch = { op: "supersede", from, to };
             if (!s) continue;
             const reach = this.#reach(c, s.live, over, null, undefined), top = s.start ? overtaken(over, r.base, s.start, reach) : undefined;
-            if (top !== undefined && !s.shut && s.last && [...reach.cut, s.last].every((p) => can(p.audience))) g.stale.push({ key: nameOf(r.space ?? MAIN, r.key), base: r.base, now: top });
+            if (top !== undefined && !s.shut && tells(s, top)) g.stale.push({ key: nameOf(r.space ?? MAIN, r.key), base: r.base, now: top });
             clear(s, [from, to]);
           }
           const s: Stands = { kind: op.kind, live: [], last: undefined, text: undefined, start: null, shut: false };
@@ -1186,7 +1206,7 @@ export class Akb<K extends object = CoreKinds> {
         const base = s && (op.op === "update" ? reach?.content : cut) || (s?.last && { ...s.last, data: {} }), top = s?.start && reach ? overtaken(op, op.base, s.start, reach) : undefined;
         if (s && base && !can(base.audience)) s.shut = true;
         const open = s && !s.shut ? base : undefined;
-        if (s && open) { g.kind = s.kind; g.before = await shown(space, s.kind, open, open.pf); if (top !== undefined && s.live.every((p) => can(p.audience))) g.stale.push({ key: nameOf(space, op.key), base: op.base, now: top }); }
+        if (s && open) { g.kind = s.kind; g.before = await shown(space, s.kind, open, open.pf); if (top !== undefined && tells(s, top)) g.stale.push({ key: nameOf(space, op.key), base: op.base, now: top }); }
         if (op.op === "update") {
           const { set } = op, over = (b: Version | undefined): Version => ({ title: set.title ?? b?.title ?? "", audience: set.audience ?? b?.audience ?? DEFAULT_AUDIENCE, tags: set.tags ?? b?.tags ?? [], pinned: set.pinned ?? b?.pinned ?? false, data: patch(b?.data ?? {}, set.data) });
           const next = over(base);
@@ -1242,8 +1262,14 @@ export class Akb<K extends object = CoreKinds> {
       const id = `${space}/${key}`, m = made.get(id), e = await this.#entry(c, space, key);
       if (!e) { if (m) return m; throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`); }
       const live = await this.#lives(c, e.id), newest = await this.#newest(c, e.id, live), { content, cut, under, pieces } = this.#reach(c, live, op, c.schema.kind(e.kind).expiresDays, newest), near: RevisionRow[] = [...(content ? [content] : []), ...cut, ...under];
+      const can = (p: { audience: string }) => c.schema.canRead(actor.audience, p.audience), left = live.filter((p) => p.pt > c.now);
+      // A confirmation of anything but a version they may read is refused as any other wrong number is, or as a missing entry where they may not read what is in force.
+      if (op.op === "verify" && !m && left.length && !cut.some(can)) {
+        const open = left.filter(can).map((p) => p.rev), on = left.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0] ?? await newestOf(c.db, e.id);
+        throw open.length && can(on) ? outdated(nameOf(space, key), Math.max(...open), op.base) : new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
+      }
       if (!near.length) near.push(await newestOf(c.db, e.id));
-      if ([...near, ...(newest ? [newest] : [])].some((r) => !c.schema.canRead(actor.audience, r.audience))) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
+      if (![...near, ...(newest ? [newest] : [])].every(can)) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
       if (e.managed_by && e.managed_by !== options.package && e.managed_by !== options.from) throw new AkbError("MANAGED", `${nameOf(space, key)} is owned by package ${e.managed_by}; change it there and import again`);
       if (op.op !== "verify" && await this.#governs(c, e)) floor("policy");
       if (op.op === "update") for (const x of pieces) if (!holds(live, x)) await hides(space, key, x);
@@ -1282,44 +1308,90 @@ export class Akb<K extends object = CoreKinds> {
     return { need: need(), ops: open };
   }
   /** May this caller see everything a change set says? */
-  async #sees(c: Ctx, actor: Actor, cs: ChangeRow): Promise<boolean> {
-    const view = new View(c.schema), can = (a: string) => c.schema.canRead(actor.audience, a), made = new Map<string, { kind: string; audience?: string }>();
+  async #sees(c: Ctx, actor: Actor, cs: ChangeRow): Promise<boolean> { return (await this.#seen(c, actor, [cs])).has(cs.id); }
+  /** The change sets under these ids that this caller may hear of, with who approved each. Who changed something and why is for staff, and only where they may see all of it. */
+  async #told(c: Ctx, actor: Actor, ids: string[]): Promise<Map<string, { cs: ChangeRow; by: string[] }>> {
+    const sets: ChangeRow[] = [], out = new Map<string, { cs: ChangeRow; by: string[] }>();
+    if (!isStaff(c.schema, actor)) return out;
+    for (const part of chunks([...new Set(ids)])) sets.push(...await c.db.all(`SELECT * FROM akb_changeset WHERE id IN (${marks(part.length)})`, part));
+    const seen = await this.#seen(c, actor, sets);
+    for (const cs of sets) if (seen.has(cs.id)) out.set(cs.id, { cs, by: [] });
+    for (const part of chunks([...out.keys()])) for (const r of await c.db.all(`SELECT changeset_id, reviewer_id FROM akb_review WHERE decision='approve' AND changeset_id IN (${marks(part.length)}) ORDER BY at`, part)) out.get(r.changeset_id)?.by.push(r.reviewer_id);
+    return out;
+  }
+  /** The ids of those change sets of which this caller may see everything they say. What decides that is asked for together. */
+  async #seen(c: Ctx, actor: Actor, sets: ChangeRow[]): Promise<Set<string>> {
+    const view = new View(c.schema), whole = view.seesAll(actor), can = (a: string) => c.schema.canRead(actor.audience, a), all = sets.map((cs) => ({ cs, ops: parsed(cs.ops) })), out = new Set<string>(), names = new Map<string, { id: string; keys: string[] }[]>();
     // An erased part has lost its name, but not what the change did to it. Whoever could not read all that was erased, or where nobody can tell, does not hear of it.
-    const gone = new Map<string, boolean>(), erased = async (space: string) => {
-      const known = gone.get(space);
+    const gone = new Map<string, boolean>(), erased = async (cs: ChangeRow, space: string) => {
+      const known = gone.get(`${cs.id} ${space}`);
       if (known !== undefined) return known;
       const was = await c.db.all("SELECT r.audience FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE e.space=? AND r.erased_at IS NOT NULL AND e.id IN (SELECT entry_id FROM akb_publication WHERE published_seq=? OR retired_seq=? UNION SELECT v.entry_id FROM akb_revision v JOIN akb_verification x ON x.revision_id=v.id WHERE x.seq=?)", [space, cs.published_seq, cs.published_seq, cs.published_seq]);
       const open = was.length > 0 && was.every((r) => can(r.audience));
-      gone.set(space, open);
+      gone.set(`${cs.id} ${space}`, open);
       return open;
     };
     // What was erased names no kind and no replacements any more. What was published may have been hidden since.
-    const all = parsed(cs.ops), about = (o: ContentOp) => [...((o.op === "create" || o.op === "supersede") && o.kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])];
-    const standing = await this.#standing(c, all.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(o)));
-    for (const o of all) {
-      // The rules themselves are for those who decide on them.
-      if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
-      const first = o.op === "create" || o.op === "supersede" ? o : undefined, set = o.op === "update" ? o.set : undefined;
-      if (!this.#may(actor, c.schema, o.space ?? MAIN)) return false;
-      let kind = first?.kind, audience = first?.audience ?? DEFAULT_AUDIENCE;
-      for (const r of about(o)) {
-        const found = standing.get(nameOf(r.space ?? MAIN, r.key));
-        // Perhaps an entry made earlier in this same change set.
-        if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audience = set?.audience ?? m.audience ?? DEFAULT_AUDIENCE; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(r.space ?? MAIN))) return false; continue; }
-        const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
-        // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
-        if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
-        if (held.some((p) => !can(p.audience))) return false;
-        if (r === o && !first) { kind = e.kind; audience = set?.audience ?? must(held[0], "a revision").audience; }
+    const about = (cs: ChangeRow, o: ContentOp) => [...((o.op === "create" || o.op === "supersede") && o.kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])];
+    const standing = await this.#standing(c, whole ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(cs, o))));
+    // Each part also counts by its own versions, whatever the entry says today.
+    const wrote = (cs: ChangeRow, o: ContentOp) => o.op === "update" && cs.status === "published";
+    const versions = await this.#versions(c, whole ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" ? [] : about(cs, o).flatMap((r) => { const id = standing.get(nameOf(r.space ?? MAIN, r.key))?.e.id; return id && "base" in r ? [{ cs, id, base: r.base, wrote: wrote(cs, o) }] : []; }))));
+    const open = async (cs: ChangeRow, ops: StoredOp[]): Promise<boolean> => {
+      const made = new Map<string, { kind: string; audience?: string }>(), mine = new Map<string, string[]>();
+      for (const o of ops) {
+        // The rules themselves are for those who decide on them.
+        if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
+        const first = o.op === "create" || o.op === "supersede" ? o : undefined, set = o.op === "update" ? o.set : undefined;
+        if (!this.#may(actor, c.schema, o.space ?? MAIN)) return false;
+        if (whole) continue;
+        let kind = first?.kind, audiences = [first?.audience ?? DEFAULT_AUDIENCE];
+        for (const r of about(cs, o)) {
+          const found = standing.get(nameOf(r.space ?? MAIN, r.key));
+          // Perhaps an entry made earlier in this same change set.
+          if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audiences = [set?.audience ?? m.audience ?? DEFAULT_AUDIENCE]; } else if (cs.status === "published" && !(await erased(cs, r.space ?? MAIN))) return false; continue; }
+          const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
+          // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
+          if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
+          // Until it is published, no version stands for what this change set makes itself. Those it made of this entry in the parts before were judged there.
+          // An entry it made has no version that could have been read, so a base says nothing there. For any other, it has to be the number that one of them will get.
+          const id = `${r.space ?? MAIN}/${r.key}`, before = mine.get(id) ?? [], fresh = made.has(id) && !wrote(cs, o);
+          let own = "base" in r ? fresh ? before : versions(cs, e.id, r.base, wrote(cs, o)) : [];
+          if ("base" in r && !own.length && before.length && cs.status !== "published") { const last = await highest(c.db, "akb_revision", "rev", "entry_id=?", [e.id]); if (r.base > last && r.base <= last + before.length) own = before; }
+          // Where the version a part is about is not to be found, nobody can tell whose it was.
+          if (held.some((p) => !can(p.audience)) || ("base" in r && !own.length) || !own.every(can)) return false;
+          if (r === o && !first) { kind = e.kind; audiences = wrote(cs, o) ? own : [set?.audience ?? before.at(-1) ?? must(held[0], "a revision").audience]; if (set) mine.set(id, [...before, set.audience ?? before.at(-1) ?? must(own[0], "a version")]); }
+        }
+        if (first?.kind) { made.set(`${o.space ?? MAIN}/${o.key}`, first); mine.set(`${o.space ?? MAIN}/${o.key}`, audiences); }
+        if (!audiences.every(can)) return false;
+        if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) for (const a of audiences) if (!can(view.fieldAudience(c.schema.kind(kind), f, a))) return false;
+        // Text names other entries too, and one of those may have been hidden since. Its author has read it already.
+        const data = first?.data ?? set?.data;
+        if (kind && data && cs.author_id !== actor.id) { const list = names.get(o.space ?? MAIN) ?? []; list.push({ id: cs.id, keys: [...refsIn(data), ...view.related(c.schema.kind(kind), data)] }); names.set(o.space ?? MAIN, list); }
       }
-      if (first?.kind) made.set(`${o.space ?? MAIN}/${o.key}`, first);
-      if (!can(audience)) return false;
-      if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) if (!can(view.fieldAudience(c.schema.kind(kind), f, audience))) return false;
-      // Text names other entries too, and one of those may have been hidden since. Its author has read it already.
-      const data = first?.data ?? set?.data;
-      if (kind && data && cs.author_id !== actor.id && (await this.#unknown(c, actor, o.space ?? MAIN, [...refsIn(data), ...view.related(c.schema.kind(kind), data)])).size) return false;
+      return true;
+    };
+    for (const { cs, ops } of all) if (await open(cs, ops)) out.add(cs.id);
+    for (const [space, asked] of names) {
+      const no = await this.#unknown(c, actor, space, asked.flatMap((x) => out.has(x.id) ? x.keys : []));
+      for (const x of asked) if (x.keys.some((k) => no.has(k))) out.delete(x.id);
     }
-    return true;
+    return out;
+  }
+  /**
+   * Who may read the versions that these parts of change sets are about. For a published edit those are the versions it wrote.
+   * For anything else they are the base it names and, once published, what it took out of force. Asked for together, like `#standing`.
+   */
+  async #versions(c: Ctx, parts: { cs: ChangeRow; id: string; base: number; wrote: boolean }[]): Promise<(cs: ChangeRow, id: string, base: number, wrote: boolean) => string[]> {
+    const found = new Map<string, string[]>(), add = (name: string, audience: string) => { const list = found.get(name) ?? []; list.push(audience); found.set(name, list); };
+    const ids = (wrote: boolean) => chunks([...new Set(parts.flatMap((x) => x.wrote === wrote ? [x.id] : []))]), bases = chunks([...new Set(parts.flatMap((x) => x.wrote ? [] : [x.base]))]);
+    const sets = chunks([...new Set(parts.flatMap((x) => x.wrote ? [x.cs.id] : []))]), seqs = chunks([...new Set(parts.flatMap((x) => x.wrote ? [] : x.cs.published_seq ?? []))]);
+    for (const part of ids(true)) for (const some of sets) for (const r of await c.db.all(`SELECT entry_id, changeset_id, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) AND changeset_id IN (${marks(some.length)})`, [...part, ...some])) add(`${r.entry_id} wrote ${r.changeset_id}`, r.audience);
+    for (const part of ids(false)) {
+      for (const some of bases) for (const r of await c.db.all(`SELECT entry_id, rev, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) AND rev IN (${marks(some.length)})`, [...part, ...some])) add(`${r.entry_id} ${r.rev}`, r.audience);
+      for (const some of seqs) for (const r of await c.db.all(`SELECT p.entry_id, p.retired_seq, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id IN (${marks(part.length)}) AND p.retired_seq IN (${marks(some.length)})`, [...part, ...some])) add(`${r.entry_id} cut ${r.retired_seq}`, r.audience);
+    }
+    return (cs, id, base, wrote) => wrote ? found.get(`${id} wrote ${cs.id}`) ?? [] : [...found.get(`${id} ${base}`) ?? [], ...found.get(`${id} cut ${cs.published_seq}`) ?? []];
   }
   /**
    * The entries under these names, each with who may read what is in force or to come, or else its last version.
@@ -1364,6 +1436,11 @@ export class Akb<K extends object = CoreKinds> {
       }
       const left = apart?.filter((k) => !no.has(k) && !lost.has(k));
       if ("distinct_from" in op) { if (left?.length) op.distinct_from = left; else delete op.distinct_from; }
+      // When a version applied, and which fields it had, is for those who may read that version, not for all who may read what this change made of it.
+      if (op.op === "update" && (op.read || Object.values(op.set.data ?? {}).includes(null))) {
+        const e = await this.#entry(c, space, op.key), [was] = e ? await c.db.all("SELECT audience FROM akb_revision WHERE entry_id=? AND rev=?", [e.id, op.base]) : [];
+        if (!was || !c.schema.canRead(actor.audience, was.audience)) { delete op.read; if (op.set.data) op.set = { ...op.set, data: patch({}, op.set.data) }; }
+      }
       ops.push(op);
     }
     return { ops, evidence };
@@ -1464,6 +1541,8 @@ export class Akb<K extends object = CoreKinds> {
     return result;
   }
 
+  /** @internal Whether a change set that this caller sent for this reason still waits. Nothing of what it says is told, so this also holds for one they may no longer see. */
+  async _waits(actor: Actor, reason: string): Promise<boolean> { return this.#read(async (c) => (await c.db.all("SELECT 1 FROM akb_changeset WHERE status='pending' AND author_id=? AND reason=?", [actor.id, reason])).length > 0); }
   /** Change sets waiting for people. Only those whose every part the caller may see; agents see only their own. */
   async pending(actor: Actor) {
     return this.#read(async (c) => {
@@ -1490,9 +1569,10 @@ export class Akb<K extends object = CoreKinds> {
       const out = [];
       for (let from = Math.min(before ?? LATEST, LATEST), more = isStaff(c.schema, actor); more;) {
         const part = await c.db.all("SELECT * FROM akb_changeset WHERE status='published' AND published_seq<? ORDER BY published_seq DESC LIMIT ?", [from, PART.changes]);
+        const seen = await this.#seen(c, actor, part.filter((r) => actor.kind !== "agent" || r.author_id === actor.id));
         for (const r of part) {
           from = must(r.published_seq, "a change");
-          if ((actor.kind === "agent" && r.author_id !== actor.id) || !(await this.#sees(c, actor, r))) continue;
+          if (!seen.has(r.id)) continue;
           const [event] = await c.db.all("SELECT at FROM akb_event WHERE seq=?", [from]);
           const { ops, evidence } = await this.#shown(c, actor, r);
           out.push({ id: r.id, seq: from, author: r.author_id, reason: r.reason, at: must(event, "a change").at, run: r.run, evidence, ops: dressed<K>(ops),
@@ -1523,7 +1603,7 @@ export class Akb<K extends object = CoreKinds> {
   }
 
   // ---------------------------------------------------------------- publishing
-  async #publish(c: Ctx, cs: ChangeRow, actor: Actor): Promise<{ seq: number; citations: string[] }> {
+  async #publish(c: Ctx, cs: ChangeRow, actor: Actor, /** It is being submitted, so the log does not have it yet. */ filing = false): Promise<{ seq: number; citations: string[] }> {
     const seq = await this.#nextSeq(c), all = parsed(cs.ops), options = parsed(cs.options), schema = all.find((o) => o.op === "schema");
     await attempt(c, undefined, () => unmarked(cs.reason, cs.run ?? undefined, cs.idempotency_key ?? undefined, schema && canonical(schema.schema), ...parsed(cs.evidence).flatMap((e) => Object.values(e))));
     // A schema is always proposed on its own.
@@ -1542,8 +1622,41 @@ export class Akb<K extends object = CoreKinds> {
     const seesEntry = async (e: EntryRow) => { const held: { audience: string }[] = (await this.#lives(c, e.id)).filter((p) => p.pt > c.now); return (held.length ? held : [await newest(e.id)]).every((p) => see(e.space, p.audience)); };
     // An imported pack is not human-checked just because a person ran the import.
     const trust = options.imported ? "machine" : cs.author_kind === "human" || cs.reviews_needed > 0 ? "human" : "machine";
-    /** How each entry stood before this change set: its newest revision, and those in force or scheduled. Null for entries it made. */
-    const start = new Map<string, { max: number; live: Set<number> } | null>();
+    /** How each entry stood before this change set: its newest revision, those in force or scheduled, and every period. Null for entries it made. */
+    const start = new Map<string, { max: number; live: Set<number>; periods: Live[]; last: RevisionRow } | null>();
+    const author = must(readers.at(-1), "a reader"), known = (p: { audience: string }) => c.schema.canRead(author.audience, p.audience);
+    // The event with which a change that waited was sent.
+    const sent = cs.reviews_needed && !filing ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
+    type Then = { /** How the entry stood when this was sent. */ before: (Span & { audience: string })[]; /** The same after the parts of this change so far, had it been published then. */ next: Span[] };
+    const stood = new Map<string, Then>();
+    /** What one part of a change that waited would have done when it was sent. `most` is all that an edit without dates may apply for, unless the entry had ended by then. */
+    const asSent = async (e: EntryRow, op: Touch): Promise<{ before: Then["before"]; most: Stretch[] | undefined }> => {
+      let was = stood.get(e.id);
+      if (!was) {
+        const before = await c.db.all("SELECT r.id, r.rev, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) ORDER BY p.valid_from", [e.id, sent, sent]);
+        stood.set(e.id, was = { before, next: before });
+      }
+      const { before, next } = was, at = cs.created_at, { pieces } = this.#reach({ ...c, now: at }, next, op, c.schema.kind(e.kind).expiresDays, undefined);
+      if (op.op !== "update") { was.next = pieces.reduce((l, x) => cleared(l, x), next); return { before, most: undefined }; }
+      const pl = layerOf(op), id = uuidv7(Date.parse(at));
+      was.next = [...pieces.reduce((l, x) => cleared(l, x, pl), next), ...pieces.map(([pf, pt]): Span => ({ id, rev: op.base, pl, pf, pt }))].sort((a, b) => a.pf < b.pf ? -1 : 1);
+      return { before, most: !op.valid?.from && !op.valid?.to && next.some((p) => p.pl === pl && p.pt > at) ? pieces : undefined };
+    };
+    /**
+     * Does the entry still apply as the author of this change could know? Ending it makes no revision, so only the period they read tells, or
+     * for a change that waited, the log. What they may not read counts for nothing, so no answer here tells of it, and no guess can test it.
+     */
+    const lasts = (op: Touch, pieces: Stretch[], all: Live[], then: Awaited<ReturnType<typeof asSent>> | undefined): boolean => {
+      const periods = all.filter(known);
+      if (op.op === "update" && op.read) {
+        const from = op.read.from === null ? MIN_TIME : toTime(op.read.from), to = op.read.to === null ? MAX_TIME : toTime(op.read.to);
+        if (!periods.some((p) => p.rev === op.base && p.pf === from && p.pt === to)) return false;
+      }
+      if (!then) return true;
+      const most = then.most?.map(([pf, pt]) => ({ pf, pt }));
+      if (most && !pieces.every((x) => holds(most, x))) return false;
+      return pieces.every(([a, b]) => holds(periods, [a, b]) || then.before.filter(known).every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
+    };
     const base = async (space: string, op: Touch & { key: string }, rev: number): Promise<{ e: EntryRow; reach: Reach }> => {
       const e = await this.#entry(c, space, op.key);
       if (!e) throw new AkbError("NOT_FOUND", `no entry ${op.key} in ${space}`);
@@ -1552,11 +1665,19 @@ export class Akb<K extends object = CoreKinds> {
       // Until its successor takes over, an entry can still be changed for the time it has left.
       const its = live.some((p) => p.pt > c.now) && (op.op === "verify" || op.op === "retire" || (op.op === "update" && reach.pieces.every((x) => holds(live, x))));
       if (next && !its) { if (!(await seesEntry(next))) throw new AkbError("NOT_FOUND", `no entry ${op.key} in ${space}`); throw new AkbError("SUPERSEDED", `${nameOf(space, op.key)} was replaced by ${nameOf(next.space, next.key)}; change that instead`, { key: next.key }); }
-      if (!start.has(e.id)) start.set(e.id, { max: (await newest(e.id)).rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)) });
+      if (!start.has(e.id)) { const last = await newest(e.id); start.set(e.id, { max: last.rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)), periods: live, last }); }
       const s = start.get(e.id);
       if (s) {
-        const current = overtaken(op, rev, s, reach);
-        if (current !== undefined) throw new AkbError("STALE_BASE", `${nameOf(space, op.key)} is at revision ${current}, not ${rev}; read it again and redo the change`, { current });
+        // A confirmation may name a version that this same change makes. Its number is the one it had when this was sent only if the entry got no other since. An erasure keeps the numbers, and a restored store has the same log.
+        const had = sent && op.op === "verify" ? await highest(c.db, "akb_revision", "rev", "entry_id=? AND changeset_id IN (SELECT id FROM akb_changeset WHERE published_seq<=?)", [e.id, sent]) : s.max;
+        const current = overtaken(op, rev, s, reach) ?? (had < s.max && rev > had ? s.max : undefined);
+        if (current !== undefined) {
+          // Every version counts for the guard, and only those that all who hear of it may read for what it says.
+          const open = [...s.periods, s.last].filter((p) => see(e.space, p.audience)).map((p) => p.rev), told = open.includes(current) ? current : Math.max(0, ...open.filter((r) => s.live.has(r)));
+          throw told ? outdated(nameOf(space, op.key), told, rev) : hidden();
+        }
+        const then = sent ? await asSent(e, op) : undefined;
+        if ((op.op === "update" || op.op === "supersede") && !lasts(op, reach.pieces, s.periods, then)) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? outdated(nameOf(space, op.key), rev, rev) : hidden();
       }
       touched.add(e.id); places.set(e.id, typeOf(e.space));
       return { e, reach };
@@ -1596,7 +1717,7 @@ export class Akb<K extends object = CoreKinds> {
     };
     const view = new View(c.schema);
 
-    for (const op of ops) await attempt(c, op.key, async () => {
+    for (const [i, op] of ops.entries()) await attempt(c, op.key, async () => {
       const space = op.space ?? MAIN, author = options.author ?? actor;
       // Every write passes here. A mark is a name in the data of an edit, and nothing anywhere else.
       const text = op.op === "update" && op.set.data ? options.imported ? op.set.data : await this.#restored(c, author, space, op.key, op.set.data, actor.id === cs.author_id) : undefined;
@@ -1625,7 +1746,9 @@ export class Akb<K extends object = CoreKinds> {
       } else if (op.op === "update") {
         const { e, reach } = await base(space, op, op.base), set = op.set;
         // An entry whose creation was undone keeps its name and nothing of the text that was taken back.
-        const was = reach.content ?? { ...await newest(e.id), data: stored<Json>({}) }, held = parsed(was.data);
+        const was = reach.content ?? { ...await newest(e.id), data: stored<Json>({}) }, held = parsed(was.data), built = c.built?.[i];
+        // Lists were added to in the text of one version, so they fit no other. One that this same change made is known to whoever sent it.
+        if (built !== undefined && was.rev !== built && was.rev <= (start.get(e.id)?.max ?? 0)) throw outdated(nameOf(space, op.key), op.base, op.base);
         // A writer who was never shown a name cannot have meant to drop it.
         const data = patch(held, text), guessed: string[] = [];
         if (!options.imported && set.data && !view.seesAll(author)) for (const f in c.schema.kind(e.kind).relations) if (f in set.data && textsIn(held[f]).length) {

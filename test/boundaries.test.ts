@@ -80,7 +80,7 @@ const ALLOWED: [file: string, what: Found["what"], code: string, times: number, 
 
 /** How often each file says with `!` that something is there. A number here may only go down: a check, `must` or a better type takes the place of one. */
 const SURE: Record<string, number> = {
-  "agent.ts": 17, "brief.ts": 2, "bundle.ts": 7, "cli.ts": 4, "driver.ts": 2, "engine.ts": 1, "eval.ts": 4, "kernel.ts": 2, "names.ts": 1,
+  "agent.ts": 15, "brief.ts": 2, "bundle.ts": 7, "cli.ts": 4, "driver.ts": 2, "engine.ts": 1, "eval.ts": 4, "kernel.ts": 2, "names.ts": 1,
   "public.ts": 2, "review.ts": 2, "schema.ts": 3, "sql.ts": 2, "tools.ts": 1, "triggers.ts": 7, "util.ts": 1,
 };
 

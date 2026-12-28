@@ -31,6 +31,24 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`offline reconcilia
     } finally { await incoming.close(); await target.close(); }
   });
 
+  test("replay edits that name the period their author read, and an end between them", async () => {
+    let now = "2026-03-01T09:00:00.000Z"; const july = "2026-07-01T00:00:00.000Z", key = "delivery.fee";
+    const target = await Akb.open(await open(), { clock: () => new Date(now) }); await record(target, owner, "seed", fact(key, 1));
+    const base = await target.checkpoint(), incoming = await target.rehearse();
+    try {
+      const at = (hour: number) => { now = `2026-03-01T${hour}:00:00.000Z`; }, valid = async (then?: string) => (await incoming.get(owner, key, then ? { at: then } : {}))!.valid;
+      const send = (n: number, read: object) => record(incoming, traveller, `edit ${n}`, { op: "update", key, base: n - 1, valid: { to: july }, read, set: { data: { value: n } } } as Op);
+      at(10); await record(incoming, traveller, "edit 2", edit(key, 2));
+      at(11); await send(3, await valid());
+      at(12); await record(incoming, traveller, "end", { op: "retire", key, base: 3 });
+      at(13); await send(4, await valid("2026-03-01T11:30:00.000Z"));
+      at(14); const { plan } = await reconcile(target, incoming, owner, base);
+      assert.deepEqual(plan.ready.map((p) => p.reason), ["edit 2", "edit 3", "end", "edit 4"]); assert.doesNotMatch(JSON.stringify(plan), /"read"/);
+      const { results } = await reconcile(target, incoming, owner, base, { apply: plan.digest }); assert.deepEqual(results.map((r) => r.status), Array(4).fill("published"));
+      const got = (await target.get(owner, key))!; assert.deepEqual([got.data.value, got.valid.to], [4, july]); assert.equal(await target.get(owner, key, { at: "2026-08-01" }), null);
+    } finally { await incoming.close(); await target.close(); }
+  });
+
   test("a patch still depends on references and relations it inherited", async () => {
     const target = await Akb.open(await open());
     await record(target, owner, "rates", fact("local.rate", 10));

@@ -46,17 +46,19 @@ export const tellingOf = (text: string) => [...new Set(text.toLowerCase().match(
 export const related = (a: string, b: string) => { const n = Math.min(a.length, b.length); let same = 0; while (same < n && a[same] === b[same]) same++; return a === b || same >= Math.max(BRIEF.askedLetters + 1, n - 2); };
 export const amount = (d: Json) => String(d.display ?? (d.unit ? `${d.value} ${d.unit}` : d.value));
 
+/** What there is to say of a version, in force or not. */
+export type Said = Pick<Entry, "citation" | "space" | "key" | "title" | "audience" | "data"> & Partial<Pick<Entry, "citations" | "trust" | "marks" | "redirected_from">>;
 /** What sets an entry apart from an ordinary one, in a few words. */
-function marks(e: Entry): string[] {
+function marks(e: Said): string[] {
   return [
     ...(e.trust === "human" ? ["checked"] : []), ...(e.audience === DEFAULT_AUDIENCE ? [] : [e.audience]), ...((e.data).use === "verbatim" ? ["verbatim"] : []),
     ...(e.marks ?? []), ...(e.redirected_from ? [`replaces ${nameOf(e.space, e.redirected_from)}`] : []),
   ];
 }
-export const head = (e: Entry) => `[${[e.citations.join(" + "), ...marks(e)].join(", ")}]`;
+export const head = (e: Said) => `[${[(e.citations ?? [e.citation]).join(" + "), ...marks(e)].join(", ")}]`;
 
 /** Everything an entry says. `long` shortens one long text; for a numbered list it gets the lines as well. */
-export function say(e: Entry, kind: CompiledKind, long: (text: string, field: string, lines?: string[]) => string = (t) => t): string {
+export function say(e: Said, kind: CompiledKind, long: (text: string, field: string, lines?: string[]) => string = (t) => t): string {
   const data = e.data, hide = new Set([...kind.triggers, ...Object.keys(kind.relations), "phrasings", "use"]), out: string[] = [];
   const first = main(data), ask = ASKS.find((f) => typeof data[f] === "string" && f !== first);
   if (kind.inline && data.value !== undefined) { out.push(amount(data)); for (const f of ["value", "unit", "display"]) hide.add(f); }

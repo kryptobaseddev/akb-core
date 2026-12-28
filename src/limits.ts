@@ -40,6 +40,8 @@ export const PAGE = {
 } as const satisfies Record<string, Page>;
 /** How many of the longest pages of published changes the review screen reads back through, for a version that was undone or a schema that was replaced. */
 export const LOOK_BACK = 5;
+/** How often `learn` starts from what the entry says by then, when someone else changes it at the same time. */
+export const LEARN_TRIES = 3;
 /** Which part of a long answer a caller may ask for. */
 export const PARTS: Page = { normal: 1, most: 1_000_000 };
 /** A number of results a caller may ask for, whatever it sent. */
