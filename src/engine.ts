@@ -1334,7 +1334,7 @@ export class Akb<K extends object = CoreKinds> {
     for (const part of chunks([...byId.keys()]))
       for (const p of await c.db.all(`SELECT p.entry_id, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id IN (${marks(part.length)}) AND p.retired_seq IS NULL AND p.valid_to>? ORDER BY p.valid_from`, [...part, c.now])) byId.get(p.entry_id)?.lives.push(p);
     for (const part of chunks([...byId].flatMap(([id, x]) => x.lives.length ? [] : [id])))
-      for (const r of await c.db.all(`SELECT entry_id, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) ORDER BY rev`, part)) { const one = byId.get(r.entry_id); if (one) one.last = [r]; }
+      for (const r of await c.db.all(`SELECT r.entry_id, r.audience FROM akb_entry e JOIN akb_revision r ON r.entry_id=e.id WHERE e.id IN (${marks(part.length)}) AND r.rev=(SELECT MAX(x.rev) FROM akb_revision x WHERE x.entry_id=e.id)`, part)) { const one = byId.get(r.entry_id); if (one) one.last = [r]; }
     return out;
   }
   /** Those of these names that lead to something this caller may not know of, or did before it was replaced. */

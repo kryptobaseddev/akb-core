@@ -33,11 +33,11 @@ for (const [name, open] of Object.entries(DRIVERS)) {
     } finally { await kb.close(); }
   });
   test(`a retry of one entry reads only its versions, and of many asks once, on ${name}`, async () => {
-    const boss: Actor = { ...owner, spaces: ["main", "market:eu"] }, inner = await open(), asked: { sql: string; params: Parameters<Sql["all"]>[1] }[] = [];
-    const spy = (s: Sql): Sql => ({ all: (sql, params) => { asked.push({ sql, params }); return s.all(sql, params); }, script: (sql) => s.script(sql) });
+    const boss: Actor = { ...owner, spaces: ["main", "market:eu"] }, inner = await open(), asked: { sql: string; params: Parameters<Sql["all"]>[1]; rows: number }[] = [];
+    const spy = (s: Sql): Sql => ({ all: async (sql, params) => { const rows = await s.all(sql, params); asked.push({ sql, params, rows: rows.length }); return rows; }, script: (sql) => s.script(sql) });
     const driver: Driver = { ...inner, write: (fn) => inner.write((s) => fn(spy(s))), read: (fn) => inner.read((s) => fn(spy(s))) };
     const kb = await Akb.open(driver);
-    const send = async (sub: Submission, by = boss) => { asked.length = 0; const got = await kb.submit(by, sub); return { got, all: asked.length, looks: asked.filter((q) => q.sql.includes("akb_revision r") && q.sql.includes("r.changeset_id=?")) }; };
+    const send = async (sub: Submission, by = boss) => { asked.length = 0; const got = await kb.submit(by, sub); return { got, all: asked.length, last: asked.filter((q) => q.sql.includes("MAX(x.rev)")).map((q) => q.rows), looks: asked.filter((q) => q.sql.includes("akb_revision r") && q.sql.includes("r.changeset_id=?")) }; };
     const letters = (i: number) => String(i).replace(/\d/g, (d) => "abcdefghij"[Number(d)]!);
     const fact = (key: string, value: number, more = {}) => ({ op: "create" as const, kind: "fact" as const, key, title: "Item " + key, data: { value }, ...more });
     try {
@@ -60,6 +60,7 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       await same();
       // Two hundred entries are asked about in parts and not one by one, and so is who may see them. A change that wrote nothing asks for no versions.
       const wide = await send(many), narrow = await send(two), single = await send(one);
+      assert.ok(narrow.all <= 6, `${narrow.all} questions for two entries`);
       assert.ok(wide.all <= narrow.all + 2, `${wide.all} questions for 200 entries, ${narrow.all} for two`);
       assert.deepEqual([wide, narrow, single, await send(checks)].map((x) => x.looks.length), [1, 1, 1, 0]);
       // The versions of one entry are reached by an index, not by reading them all.
@@ -79,6 +80,19 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       await kb.submit(boss, { reason: "close", ops: [{ op: "update", key: "stock.xa", base: 1, set: { audience: "restricted" } }] });
       assert.deepEqual((await send(many, mine)).got.citations, []);
       assert.deepEqual((await send(two, mine)).got.citations, first[2]!.citations);
+      // Once an entry is closed its last audience decides, and only that version is read, however many there were.
+      const ended = async (name: string, was: "restricted" | "internal", then: "restricted" | "internal") => {
+        const keys = ["a", "b", "c"].map((x) => name + "." + x), made: Submission = { idempotency_key: name, reason: name, ops: keys.map((key, i) => fact(key, i, { audience: was })) };
+        const { got } = await send(made);
+        for (const base of [1, 2, 3, 4]) await kb.submit(boss, { reason: "edit", ops: keys.map((key) => ({ op: "update" as const, key, base, set: { data: { value: base * 10 }, audience: base < 4 ? was : then } })) });
+        await kb.submit(boss, { reason: "end", ops: keys.map((key) => ({ op: "retire" as const, key, base: 5 })) });
+        const again = await send(made, mine);
+        assert.deepEqual(again.last, [3]);
+        assert.deepEqual(again.got.citations, then === "internal" ? got.citations : []);
+        assert.deepEqual((await send(made)).got.citations, got.citations);
+      };
+      await ended("shut", "internal", "restricted");
+      await ended("opened", "restricted", "internal");
     } finally { await kb.close(); }
   });
   test(`byte-bounded context requires visible pins and pages omitted matches on ${name}`, async () => {
