@@ -1666,7 +1666,9 @@ export class Akb<K extends object = CoreKinds> {
       if (!start.has(e.id)) { const last = await newest(e.id); start.set(e.id, { max: last.rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)), periods: live, last }); }
       const s = start.get(e.id);
       if (s) {
-        const current = overtaken(op, rev, s, reach);
+        // A confirmation may name a version that this same change makes. Its number is the one it had when this was sent only if the entry got no other since. An erasure keeps the numbers, and a restored store has the same log.
+        const had = sent && op.op === "verify" ? await highest(c.db, "akb_revision", "rev", "entry_id=? AND changeset_id IN (SELECT id FROM akb_changeset WHERE published_seq<=?)", [e.id, sent]) : s.max;
+        const current = overtaken(op, rev, s, reach) ?? (had < s.max && rev > had ? s.max : undefined);
         if (current !== undefined) {
           // Every version counts for the guard, and only those that all who hear of it may read for what it says.
           const open = [...s.periods, s.last].filter((p) => see(e.space, p.audience)).map((p) => p.rev), told = open.includes(current) ? current : Math.max(0, ...open.filter((r) => s.live.has(r)));

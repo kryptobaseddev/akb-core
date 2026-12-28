@@ -543,6 +543,22 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("a confirmation that waited holds for the version it was sent for", async () => {
+    const kb = await open(project()), send = (k: Akb<any>, ...ops: Op[]) => as(k, ed)(...ops), sure = (key: string, base: number): Op => ({ op: "verify", key, base }), edit = (key: string) => change(key, 1, { data: { value: 12 } });
+    await as(kb, olivia)(...["own.fee", "moved.fee", "read.fee", "side.fee"].map((key) => fact(key, 11))); await kb.setSchema(olivia, project({ version: "1.0.1", approval: { knowledge: { approvers: 1, by: ["owner"] } } }));
+    const sent = [await send(kb, edit("own.fee"), sure("own.fee", 2)), await send(kb, edit("moved.fee"), sure("moved.fee", 2)), await send(kb, edit("side.fee"), sure("read.fee", 1))]; assert.deepEqual(sent.map((x) => x.status), ["pending", "pending", "pending"]);
+    const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())));
+    for (const k of [kb, copy]) {
+      // Someone else plans a version of two of them meanwhile.
+      const plan = await send(k, ...["moved.fee", "read.fee"].map((key) => change(key, 1, { data: { value: 14 } }, { valid: { from: later } }))); assert.equal((await k.review(omar, plan.id, "approve")).status, "published");
+      const [own, moved, read] = [await k.review(omar, sent[0]!.id, "approve"), await k.review(omar, sent[1]!.id, "approve"), await k.review(omar, sent[2]!.id, "approve")];
+      assert.deepEqual([own.status, moved.status, read.status], ["published", "stale", "published"]); assert.match(moved.why!, /^moved\.fee no longer applies/);
+      const now = async (key: string, at?: string) => { const t = (await k.trace(olivia, key, { at }))!; return [t.citation, t.confirmed.length]; };
+      assert.deepEqual([await now("own.fee"), await now("moved.fee"), await now("moved.fee", end), await now("read.fee"), await now("read.fee", end)], [["own.fee@2", 1], ["moved.fee@1", 0], ["moved.fee@2", 0], ["read.fee@1", 1], ["read.fee@2", 0]]);
+      assert.deepEqual(await k.verifyIntegrity(), []); await k.close();
+    }
+  });
+
   test("who changed an entry and why is told to whoever may see the whole change set", async () => {
     const kb = await open(), inside: Actor = { ...ed, audience: "internal" }, scribe: Actor = { ...bot, id: "scribe", audience: "restricted" }, rule = (key: string, title: string, statement: string, audience: string) => ({ op: "create", key, kind: "policy", title, audience, data: { statement } }) as Op;
     const { id } = await kb.submit(scribe, { reason: "Quarter plan", run: "run-7", evidence: [{ type: "document", ref: "memo-7" }], ops: [rule("yard.badge", "Visitor badges", "Everyone wears one.", "public"), rule("rate.card", "Pallet prices", "Fifty euro each.", "restricted")] });
