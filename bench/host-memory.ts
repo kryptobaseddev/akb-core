@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Akb, sqlite, type Actor } from "../src/index.ts";
+import { Akb, sqlite, type Actor, type SearchIndex } from "../src/index.ts";
 import { HOST_SCHEMA, carry, carryNamed, counting, graph, keyOf, plain, prove, readStore, spaceOf, takeBack, ties, writeBack, type HostKinds, type Plan } from "../test/fixtures/host-memory.ts";
 const spaces = ["main", "project:*", "shared:*"], loader: Actor = { id: "host", kind: "system", audience: "restricted", spaces }, person: Actor = { id: "operator", kind: "human", audience: "restricted", roles: ["owner"], spaces }, SPACE = spaceOf("demo"), worker: Actor = { id: "worker", kind: "agent", audience: "personal", spaces: [SPACE] };
 const utc = ["made", "ended"];
@@ -111,7 +111,14 @@ async function step(what: string, to: string, from: string): Promise<Told> {
     if (done.whole) throw new Error("the whole scope was carried: " + done.whole);
     need(done.updated === 1 && !done.read.unindexed.length);
     more.source_rows = done.read.rows;
-    if (open) Object.assign(more, { ms: Math.round(performance.now() - start), akb_rows: count.rows() - rows });
+    if (open) {
+      Object.assign(more, { ms: Math.round(performance.now() - start), akb_rows: count.rows() - rows });
+      // The first one also pays for what a loaded copy works out only once.
+      touch(from);
+      const again = performance.now(), next = await byName(kb);
+      need(!next.whole && next.updated === 1);
+      more.next_ms = Math.round(performance.now() - again);
+    }
   } else if (kb && what === CRASH) {
     // It ends after the row was written and before the ledger was.
     const submit = kb.submit.bind(kb);
@@ -127,6 +134,9 @@ async function step(what: string, to: string, from: string): Promise<Told> {
     if (!index) throw new Error("no index could be made");
     writeFileSync(to + ".idx", JSON.stringify(index), { mode: 0o600 });
     more.index_mb = size(to + ".idx");
+    // Without a write it lasts until something starts or ends, or until a minute after something ended.
+    const { until }: { until: string } = JSON.parse(index.content);
+    more.index = until.startsWith("9999") ? "has no end" : "lasts " + Math.round((Date.parse(until) - Date.now()) / 1000) + " s";
   } else if (kb && what === "open and get") need(await kb.get(worker, NOTE, all));
   else if (kb && what === "open and list what names a node") {
     // By the library alone. Each answer is a tie, and only the tie says what is at its other end.
@@ -139,10 +149,20 @@ async function step(what: string, to: string, from: string): Promise<Told> {
     need(found.length);
     more.found = found.length;
   } else if (kb && what === "open and search") need((await kb.search(worker, QUERY)).length);
-  else if (kb && what === "open and search with a saved index") need((await kb.search(worker, QUERY, { index: JSON.parse(readFileSync(to + ".idx", "utf8")) })).length);
+  else if (kb && what === "open and search with a saved index") {
+    const index: SearchIndex = JSON.parse(readFileSync(to + ".idx", "utf8")), { until }: { until: string } = JSON.parse(index.content);
+    more.index = until <= new Date().toISOString() ? "over since " + Math.round((Date.now() - Date.parse(until)) / 1000) + " s" : "in time";
+    need((await kb.search(worker, QUERY, { index })).length);
+  }
   else if (kb) throw new Error("no such step: " + what);
   const told = { ms: Math.round(performance.now()), peak_mb: peak(), akb_rows: count.rows(), ...more };
   if (kb && /carry/.test(what)) Object.assign(told, { ledger_parts: (await kb.list(loader, { ...all, prefix: "host.ledger", limit: 1_000_000 })).length });
+  // Whether a search went through the whole AKB, whatever it was given. If it did, that is loaded now and asking for it reads nothing.
+  if (kb && what.startsWith("open and search")) {
+    const rows = count.rows();
+    await kb.warm();
+    Object.assign(told, { searched: count.rows() > rows ? "the saved index" : "the whole AKB" });
+  }
   await kb?.close();
   return told;
 }
@@ -167,7 +187,8 @@ else {
         all.push(JSON.parse(p.stdout));
       }
       all.sort((a, b) => a.ms - b.ms);
-      return shown[what] = { ...all[Math.floor(all.length / 2)]!, peak_mb: Math.max(...all.map((x) => x.peak_mb)) };
+      const each = (name: string) => { const said = new Set(all.flatMap((x) => x[name] ?? [])); return said.size ? { [name]: [...said].join(", ") } : {}; };
+      return shown[what] = { ...all[Math.floor(all.length / 2)]!, peak_mb: Math.max(...all.map((x) => x.peak_mb)), ...each("index"), ...each("searched") };
     };
     try {
       fill(from, N, TIES).close();
@@ -192,7 +213,8 @@ else {
           copyFileSync(from, source);
           if (n === 1 || run(AGE + n, aged, source)) {
             touch(source);
-            for (const way of [OPEN, NEW]) onCopy(aged, source, way + ", versions before: " + n);
+            // The open process changes the source once more, so it comes last.
+            for (const way of [NEW, OPEN]) onCopy(aged, source, way + ", versions before: " + n);
           }
           rmSync(aged);
           rmSync(source);
