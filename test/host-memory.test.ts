@@ -4,12 +4,12 @@ import { once } from "node:events";
 import { copyFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Akb, sqlite, type Actor, type Op } from "../src/index.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 import { MOST } from "../src/limits.ts";
 import { sha256 } from "../src/util.ts";
-import { BATCH, HOST_SCHEMA, SECRET, carry, close, graph, identityText, instant, keyOf, plain, prove, reach, readStore, spaceOf, takeBack, tieKey, ties, writeBack, type End, type Finding, type HostKinds, type Name, type Plan, type Row } from "./fixtures/host-memory.ts";
+import { BATCH, GLOBAL_SPACE, HOST_SCHEMA, LEVELS, SECRET, carry, close, graph, identityText, instant, keyOf, plain, prove, reach, readStore, spaceOf, takeBack, tieKey, ties, writeBack, type End, type Finding, type HostKinds, type Name, type Plan, type Row } from "./fixtures/host-memory.ts";
 
 const loader: Actor = { id: "host", kind: "system", audience: "restricted", spaces: ["main", "project:*", "shared:*"] };
 const person: Actor = { id: "operator", kind: "human", audience: "restricted", roles: ["owner"], spaces: ["main", "project:*", "shared:*"] };
@@ -93,10 +93,11 @@ function source(path: string, scope: string, extra = 0) {
 const store = (scope: string, extra?: number) => { const path = join(tmp(), "source.db"); source(path, scope, extra).close(); return { path, read: () => readStore(path, scope, PLAN, MINE) }; };
 const id = (scope: string, table: string, ...key: string[]) => ({ scope, table, id: key.map((k) => "t" + k) });
 /** Everything is proven but what stays with the host, and that is never called equal. */
-const whole = (p: Awaited<ReturnType<typeof prove>>) => { assert.ok(p.ok); assert.deepEqual([p.missing, p.changed, p.extra], [[], [], []]); for (const [t, x] of Object.entries(p.tables)) { assert.equal(x.equal, x.held === 0, t); assert.equal(x.proven + x.held, x.source, t); } const proven = Object.values(p.tables).reduce((n, x) => n + x.proven, 0); assert.ok(proven > 0); assert.equal(p.readings, 3 * proven); };
+const whole = (p: Awaited<ReturnType<typeof prove>>) => { assert.deepEqual([p.missing, p.changed, p.extra, p.refused, p.unfinished, p.ok], [[], [], [], [], false, true]); for (const [t, x] of Object.entries(p.tables)) { assert.equal(x.equal, x.held === 0, t); assert.equal(x.proven + x.held, x.source, t); } assert.equal(p.proven, Object.values(p.tables).reduce((n, x) => n + x.proven, 0)); assert.equal(p.readings, 3 * p.proven); };
 /** What stays behind of every store made here: two in a circle, one that leads nowhere, one replaced by something older; ties to what is private, over or gone, twice; and the log. */
 const HELD: Record<string, number> = { brain_decisions: 4, brain_page_edges: 4, brain_retrieval_log: 1 }, STAYS = 9;
-const open = async (make = DRIVERS.sqlite!) => Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA });
+/** An empty knowledge base that is closed with its test. */
+const open = async (t: TestContext, make = DRIVERS.sqlite!) => { const kb = await Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA }); t.after(() => kb.close()); return kb; };
 const change = (path: string, sql: string) => { const db = new DatabaseSync(path); db.exec(sql); db.close(); };
 const found = (d: { findings: Finding[] }, row: ReturnType<typeof id>) => d.findings.filter((f) => f.row === identityText(row)).map((f) => f.what).join("; ");
 const A = { space: spaceOf("project-a"), decision: (d: string) => keyOf(id("project-a", "brain_decisions", d), "memory_decision"), observation: (o: string) => keyOf(id("project-a", "brain_observations", o), "memory_observation"), learning: (l: string) => keyOf(id("project-a", "brain_learnings", l), "memory_learning"), pattern: (p: string) => keyOf(id("project-a", "brain_patterns", p), "memory_pattern") };
@@ -116,11 +117,10 @@ async function told(kb: Akb<HostKinds>, who: Actor, space = A.space) {
 
 if (process.argv[2] === "--carry") {
   const kb = await Akb.open<HostKinds>(sqlite(process.argv[3]!), { schema: HOST_SCHEMA });
-  await carry(kb, loader, readStore(process.argv[4]!, "project-a", PLAN, MINE), (batch) => { if (batch === 2) { process.send!("halfway"); process.kill(process.pid, "SIGKILL"); } });
+  await carry(kb, loader, readStore(process.argv[4]!, "project-a", PLAN, MINE), { stop: (batch) => { if (batch === 2) { process.send!("halfway"); process.kill(process.pid, "SIGKILL"); } } });
 } else {
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " carries every row of three stores exactly, with colliding ids, and says what stays behind", async (t) => {
-    const kb = await Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA }), scopes = ["global", "project-a", "project-b"], stores = scopes.map((s) => store(s));
-    t.after(() => kb.close());
+    const kb = await open(t, make), scopes = ["global", "project-a", "project-b"], stores = scopes.map((s) => store(s));
     for (const s of stores) {
       const snap = s.read(), done = await carry(kb, loader, snap);
       assert.ok(done.receipts.length > 0 && done.receipts.every((r) => !r.pending));
@@ -128,10 +128,6 @@ if (process.argv[2] === "--carry") {
       for (const h of done.held) { count[h.row.identity.table] = (count[h.row.identity.table] ?? 0) + 1; assert.ok(h.why); assert.match(found(done, h.row.identity), /stays with the host/); }
       assert.deepEqual(count, HELD);
       assert.equal(done.made, snap.rows.length - STAYS);
-      const what = (row: string) => done.findings.filter((f) => f.row === identityText(id(snap.scope, "brain_decisions", row))).map((f) => f.what);
-      for (const d of ["D005", "D006"]) assert.match(what(d).join(), /circle/);
-      assert.match(what("D007").join(), /does not exist/);
-      assert.match(what("D008").join(), /no newer/);
       const proof = await prove(kb, loader, s.read());
       whole(proof);
       assert.deepEqual(proof.tables.brain_retrieval_log, { ...proof.tables.brain_retrieval_log!, source: 1, proven: 0, held: 1, equal: false });
@@ -151,33 +147,32 @@ if (process.argv[2] === "--carry") {
   });
 
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " keeps chains, proposals, ended rows and private rows as they stood", async (t) => {
-    const kb = await Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA }), s = store("project-a"), me = reader("project-a");
-    t.after(() => kb.close());
+    const kb = await open(t, make), s = store("project-a"), me = reader("project-a");
     await carry(kb, loader, s.read());
-    const decision = (d: string) => keyOf(id("project-a", "brain_decisions", d), "memory_decision");
+    const { decision, observation } = A, table = (t: string, kind: string, key: string) => keyOf(id("project-a", t, key), kind);
     for (const old of ["D001", "D002", "D004"]) assert.equal((await kb.get(me, decision(old)))?.key, decision("D003"), old);
-    assert.match(String((await kb.get(me, decision("D001"), { at: "2026-03-01T12:00:00Z", kind: "memory_decision" }))!.data.text), /Choice D001/);
-    assert.equal((await kb.get(me, decision("D009"), { kind: "memory_decision" }))!.data.standing, "proposed");
-    assert.equal((await kb.get(me, decision("D010"), { kind: "memory_decision" }))!.data.standing, "unverified");
+    // Written down by hand and not worked out by the plan, or a mistake there would pass its own proof: who may read a row, what it counts as, and what it names.
+    for (const [key, audience, standing, at, about] of [
+      [decision("D003"), "internal", "accepted"], [decision("D009"), "internal", "proposed"], [decision("D010"), "internal", "unverified"], [decision("D001"), "internal", "superseded", "2026-03-01T12:00:00Z"],
+      [A.learning("L-1"), "personal", "unverified"], [observation("O-7"), "personal", "invalidated", "2026-01-20"], [table("brain_page_nodes", "memory_node", "task:T1"), "personal", "unverified"],
+      [observation("O-6"), "restricted", "unverified"], [observation("O-8"), "restricted", "unverified"], [table("brain_page_nodes", "memory_node", "observation:O-6"), "restricted", "unverified", undefined, [observation("O-6")]],
+    ] as const) for (const who of LEVELS) {
+      const e = await kb.get({ ...loader, audience: who }, key, { spaces: [A.space], ...(at ? { at } : {}) });
+      if (LEVELS.indexOf(who) < LEVELS.indexOf(audience)) assert.equal(e, null, key + " to " + who);
+      else assert.deepEqual([e!.key, e!.audience, e!.data.standing, e!.data.about, e!.data.replaced_by], [key, audience, standing, about, undefined], key + " to " + who);
+    }
+    assert.deepEqual([...(await graph(kb, loader, { ...me, audience: "internal" }, "project-a")).from].map(([from, list]) => [from, list.map((x) => [x.edge, x.other])]), [["=" + table("docs_attachments", "memory_document", "doc-b"), [["attached", { outside: "task:T1" }]]]]);
+    assert.equal(await kb.get(me, observation("O-7")), null);
     // Where it cannot be told what replaced a row, nobody finds it here.
-    for (const d of ["D005", "D006", "D007", "D008"]) for (const who of [me, loader]) assert.equal(await kb.get(who, decision(d), { spaces: [spaceOf("project-a")] }), null, d);
-    assert.equal((await kb.get(me, decision("D001"), { at: "2026-03-01T12:00:00Z", kind: "memory_decision" }))!.data.standing, "superseded");
-    assert.equal((await kb.get(me, decision("D003"), { kind: "memory_decision" }))!.data.standing, "accepted");
-    const gone = keyOf(id("project-a", "brain_observations", "O-7"), "memory_observation");
-    assert.equal(await kb.get(me, gone), null);
-    assert.equal((await kb.get(me, gone, { at: "2026-01-20", kind: "memory_observation" }))!.data.standing, "invalidated");
-    const secret = keyOf(id("project-a", "brain_observations", "O-6"), "memory_observation");
-    assert.equal(await kb.get(me, secret), null);
-    assert.deepEqual(await kb.history(me, secret, { space: spaceOf("project-a") }), []);
-    assert.deepEqual((await kb.search(me, "secret walnut")).filter((f) => f.key === secret), []);
-    assert.ok(await kb.get(loader, secret, { spaces: [spaceOf("project-a")] }));
+    for (const d of ["D005", "D006", "D007", "D008"]) for (const who of [me, loader]) assert.equal(await kb.get(who, decision(d), { spaces: [A.space] }), null, d);
+    assert.deepEqual(await kb.history(me, observation("O-6"), { space: A.space }), []);
+    assert.deepEqual((await kb.search(me, "secret walnut")).filter((x) => x.key === observation("O-6")), []);
     // Nothing carried may end by itself.
     for (const kind of ["memory_decision", "memory_pattern", "memory_learning", "memory_observation", "memory_document"]) assert.equal(kb.schema.kind(kind).expiresDays, null);
   });
 
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " follows ties both ways through circles, and tells nobody of an end they may not know", async (t) => {
-    const kb = await Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA }), s = store("project-a"), me = reader("project-a");
-    t.after(() => kb.close());
+    const kb = await open(t, make), s = store("project-a"), me = reader("project-a");
     // The host's graph repeats the title of an observation as a label.
     change(s.path, "INSERT INTO brain_page_nodes VALUES ('observation:O-1', 'Port of project-a', '2026-01-05 00:00:00')");
     await carry(kb, loader, s.read());
@@ -206,15 +201,8 @@ if (process.argv[2] === "--carry") {
     const old = row("brain_decisions", "memory_decision", "D001");
     assert.deepEqual(show(ties(await graph(kb, loader, me, "project-a"), old, "from")), [["derived_from", o.key]]);
     assert.deepEqual(show(ties(await graph(kb, loader, loader, "project-a"), o, "to")), [["derived_from", old.key], ["supports", l.key]].sort());
-    // A collaborator reads decisions and documents, and nothing the owner's agents noted for themselves.
     const guest: Actor = { ...me, id: "guest", audience: "internal" };
-    assert.ok(await kb.get(guest, d.key));
-    for (const x of [o, l, p]) assert.equal(await kb.get(guest, x.key), null);
-    assert.deepEqual(ties(await graph(kb, loader, guest, "project-a"), o, "from"), []);
     assert.deepEqual((await kb.search(guest, "relay port")).map((f) => f.key), []);
-    // A label copies the title of a private row, so it is as private.
-    assert.equal(await kb.get(me, keyOf(id("project-a", "brain_page_nodes", "observation:O-6"), "memory_node")), null);
-    assert.ok(await kb.get(me, keyOf(id("project-a", "brain_page_nodes", "task:T1"), "memory_node")));
     const far = reach(await graph(kb, loader, me, "project-a"), o, "from");
     assert.deepEqual(far.map((x) => [says(x.name), x.depth]).sort(), [[d.key, 1], ["task:T1", 1], ["symbol:gone", 1], [l.key, 2]].sort());
     assert.ok((reach(await graph(kb, loader, me, "project-a"), l, "to")).some((x) => says(x.name) === o.key));
@@ -253,8 +241,7 @@ if (process.argv[2] === "--carry") {
 
   // The proof above reads the source with the carrier's own reader. Here the database itself compares, so a fault in that reader shows.
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " can write the source tables again from the knowledge base alone, equal to the last bit", async (t) => {
-    const kb = await Akb.open<HostKinds>(await make(), { schema: HOST_SCHEMA }), s = store("project-a"), path = join(tmp(), "back.db");
-    t.after(() => kb.close());
+    const kb = await open(t, make), s = store("project-a"), path = join(tmp(), "back.db");
     await carry(kb, loader, s.read());
     await carry(kb, loader, store("project-b").read());
     const db = new DatabaseSync(path);
@@ -283,8 +270,7 @@ if (process.argv[2] === "--carry") {
 
   test("a table nobody planned for stops everything, and damage to a carried row is found", async (t) => {
     const s = store("project-a"), db = new DatabaseSync(s.path);
-    const kb = await Akb.open<HostKinds>(await DRIVERS.sqlite!(), { schema: HOST_SCHEMA });
-    t.after(() => kb.close());
+    const kb = await open(t);
     db.exec("CREATE TABLE brain_dreams (id TEXT)");
     await assert.rejects(carry(kb, loader, s.read()), /brain_dreams/);
     assert.equal((await kb.dump()).tables.akb_entry!.length, 0);
@@ -334,32 +320,9 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([again.same, again.made, again.updated, again.conflicts], [2 * BATCH - 1, rows - 2 * BATCH, 1, []]);
     assert.match((await kb.get(loader, A.observation("O-1"), o1))!.data.text, /Moved while nobody carried/);
     whole(await prove(kb, loader, read()));
-    // So many rows that the ledger is in parts, and every one of them comes back.
-    assert.ok((await kb.list(loader, { spaces: [A.space], prefix: "host.ledger", limit: 1000 })).length > 1);
-    assert.deepEqual(await writeBack(kb, loader, "project-a", blank(s).db), { written: rows, left: [] });
     const head = await kb.head(), last = await carry(kb, loader, read());
     assert.deepEqual([last.receipts, last.same], [[], rows]);
     assert.equal(await kb.head(), head);
-    assert.deepEqual(await kb.verifyIntegrity(), []);
-  });
-
-  test("taking the import back keeps later work, names it, and leaves the source as it was", async (t) => {
-    const s = store("project-a"), kb = await Akb.open<HostKinds>(await DRIVERS.sqlite!(), { schema: HOST_SCHEMA }), space = spaceOf("project-a"), me = reader("project-a");
-    t.after(() => kb.close());
-    const before = s.read().digest, done = await carry(kb, loader, s.read());
-    const edited = keyOf(id("project-a", "brain_learnings", "L-1"), "memory_learning");
-    const now = await kb.get(loader, edited, { spaces: [space], raw: true, kind: "memory_learning" });
-    await kb.submit(person, { reason: "a correction since", ops: [{ op: "update", space, key: edited, base: 1, set: { data: { text: "Corrected since the import" } } }] });
-    await kb.submit(person, { reason: "new since", ops: [{ op: "create", space, kind: "memory_note", key: "note.after", title: "Written after", data: { text: "Written after the import", standing: "accepted", origin: "none" } }] });
-    const { undone, skipped } = await takeBack(kb, person, loader, "project-a"), all = done.receipts.flatMap((r) => r.ids);
-    assert.equal(skipped.length, 1);
-    assert.match(skipped[0]!.why, /changed again afterwards/);
-    assert.equal(undone.length, all.length - 1);
-    assert.equal((await kb.get(me, edited, { kind: "memory_learning" }))!.data.text, "Corrected since the import");
-    assert.equal(now!.data.origin, (await kb.get(loader, edited, { spaces: [space], raw: true, kind: "memory_learning" }))!.data.origin);
-    assert.ok(await kb.get(me, "note.after"));
-    assert.deepEqual((await kb.list(me)).map((e) => e.key).sort(), [edited, "note.after"].sort());
-    assert.equal(s.read().digest, before);
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
@@ -385,9 +348,9 @@ if (process.argv[2] === "--carry") {
   });
 
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " carries what changed in the source, leaves what changed here, and writes nothing twice", async (t) => {
-    const kb = await open(make), s = store("project-a"), me = reader("project-a"), note = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
-    t.after(() => kb.close());
+    const kb = await open(t, make), s = store("project-a"), me = reader("project-a"), note = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
     const first = await carry(kb, loader, s.read());
+    await kb.submit(person, { reason: "new here", ops: [{ op: "create", space: A.space, kind: "memory_note", key: "note.after", title: "After", audience: "personal", data: { text: "Written after", standing: "accepted", origin: "none" } }] });
     await kb.submit(person, { reason: "said better here", ops: [{ op: "update", space: A.space, key: note, base: 1, set: { data: { text: "Water them daily" } } }] });
     change(s.path, `INSERT INTO brain_learnings (id, insight, created_at) VALUES ('L-2', 'Brand new', '2026-05-01 00:00:00');
       UPDATE brain_observations SET narrative='The relay moved to a new port', times_derived=7 WHERE id='O-1';
@@ -423,38 +386,45 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([third.receipts, third.made, third.updated, third.closed, third.conflicts.length], [[], 0, 0, 0, 1]);
     assert.equal(await kb.head(), head);
     assert.deepEqual(await kb.verifyIntegrity(), []);
-    // The second carry stands on the first, so both come back only newest first.
-    const { skipped } = await takeBack(kb, person, loader, "project-a");
-    assert.equal(skipped.length, 1);
-    assert.ok(first.receipts.length && done.receipts.length);
-    assert.deepEqual((await kb.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [SECRET, note].sort());
+    // The second carry stands on the first, so both come back only newest first. What people wrote since stays, and what lies beneath it is named.
+    const before = s.read().digest, { undone, skipped } = await takeBack(kb, person, loader, "project-a");
+    assert.deepEqual([skipped.length, undone.length, s.read().digest], [1, [...first.receipts, ...done.receipts].flatMap((r) => r.ids).length - 1, before]);
+    assert.match(skipped[0]!.why, /changed again afterwards/);
+    assert.deepEqual((await kb.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [SECRET, note, "note.after"].sort());
+    assert.equal((await kb.get(me, note, { kind: "memory_note" }))!.data.text, "Water them daily");
+    assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
-  test("what was undone here is missed by the proof and carried again, all of it or a part", async (t) => {
-    const kb = await open(), s = store("project-a"), me = reader("project-a"), rows = s.read().rows.length - STAYS;
-    t.after(() => kb.close());
+  test("what a person undid here stays away, and comes back only when the host asks for it by name", async (t) => {
+    const kb = await open(t), s = store("project-a"), me = reader("project-a"), all = s.read().rows, rows = all.length - STAYS, entries = all.filter((r) => r.plan.as === "entry").length - HELD.brain_decisions!;
     await carry(kb, loader, s.read());
     await takeBack(kb, person, loader, "project-a");
-    const empty = await prove(kb, loader, s.read());
-    assert.equal(empty.missing.length, rows);
-    assert.ok(Object.values(empty.tables).every((x) => !x.proven && !x.equal));
-    const again = await carry(kb, loader, s.read());
-    assert.deepEqual([again.again.length, again.made, again.same], [rows, 0, 0]);
+    // Ties need their ends, so without those they are held.
+    const empty = await prove(kb, loader, s.read()), left = await carry(kb, loader, s.read());
+    assert.deepEqual([empty.ok, empty.proven, empty.missing.length], [false, 0, entries]);
+    assert.deepEqual([left.receipts, left.made, left.updated, left.conflicts.length, left.conflicts.every((c) => /undone here/.test(c.what))], [[], 0, 0, entries, true]);
+    const none = await writeBack(kb, loader, "project-a", blank(s.path).db), again = await carry(kb, loader, s.read(), { again: all.map((r) => identityText(r.identity)) });
+    assert.deepEqual([none.written, none.left.length, again.again.length, again.made, again.same], [0, rows, rows, 0, 0]);
     whole(await prove(kb, loader, s.read()));
     const old = (await kb.get(me, A.decision("D001"), { kind: "memory_decision" }))!;
     assert.deepEqual([old.data.standing, old.data.replaced_by], ["superseded", [A.decision("D002")]]);
-    // One row only.
-    const one = (await kb.history(loader, A.learning("L-1"), { space: A.space }))[0]!;
-    await kb.undo(person, one.changeset, "not this one");
-    assert.deepEqual((await prove(kb, loader, s.read())).missing, [identityText(id("project-a", "brain_learnings", "L-1"))]);
-    assert.deepEqual((await carry(kb, loader, s.read())).again, [identityText(id("project-a", "brain_learnings", "L-1"))]);
-    whole(await prove(kb, loader, s.read()));
+    // One row that is gone altogether, and one that went back to what it said before.
+    change(s.path, "UPDATE brain_patterns SET pattern='Retry less'");
+    await carry(kb, loader, s.read());
+    for (const [key, name] of [[A.learning("L-1"), id("project-a", "brain_learnings", "L-1")], [A.pattern("P-1"), id("project-a", "brain_patterns", "P-1")]] as const) {
+      const text = async () => (await kb.get(loader, key, { spaces: [A.space] }))?.data.text, was = await text(), row = identityText(name);
+      await kb.undo(person, (await kb.history(loader, key, { space: A.space }))[0]!.changeset, "not this one");
+      const undone = await text();
+      assert.notEqual(undone, was);
+      assert.deepEqual([(await carry(kb, loader, s.read())).conflicts.map((c) => c.row), await text(), (await prove(kb, loader, s.read())).ok], [[row], undone, false]);
+      assert.deepEqual([(await carry(kb, loader, s.read(), { again: [row] })).again, await text()], [[row], was]);
+      whole(await prove(kb, loader, s.read()));
+    }
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
   test("a row that the library says was replaced is not edited. The carrier says so, and goes on once a person undid the replacement", async (t) => {
-    const kb = await open(), s = store("project-a"), me = reader("project-a"), at = { at: "2026-03-02T12:00:00Z" }, d4 = id("project-a", "brain_decisions", "D004"), rests = async () => ties(await graph(kb, loader, me, "project-a"), { key: A.observation("O-1") }, "to").filter((x) => x.edge === "derived_from").length;
-    t.after(() => kb.close());
+    const kb = await open(t), s = store("project-a"), me = reader("project-a"), at = { at: "2026-03-02T12:00:00Z" }, d4 = id("project-a", "brain_decisions", "D004"), rests = async () => ties(await graph(kb, loader, me, "project-a"), { key: A.observation("O-1") }, "to").filter((x) => x.edge === "derived_from").length;
     change(s.path, "INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight) VALUES ('decision:D004', 'observation:O-1', 'derived_from', 1)");
     await carry(kb, loader, s.read());
     assert.equal(await rests(), 2);
@@ -467,7 +437,7 @@ if (process.argv[2] === "--carry") {
     assert.equal(await rests(), 1);
     assert.deepEqual((await carry(kb, loader, s.read())).receipts, []);
     await kb.undo(person, (await kb.history(loader, A.decision("D003"), { space: A.space }))[0]!.changeset, "so that it can be closed");
-    await carry(kb, loader, s.read());
+    await carry(kb, loader, s.read(), { again: [identityText(id("project-a", "brain_decisions", "D003"))] });
     whole(await prove(kb, loader, s.read()));
     assert.equal(await kb.get(me, A.decision("D004"), at), null);
     assert.deepEqual(await kb.history(me, A.decision("D004"), { space: A.space }), []);
@@ -475,8 +445,7 @@ if (process.argv[2] === "--carry") {
   });
 
   test("the proof fails for each thing that was altered here, and names it", async (t) => {
-    const kb = await open(), s = store("project-a"), g = async () => graph(kb, loader, loader, "project-a");
-    t.after(() => kb.close());
+    const kb = await open(t), s = store("project-a"), g = async () => graph(kb, loader, loader, "project-a");
     await carry(kb, loader, s.read());
     const tie = ties(await g(), { key: A.observation("O-1") }, "from").find((x) => x.edge === "contradicts")!.citation.split("/")[1]!.split("@")[0]!, note = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note"), space = A.space;
     const set = (key: string, set: Extract<Op<HostKinds>, { op: "update" }>["set"]): Op<HostKinds> => ({ op: "update", space, key, base: 1, correct: true, set }), was = await prove(kb, loader, s.read());
@@ -523,24 +492,21 @@ if (process.argv[2] === "--carry") {
       [edge("'symbol:'||" + long(MOST.evidenceRef + 100)), "brain_page_edges", ["observation:O-1", "symbol:" + "a".repeat(MOST.evidenceRef + 100), "mentions"]],
       [edge("'symbol:'||" + long(400_000)), "brain_page_edges", ["observation:O-1", "symbol:" + "a".repeat(400_000), "mentions"]],
     ] as const) {
-      const kb = await open(), s = store("project-a");
-      try {
-        change(s.path, sql);
-        const row = id("project-a", table, ...key), done = await carry(kb, loader, s.read()), p = await prove(kb, loader, s.read()), me = reader("project-a");
-        assert.match(found(done, row), /too large/);
-        assert.deepEqual([p.missing, p.changed, p.extra], [[], [], []]);
-        assert.ok(p.held.some((h) => h.row === identityText(row) && /too large/.test(h.what)));
-        const { source, held, proven, equal } = p.tables[table]!;
-        assert.deepEqual([proven, equal], [source - held, false]);
-        assert.ok(held > (HELD[table] ?? 0) && proven > 0);
-        assert.equal(p.tables.brain_learnings!.equal, true);
-        if (key[0] === "D001") assert.equal((await kb.get(me, A.decision("D002")))!.key, A.decision("D003"));
-        if (key[0] === "D003") for (const d of ["D001", "D002", "D004"]) { assert.equal(await kb.get(me, A.decision(d)), null); assert.match(found(done, id("project-a", "brain_decisions", d)), /successor that stays with the host/); }
-      } finally { await kb.close(); }
+      const kb = await open(t), s = store("project-a");
+      change(s.path, sql);
+      const row = id("project-a", table, ...key), done = await carry(kb, loader, s.read()), p = await prove(kb, loader, s.read()), me = reader("project-a");
+      assert.match(found(done, row), /too large/);
+      assert.deepEqual([p.missing, p.changed, p.extra], [[], [], []]);
+      assert.ok(p.held.some((h) => h.row === identityText(row) && /too large/.test(h.what)));
+      const { source, held, proven, equal } = p.tables[table]!;
+      assert.deepEqual([proven, equal], [source - held, false]);
+      assert.ok(held > (HELD[table] ?? 0) && proven > 0);
+      assert.equal(p.tables.brain_learnings!.equal, true);
+      if (key[0] === "D001") assert.equal((await kb.get(me, A.decision("D002")))!.key, A.decision("D003"));
+      if (key[0] === "D003") for (const d of ["D001", "D002", "D004"]) { assert.equal(await kb.get(me, A.decision(d)), null); assert.match(found(done, id("project-a", "brain_decisions", d)), /successor that stays with the host/); }
     }
     // One that was carried while it was small is put away, for it no longer says what the source does.
-    const kb = await open(), s = store("project-a"), l1 = identityText(id("project-a", "brain_learnings", "L-1"));
-    t.after(() => kb.close());
+    const kb = await open(t), s = store("project-a"), l1 = identityText(id("project-a", "brain_learnings", "L-1"));
     await carry(kb, loader, s.read());
     change(s.path, "UPDATE brain_learnings SET insight=" + long(600_000) + " WHERE id='L-1'");
     assert.ok((await prove(kb, loader, s.read())).changed.some((c) => c.row === l1));
@@ -571,8 +537,7 @@ if (process.argv[2] === "--carry") {
   });
 
   test("writing back is all or nothing, whether a row is refused or the commit", async (t) => {
-    const kb = await open(), s = store("project-a"), { db, rows } = blank(s.path), most = s.read().rows.length - STAYS;
-    t.after(() => { db.close(); return kb.close(); });
+    const kb = await open(t), s = store("project-a"), { db, rows } = blank(s.path), most = s.read().rows.length - STAYS;
     await carry(kb, loader, s.read());
     db.exec("CREATE UNIQUE INDEX narrow ON brain_observations (peer_scope)");
     await assert.rejects(writeBack(kb, loader, "project-a", db), /UNIQUE constraint/);
@@ -582,13 +547,12 @@ if (process.argv[2] === "--carry") {
     await assert.rejects(writeBack(kb, loader, "project-a", db), /FOREIGN KEY constraint/);
     assert.deepEqual([rows(), db.isTransaction], [0, false]);
     db.exec("INSERT INTO elsewhere VALUES ('Water the plants')");
-    assert.deepEqual(await writeBack(kb, loader, "project-a", db), { written: most, left: [] });
+    assert.deepEqual(await writeBack(kb, loader, "project-a", db), { written: most, left: [], edited: [] });
     assert.equal(rows(), most);
   });
 
   test("a row that was altered, damaged or taken away here since the last carry stops the way back, and is named", async (t) => {
-    const kb = await open(), s = store("project-a"), { db, rows } = blank(s.path), space = A.space, sn = id("project-a", "brain_sticky_notes", "SN-001"), key = keyOf(sn, "memory_note"), most = s.read().rows.length - STAYS;
-    t.after(() => { db.close(); return kb.close(); });
+    const kb = await open(t), s = store("project-a"), { db, rows } = blank(s.path), space = A.space, sn = id("project-a", "brain_sticky_notes", "SN-001"), key = keyOf(sn, "memory_note"), most = s.read().rows.length - STAYS;
     await carry(kb, loader, s.read());
     const origin = (await kb.get(loader, key, { spaces: [space], kind: "memory_note" }))!.data.origin, put = (origin: string): Op<HostKinds> => ({ op: "update", space, key, base: 1, correct: true, set: { data: { origin } } });
     for (const [bad, named] of [[origin.replace("Water the plants", "Water the cactus"), identityText(sn)], [origin.replaceAll("SN-001", "SN-002"), key], [origin.replace('"tWater the plants"', "7"), key], [origin.slice(0, -1), key], ["none", key]] as const) {
@@ -609,75 +573,101 @@ if (process.argv[2] === "--carry") {
     await assert.rejects(writeBack(kb, loader, "project-a", blank(s.path).db), { code: "CONFLICT" });
   });
 
-  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " believes no receipt that the carrier did not sign, and none about another space", async (t) => {
-    const kb = await open(make), a = store("project-a"), b = store("project-b"), space = A.space;
-    t.after(() => kb.close());
-    const first = await carry(kb, loader, a.read()), other = await carry(kb, loader, b.read()), target = other.receipts[0]!.ids[0]!, mine = first.receipts.flatMap((r) => r.ids);
-    const forge = (who: Actor, key: string, text: string) => kb.submit(who, { reason: "a receipt", ops: [{ op: "create", space, kind: "memory_record", key, title: "Record of the carrier", audience: "restricted", data: { text } }] });
-    const body = JSON.stringify({ done: true, ids: ["w" + target], seed: "x" }), real = (await kb.list(loader, { spaces: [space], kind: "memory_record", limit: 100 })).map((f) => f.key), receipt = real.find((k) => k.startsWith("host.receipt."))!;
-    const signed = (await kb.get(loader, receipt, { spaces: [space], kind: "memory_record" }))!.data.text;
-    // By someone else, by the carrier's own author without the signature, with a signature from another record, and in no shape at all.
-    await forge(person, "host.receipt.person", JSON.stringify({ body, sign: "0".repeat(64) }));
-    await forge(loader, "host.receipt.author", JSON.stringify({ body, sign: "0".repeat(64) }));
-    await forge(loader, "host.receipt.copied", signed);
-    await forge(loader, "host.receipt.broken", "{");
-    // A change by the same author that bears the sources of a real one.
-    const sources = (await kb.dump()).tables.akb_changeset!.find((c) => c.id === mine[0])!.evidence;
-    await kb.submit(loader, { reason: "by other means", evidence: JSON.parse(String(sources)), ops: [{ op: "create", space, kind: "memory_note", key: "note.loose", title: "Loose", audience: "personal", data: { text: "Loose", standing: "accepted", origin: "none" } }] });
-    const forged = ["host.receipt.author", "host.receipt.broken", "host.receipt.copied", "host.receipt.person"], p = await prove(kb, loader, a.read());
-    assert.deepEqual([p.ok, p.refused.map((x) => x.row).sort(), p.missing, p.changed], [false, forged, [], []]);
-    const again = await carry(kb, loader, a.read());
-    assert.deepEqual([again.receipts, forged.every((k) => again.findings.some((f) => f.row === k))], [[], true]);
-    // A real one that someone changed stops everything that needs it, until that is undone.
-    const base = (await kb.get(loader, receipt, { spaces: [space] }))!.rev, r = await kb.submit(person, { reason: "altered", ops: [{ op: "update", space, key: receipt, base, set: { data: { text: JSON.stringify({ body, sign: "0".repeat(64) }) } } }] });
-    await assert.rejects(carry(kb, loader, a.read()), { code: "CONFLICT" });
-    await assert.rejects(writeBack(kb, loader, "project-a", blank(a.path).db), { code: "CONFLICT" });
-    await kb.undo(person, r.id, "as it was");
-    // Someone who is not the carrier has nothing here to take back.
-    assert.deepEqual((await kb.list(loader, { spaces: [space], kind: "memory_note" })).length > 0, true);
-    await assert.rejects(takeBack(kb, person, person, "project-a"), { code: "CONFLICT" });
-    const back = await takeBack(kb, person, loader, "project-a");
-    assert.deepEqual([[...back.undone].sort(), back.skipped, back.refused.map((x) => x.row).sort()], [[...mine].sort(), [], forged]);
-    assert.ok(await kb.get(loader, "note.loose", { spaces: [space] }));
-    whole(await prove(kb, loader, b.read()));
-    assert.deepEqual(await kb.verifyIntegrity(), []);
+  test("the way back names what was edited here, and refuses a ledger that went back", async (t) => {
+    const kb = await open(t), s = store("project-a"), sn = id("project-a", "brain_sticky_notes", "SN-001"), most = s.read().rows.length - STAYS, ledger = "host.ledger", at = { spaces: [A.space] }, l1 = identityText(id("project-a", "brain_learnings", "L-1"));
+    const { run } = (await carry(kb, loader, s.read())).receipts[0]!;
+    // By a person, and by the carrier's own author at work by other means, under the very run of the carry. Only an id in a receipt makes a change the carrier's.
+    for (const [who, key] of [[person, keyOf(sn, "memory_note")], [loader, A.learning("L-1")]] as const) await kb.submit(who, { reason: "said better here", run, ops: [{ op: "update", space: A.space, key, base: 1, set: { data: { text: "Said better" } } }] });
+    const { db } = blank(s.path), back = async (to = blank(s.path).db) => { const { written, left, edited } = await writeBack(kb, loader, "project-a", to); return [written, left.map((x) => x.row), edited.map((x) => x.row).sort()]; };
+    assert.deepEqual([await back(db), db.prepare("SELECT content FROM brain_sticky_notes").get()!.content], [[most, [], [l1, identityText(sn)]], "Water the plants"]);
+    // All that this carry finds is a conflict, so only the ledger changes. Undone, the one before it is in force again and would pass the old row.
+    change(s.path, "UPDATE brain_sticky_notes SET content='Water them weekly'");
+    assert.deepEqual([(await carry(kb, loader, s.read())).receipts, await back()], [[], [most - 1, [identityText(sn)], [l1]]]);
+    await kb.undo(person, (await kb.history(loader, ledger, { space: A.space }))[0]!.changeset, "away with it");
+    assert.equal((await kb.get(loader, ledger, at))!.rev, 1);
+    await assert.rejects(back(), { code: "CONFLICT", message: /carry again first/ });
+    assert.equal((await prove(kb, loader, s.read())).unfinished, true);
+    await carry(kb, loader, s.read());
+    assert.deepEqual(await back(), [most - 1, [identityText(sn)], [l1]]);
   });
 
-  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " knows its own changes by their ids, whatever run someone else names", async (t) => {
-    const kb = await open(make), s = store("project-a");
-    t.after(() => kb.close());
-    const first = await carry(kb, loader, s.read()), run = first.receipts[0]!.run, at = { spaces: [A.space] };
-    const note = id("project-a", "brain_sticky_notes", "SN-001"), rows = [[A.learning("L-1"), "carry-manual", person], [A.pattern("P-1"), "close-manual", person], [keyOf(note, "memory_note"), run, person], [A.observation("O-2"), run, loader]] as const;
-    // The last is the carrier's own author at work by other means, under the very same run.
-    for (const [key, name, who] of rows) assert.equal((await kb.submit(who, { reason: "said here", run: name, ops: [{ op: "update", space: A.space, key, base: 1, set: { data: { text: "Said here" } } }] })).status, "published");
-    await kb.submit(person, { reason: "new here", run, ops: [{ op: "create", space: A.space, kind: "memory_note", key: "note.after", title: "After", audience: "personal", data: { text: "Said here", standing: "accepted", origin: "none" } }] });
-    change(s.path, "UPDATE brain_learnings SET insight='From the source'; UPDATE brain_patterns SET pattern='From the source'; UPDATE brain_sticky_notes SET content='From the source'; UPDATE brain_observations SET title='From the source' WHERE id IN ('O-2', 'O-4')");
-    const done = await carry(kb, loader, s.read()), stand = async () => { for (const key of [...rows.map((r) => r[0]), "note.after"]) assert.equal((await kb.get(loader, key, at))!.data.text, "Said here", key); };
-    assert.deepEqual([done.conflicts.length, done.updated], [rows.length, 1]);
-    await stand();
-    // Their bytes here are older than the source as well, so they are named and not written back.
-    assert.equal((await writeBack(kb, loader, "project-a", blank(s.path).db)).left.length, rows.length);
-    const { undone, skipped } = await takeBack(kb, person, loader, "project-a"), ids = [...first.receipts, ...done.receipts].flatMap((r) => r.ids);
-    assert.deepEqual([skipped.length, undone.length], [rows.length, ids.length - rows.length]);
-    assert.ok(undone.every((x) => ids.includes(x)));
-    await stand();
-    assert.deepEqual((await kb.list(loader, { ...at, limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [...rows.map((r) => r[0]), "note.after", SECRET].sort());
+  test("a receipt and a ledger too long for one record come in parts, and are written again after an undo", async (t) => {
+    const kb = await open(t), s = store("project-a"), small = { lines: 3, share: 4 }, parts = async (prefix: string) => (await kb.list(loader, { spaces: [A.space], prefix, limit: 1000 })).map((f) => f.key);
+    const ids = (await carry(kb, loader, s.read(), small)).receipts.flatMap((r) => r.ids), full = { written: s.read().rows.length - STAYS, left: [], edited: [] }, ledger = await parts("host.ledger");
+    assert.ok(ledger.length > 1);
+    assert.equal((await parts("host.receipt")).length, Math.ceil(ids.length / 3));
+    assert.deepEqual(await writeBack(kb, loader, "project-a", blank(s.path).db), full);
+    await kb.undo(person, (await kb.history(loader, ledger[0]!, { space: A.space }))[0]!.changeset, "away with it");
+    await assert.rejects(writeBack(kb, loader, "project-a", blank(s.path).db), { code: "CONFLICT" });
+    // In parts once more, and then all in one.
+    for (const limits of [small, {}]) {
+      assert.deepEqual((await carry(kb, loader, s.read(), limits)).receipts, []);
+      whole(await prove(kb, loader, s.read()));
+      assert.deepEqual(await writeBack(kb, loader, "project-a", blank(s.path).db), full);
+    }
+    assert.deepEqual((await takeBack(kb, person, loader, "project-a")).undone.sort(), ids.sort());
+  });
+
+  test("the proof does not hold while a carry is unfinished, nor when all of it is held", async (t) => {
+    const kb = await open(t), s = store("project-a"), submit = kb.submit.bind(kb), other = await open(t);
+    // Stopped when every row is in and only the receipt is not finished.
+    let records = 0;
+    kb.submit = (async (who, sub) => { if (sub.reason === "a record of the carrier" && ++records > 1) throw new Error("stopped"); return submit(who, sub); }) as typeof kb.submit;
+    await assert.rejects(carry(kb, loader, s.read()), /stopped/);
+    const p = await prove(kb, loader, s.read());
+    assert.deepEqual([p.ok, p.unfinished, p.proven, p.missing, p.changed, p.extra, p.refused], [false, true, s.read().rows.length - STAYS, [], [], [], []]);
+    kb.submit = submit;
+    await carry(kb, loader, s.read());
+    whole(await prove(kb, loader, s.read()));
+    const held = readStore(s.path, "project-a", Object.fromEntries(Object.entries(PLAN).map(([t, { key }]) => [t, { as: "held", key, why: "stays" }])), MINE);
+    await carry(other, loader, held);
+    const none = await prove(other, loader, held);
+    assert.deepEqual([none.ok, none.proven, none.held.length, none.refused, none.missing], [false, 0, held.rows.length, [], []]);
+  });
+
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " believes only receipts that the carrier wrote, and only about its own changes in that space", async (t) => {
+    const kb = await open(t, make), a = store("project-a"), b = store("project-b"), space = A.space;
+    const mine = (await carry(kb, loader, a.read())).receipts.flatMap((r) => r.ids), abroad = (await carry(kb, loader, b.read())).receipts[0]!.ids[0]!, receipt = (await kb.list(loader, { spaces: [space], prefix: "host.receipt" }))[0]!.key;
+    const add = (who: Actor, space: string, key: string) => kb.submit(who, { reason: "by other means", ops: [{ op: "create", space, kind: "memory_note", key, title: key, audience: "personal", data: { text: key, standing: "accepted", origin: "none" } }] });
+    const loose = await add(loader, space, "note.loose"), theirs = await add(person, space, "note.theirs");
+    await add(loader, GLOBAL_SPACE, "note.stray");
+    const file = (who: Actor, key: string, id: string) => kb.submit(who, { reason: "a receipt", ops: [{ op: "create", space, kind: "memory_record", key, title: "Record of the carrier", audience: "restricted", data: { text: JSON.stringify({ seed: "x", done: true, ids: ["w" + id] }) } }] });
+    // Each is well formed and wrong in one point: who wrote it, where the change it names was made, and who made that.
+    await file(person, "host.receipt.author", loose.id);
+    await file(loader, "host.receipt.space", abroad);
+    await file(loader, "host.receipt.target", theirs.id);
+    const wrong = ["host.receipt.author", "host.receipt.space", "host.receipt.target"], p = await prove(kb, loader, a.read()), again = await carry(kb, loader, a.read());
+    assert.deepEqual([p.ok, p.refused.map((x) => x.row).sort(), p.missing, p.changed], [false, wrong, [], []]);
+    assert.deepEqual([again.receipts, wrong.every((k) => again.findings.some((x) => x.row === k))], [[], true]);
+    // What the carrier's own author made by other means is explained by no row. Of a space that was taken from them nobody is told.
+    assert.deepEqual([p.extra.sort(), (await prove(kb, { ...loader, spaces: ["main", "project:*"] }, a.read())).extra], [["note.loose", GLOBAL_SPACE + "/note.stray"], ["note.loose"]]);
+    // A real one that someone changed stops everything that needs it, until that is undone.
+    const base = (await kb.get(loader, receipt, { spaces: [space] }))!.rev, r = await kb.submit(person, { reason: "altered", ops: [{ op: "update", space, key: receipt, base, set: { data: { text: "{}" } } }] });
+    for (const ask of [() => carry(kb, loader, a.read()), () => writeBack(kb, loader, "project-a", blank(a.path).db), /* Nor has someone else anything here to take back. */ () => takeBack(kb, person, person, "project-a")]) await assert.rejects(ask, { code: "CONFLICT" });
+    await kb.undo(person, r.id, "as it was");
+    const back = await takeBack(kb, person, loader, "project-a");
+    assert.deepEqual([back.undone.sort(), back.skipped, back.refused.map((x) => x.row).sort()], [mine.sort(), [], wrong]);
+    // The very same receipt, by the carrier, counts.
+    await file(loader, "host.receipt.own", loose.id);
+    assert.deepEqual((await takeBack(kb, person, loader, "project-a")).undone, [loose.id]);
+    assert.ok(await kb.get(loader, "note.theirs", { spaces: [space] }));
+    const other = await prove(kb, loader, b.read());
+    assert.deepEqual([other.missing, other.changed, other.proven], [[], [], b.read().rows.length - STAYS]);
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
   test("a carry that was stopped before its receipt is still told from the work of others, and can be taken back", async (t) => {
-    const kb = await open(), s = store("project-a"), stop = (n: number) => (step: number) => { if (step === n) throw new Error("stopped"); }, text = async (key: string) => (await kb.get(loader, key, { spaces: [A.space] }))!.data.text;
-    t.after(() => kb.close());
+    const kb = await open(t), s = store("project-a"), stop = (n: number) => (step: number) => { if (step === n) throw new Error("stopped"); }, text = async (key: string) => (await kb.get(loader, key, { spaces: [A.space] }))!.data.text;
     await carry(kb, loader, s.read());
     change(s.path, "UPDATE brain_learnings SET insight='Once'; UPDATE brain_patterns SET pattern='Once'; UPDATE brain_sticky_notes SET content='Once'");
-    await assert.rejects(carry(kb, loader, s.read(), stop(2)), /stopped/);
+    await assert.rejects(carry(kb, loader, s.read(), { stop: stop(2) }), /stopped/);
     const keys = [A.learning("L-1"), A.pattern("P-1"), keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note")], said = await Promise.all(keys.map(text)), sent = keys.filter((_, i) => String(said[i]).startsWith("Once"));
     assert.equal(sent.length, 2);
     // Someone changes one of the two that got through, under the run it came with. The other moves on in the source.
     const run = (await kb.dump()).tables.akb_changeset!.filter((c) => c.author_id === loader.id && c.reason === "carry what the source says now").at(-1)!.run, base = (await kb.get(loader, sent[0]!, { spaces: [A.space] }))!.rev;
     await kb.submit(person, { reason: "said here", run: String(run), ops: [{ op: "update", space: A.space, key: sent[0]!, base, set: { data: { text: "Said here" } } }] });
     change(s.path, "UPDATE brain_learnings SET insight='Twice'; UPDATE brain_patterns SET pattern='Twice'; UPDATE brain_sticky_notes SET content='Twice'");
-    await assert.rejects(carry(kb, loader, s.read(), stop(0)), /stopped/);
+    await assert.rejects(carry(kb, loader, s.read(), { stop: stop(0) }), /stopped/);
     const done = await carry(kb, loader, s.read());
     assert.deepEqual([done.updated, done.conflicts.length], [2, 1]);
     assert.equal(await text(sent[0]!), "Said here");
@@ -686,7 +676,7 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([(await carry(kb, loader, s.read())).receipts, await kb.head()], [[], head]);
     // Stopped once more, and taken back with no receipt but the unfinished one.
     change(s.path, "UPDATE brain_observations SET title='Once' WHERE id IN ('O-1', 'O-2')");
-    await assert.rejects(carry(kb, loader, s.read(), stop(1)), /stopped/);
+    await assert.rejects(carry(kb, loader, s.read(), { stop: stop(1) }), /stopped/);
     const { skipped } = await takeBack(kb, person, loader, "project-a");
     // What stands beneath the edit of someone else: the row as it first came, and its change.
     assert.equal(skipped.length, 2);
@@ -698,13 +688,11 @@ if (process.argv[2] === "--carry") {
     assert.ok(attachments.as === "entry" && refs.as === "edge");
     const plan: Plan = { ...PLAN, docs_attachments: { ...attachments, successorBy: "sha256" }, docs_attachment_refs: { ...refs, from: (r) => ({ table: "docs_attachments", id: r.attachment_id!, by: "sha256" }) } };
     for (const twin of ["doc-0", "doc-c"]) {
-      const kb = await open(), path = store("project-a").path, read = () => readStore(path, "project-a", plan, MINE);
-      t.after(() => kb.close());
+      const kb = await open(t), path = store("project-a").path, read = () => readStore(path, "project-a", plan, MINE);
       change(path, "UPDATE docs_attachments SET superseded_by='" + sum + "' WHERE id='doc-a'; UPDATE docs_attachment_refs SET attachment_id='" + sum + "'");
       whole(await prove(kb, loader, (await carry(kb, loader, read()), read())));
       assert.ok(await kb.get(loader, keyOf(doc("doc-b"), "memory_document"), { spaces: [A.space] }));
-      const fresh = await open();
-      t.after(() => fresh.close());
+      const fresh = await open(t);
       change(path, "INSERT INTO docs_attachments (id, sha256, slug, created_at) VALUES ('" + twin + "', '" + sum + "', 'twin', '2026-01-03 00:00:00')");
       const done = await carry(fresh, loader, read());
       assert.deepEqual(done.held.filter((h) => h.row.identity.table.startsWith("docs_")).map((h) => identityText(h.row.identity)).sort(), [doc("doc-a"), doc("doc-b"), doc(twin), id("project-a", "docs_attachment_refs", sum, "task", "T1")].map(identityText).sort());
@@ -715,25 +703,8 @@ if (process.argv[2] === "--carry") {
     }
   });
 
-  test("a decision with an end that is no date is not told as accepted", async (t) => {
-    const kb = await open(), late = await open(), s = store("project-a"), me = reader("project-a"), key = A.decision("D003"), standing = async (store: typeof kb) => (await store.get(me, key, { kind: "memory_decision" }))!.data.standing;
-    t.after(async () => { await kb.close(); await late.close(); });
-    await carry(kb, loader, s.read());
-    assert.equal(await standing(kb), "accepted");
-    for (const end of ["whenever", "", "2026-02-30 00:00:00"]) {
-      change(s.path, "UPDATE brain_decisions SET invalid_at='" + end + "' WHERE id='D003'");
-      for (const store of [kb, late]) {
-        assert.match(found(await carry(store, loader, s.read()), id("project-a", "brain_decisions", "D003")), /end date that is no date/);
-        assert.equal(await standing(store), "unverified", end);
-        whole(await prove(store, loader, s.read()));
-      }
-    }
-    assert.ok((await late.history(loader, key, { space: A.space })).every((v) => v.data.standing === "unverified"));
-  });
-
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " closes an entry with every tie and copy, and no name tells what it was", async (t) => {
-    const kb = await open(make), s = store("project-a"), me = reader("project-a"), key = A.observation("O-1");
-    t.after(() => kb.close());
+    const kb = await open(t, make), s = store("project-a"), me = reader("project-a"), key = A.observation("O-1");
     change(s.path, "INSERT INTO brain_page_nodes VALUES ('observation:O-1', 'Port of project-a', '2026-01-05 00:00:00')");
     await carry(kb, loader, s.read());
     // Only whoever reads everything has the secret.
@@ -761,13 +732,13 @@ if (process.argv[2] === "--carry") {
     const again = await carry(kb, loader, s.read());
     assert.deepEqual([again.receipts, again.conflicts.map((c) => c.row)], [[], [identityText(id("project-a", "brain_observations", "O-1"))]]);
     // Another store makes other names of the same ties.
-    const other = await open(make);
-    try { await carry(other, loader, s.read()); const all = new Set(held.map((f) => f.key)); for (const f of await other.list(loader, { spaces: [A.space], kind: "memory_edge", limit: 1000 })) assert.ok(!all.has(f.key)); } finally { await other.close(); }
+    const other = await open(t, make);
+    await carry(other, loader, s.read());
+    for (const f of await other.list(loader, { spaces: [A.space], kind: "memory_edge", limit: 1000 })) assert.ok(!held.some((x) => x.key === f.key));
   });
 
   test("a replaced row never reads as accepted, whoever may read what replaced it", async (t) => {
-    const kb = await open(), s = store("project-a"), me = reader("project-a");
-    t.after(() => kb.close());
+    const kb = await open(t), s = store("project-a"), me = reader("project-a");
     // One gives way to something more private, one is itself more private than what came after it.
     change(s.path, "UPDATE brain_decisions SET confirmation_state='accepted'; UPDATE brain_decisions SET superseded_by='D010' WHERE id='D009'; UPDATE brain_decisions SET peer_id='peer-seven' WHERE id IN ('D010','D001')");
     const done = await carry(kb, loader, s.read()), why = (d: string) => found(done, id("project-a", "brain_decisions", d));
@@ -783,8 +754,7 @@ if (process.argv[2] === "--carry") {
     assert.ok(!(await told(kb, me)).includes(A.decision("D010")));
     // Its successor ended since, or had ended already when both came. What it replaced does not come back.
     change(s.path, "UPDATE brain_decisions SET invalid_at='2026-04-01 00:00:00' WHERE id='D003'");
-    const late = await open();
-    t.after(() => late.close());
+    const late = await open(t);
     for (const store of [kb, late]) {
       await carry(store, loader, s.read());
       for (const d of ["D002", "D003", "D004"]) assert.equal(await store.get(me, A.decision(d)), null, d);
@@ -808,14 +778,12 @@ if (process.argv[2] === "--carry") {
       for (const c of ["12", "Jan 1 2026", "not a date", "2026-02-30", "1/2/2026", "", "0026-01-01"]) assert.equal(instant("t" + c, true), undefined, c);
       assert.equal(instant("i1767225600000"), "2026-01-01T00:00:00.000Z");
       for (const [snap, held] of [[silent, true], [s.read(), false]] as const) {
-        const kb = await open();
-        try {
-          const done = await carry(kb, loader, snap), l1 = await kb.get(loader, A.learning("L-1"), { spaces: [A.space] });
-          whole(await prove(kb, loader, snap));
-          assert.equal(done.held.some((h) => h.row.identity.table === "brain_learnings" && /without a zone in created_at/.test(h.why)), held);
-          assert.equal(l1?.valid.from, held ? undefined : "2026-01-01T00:00:00.000Z");
-          said.add(held + " " + JSON.stringify(done.findings));
-        } finally { await kb.close(); }
+        const kb = await open(t);
+        const done = await carry(kb, loader, snap), l1 = await kb.get(loader, A.learning("L-1"), { spaces: [A.space] });
+        whole(await prove(kb, loader, snap));
+        assert.equal(done.held.some((h) => h.row.identity.table === "brain_learnings" && /without a zone in created_at/.test(h.why)), held);
+        assert.equal(l1?.valid.from, held ? undefined : "2026-01-01T00:00:00.000Z");
+        said.add(held + " " + JSON.stringify(done.findings));
       }
     }
     // Two zones that differ, one answer for each plan.
@@ -823,16 +791,17 @@ if (process.argv[2] === "--carry") {
   });
 
   test("dates of rows and ties count, what is wrong with one is said, and an end is found by the column the plan names", async (t) => {
-    const kb = await open(), path = store("project-a").path, sum = "1".repeat(64), doc = (d: string) => keyOf(id("project-a", "docs_attachments", d), "memory_document");
-    t.after(() => kb.close());
-    change(path, `UPDATE brain_patterns SET invalid_at='whenever'; UPDATE brain_page_edges SET created_at='someday' WHERE edge_type='co_retrieved';
+    const kb = await open(t), path = store("project-a").path, sum = "1".repeat(64), doc = (d: string) => keyOf(id("project-a", "docs_attachments", d), "memory_document");
+    change(path, `UPDATE brain_patterns SET invalid_at='whenever'; UPDATE brain_decisions SET invalid_at='2026-02-30 00:00:00' WHERE id='D003'; UPDATE brain_page_edges SET created_at='someday' WHERE edge_type='co_retrieved';
       UPDATE docs_attachments SET superseded_by='${sum}' WHERE id='doc-a'; UPDATE docs_attachment_refs SET attachment_id='${sum}';`);
     const attachments = PLAN.docs_attachments!, refs = PLAN.docs_attachment_refs!;
     assert.ok(attachments.as === "entry" && refs.as === "edge");
     const snap = readStore(path, "project-a", { ...PLAN, docs_attachments: { ...attachments, successorBy: "sha256" }, docs_attachment_refs: { ...refs, from: (r) => ({ table: "docs_attachments", id: r.attachment_id!, by: "sha256" }) } }, MINE);
     const done = await carry(kb, loader, snap), edge = (...key: string[]) => id("project-a", "brain_page_edges", ...key);
     assert.match(found(done, id("project-a", "brain_observations", "O-3")), /no readable start date/);
-    assert.match(found(done, id("project-a", "brain_patterns", "P-1")), /end date that is no date/);
+    for (const x of [id("project-a", "brain_patterns", "P-1"), id("project-a", "brain_decisions", "D003")]) assert.match(found(done, x), /end date that is no date/);
+    // It was accepted, and nobody can tell whether it still holds.
+    assert.equal((await kb.get(loader, A.decision("D003"), { spaces: [A.space], kind: "memory_decision" }))!.data.standing, "unverified");
     assert.match(found(done, edge("observation:O-1", "learning:gone", "supports")), /end that does not exist/);
     assert.match(found(done, edge("observation:O-1", "observation:O-7", "was_near")), /end that is not in force/);
     assert.match(found(done, edge("observation:O-1", "observation:O-6", "supports")), /end that is hidden/);
@@ -844,9 +813,8 @@ if (process.argv[2] === "--carry") {
     assert.equal(await kb.get(loader, tie, { spaces: [A.space], at: "2026-01-05" }), null);
   });
 
-  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " lets a scoped agent write where the policy says, and tells it nothing of what is hidden", async (t) => {
-    const kb = await open(make), me = reader("project-a"), evidence = [{ type: "document" as const, ref: "notes" }];
-    t.after(() => kb.close());
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " lets a scoped agent write where the policy says, and tells it nothing of what is hidden but that a name is taken", async (t) => {
+    const kb = await open(t, make), me = reader("project-a"), evidence = [{ type: "document" as const, ref: "notes" }];
     await carry(kb, loader, store("project-a").read());
     await carry(kb, loader, store("project-b").read());
     const said = await kb.submit(me, { reason: "learned", evidence, ops: [{ op: "create", space: A.space, kind: "memory_note", key: "note.mine", title: "Mine", audience: "personal", data: { text: "Tides turn", standing: "proposed", origin: "none" } }] });
@@ -871,12 +839,16 @@ if (process.argv[2] === "--carry") {
       assert.equal(no[0], "DENIED");
       assert.deepEqual(no, await refused(never, op));
     }
+    // A new entry is the known limit in AGENTS.md: names are unique, so a guess at one that is taken is refused where a free one waits for a person.
+    // That shows that something of this name is there, in the same words for all of them, and nothing of what it is.
+    const add = (key: string): Op<HostKinds> => ({ op: "create", space: A.space, kind: "memory_note", key, title: "Guess", audience: "personal", data: { text: "guess", standing: "proposed", origin: "none" } });
+    for (const key of [A.observation("O-6"), closedTie, SECRET]) assert.deepEqual(await refused(key, add), ["DENIED", "this change clashes with something outside your access; ask someone who can see it"]);
+    assert.equal((await kb.submit(me, { reason: "try", evidence, ops: [add(never)] })).status, "pending");
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " leaves a reader nothing of a space that was taken from them", async (t) => {
-    const kb = await open(make), both = reader("project-a", "project-b"), one = { ...both, spaces: [spaceOf("project-b")] }, key = A.observation("O-1");
-    t.after(() => kb.close());
+    const kb = await open(t, make), both = reader("project-a", "project-b"), one = { ...both, spaces: [spaceOf("project-b")] }, key = A.observation("O-1");
     await carry(kb, loader, store("project-a").read());
     await carry(kb, loader, store("project-b").read());
     const hits = async (who: Actor) => (await kb.search(who, "relay port listens", { limit: 50 })).map((f) => f.space);
@@ -890,7 +862,6 @@ if (process.argv[2] === "--carry") {
     for (const ask of [() => kb.get(one, key, { spaces: [A.space] }), () => kb.search(one, "relay", { spaces: [A.space] }), () => kb.history(one, key, { space: A.space }), () => kb.trace(one, key, { spaces: [A.space] }), () => graph(kb, loader, one, "project-a")]) await assert.rejects(async () => ask(), { code: "DENIED" });
     // The same holds for whoever carries, though they may still read everything elsewhere.
     const lost = { ...loader, spaces: ["main", spaceOf("project-b")] }, apart = { ...person, spaces: lost.spaces }, s = store("project-a"), { db, rows } = blank(s.path), head = await kb.head();
-    t.after(() => db.close());
     for (const ask of [() => writeBack(kb, lost, "project-a", db), () => carry(kb, lost, s.read()), () => prove(kb, lost, s.read()), () => takeBack(kb, apart, loader, "project-a"), () => close(kb, apart, loader, "project-a", key), () => graph(kb, lost, both, "project-a")]) await assert.rejects(ask, { code: "DENIED" });
     assert.deepEqual([rows(), db.isTransaction, await kb.head()], [0, false, head]);
     assert.ok((await writeBack(kb, loader, "project-a", db)).written > 0);

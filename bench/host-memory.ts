@@ -29,7 +29,7 @@ db.exec("COMMIT");
 
 const ms: Record<string, number> = {}, time = async <T,>(name: string, f: () => T | Promise<T>): Promise<T> => { const t = performance.now(), out = await f(); ms[name] = Math.round((performance.now() - t) * 10) / 10; return out; };
 const read = () => readStore(from, "demo", PLAN, /^demo_/), size = (path: string) => [path, path + "-wal"].reduce((n, f) => n + (existsSync(f) ? statSync(f).size : 0), 0) / 1e6;
-const sound = (what: string, p: Awaited<ReturnType<typeof prove>>) => { if (!p.ok) throw new Error(what + ": the proof failed: " + JSON.stringify([p.missing.slice(0, 3), p.changed.slice(0, 3), p.extra.slice(0, 3), p.refused.slice(0, 3), p.unplanned])); return p; };
+const sound = (what: string, p: Awaited<ReturnType<typeof prove>>) => { if (!p.ok) throw new Error(what + ": the proof failed: " + JSON.stringify([p.missing.slice(0, 3), p.changed.slice(0, 3), p.extra.slice(0, 3), p.refused.slice(0, 3), p.unplanned, p.unfinished, p.proven])); return p; };
 const kb = await Akb.open<HostKinds>(sqlite(to), { schema: HOST_SCHEMA });
 try {
   const snap = await time("read_ms", read), first = await time("first_carry_ms", () => carry(kb, loader, snap));
@@ -40,17 +40,17 @@ try {
   db.exec("UPDATE demo_notes SET body=body||' again', score=score+1 WHERE rowid%100=1 AND length(body)<500000");
   const next = read(), changed = await time("changed_rows_carry_ms", () => carry(kb, loader, next));
   if (!changed.updated) throw new Error("no changed row was carried");
-  const last = sound("changed carry", await prove(kb, loader, next)), carried = Object.values(last.tables).reduce((n, t) => n + t.proven, 0), ids = [...first.receipts, ...changed.receipts].flatMap((r) => r.ids);
+  const last = sound("changed carry", await prove(kb, loader, next)), carried = last.proven, ids = [...first.receipts, ...changed.receipts].flatMap((r) => r.ids);
   const out = new DatabaseSync(back);
   out.exec(tables);
   const written = await time("write_back_ms", () => writeBack(kb, loader, "demo", out));
   const there = Object.keys(last.tables).reduce((n, t) => n + Number(out.prepare("SELECT count(*) AS n FROM " + t).get()?.n ?? 0), 0);
   out.close();
-  if (written.left.length || written.written !== carried || there !== carried) throw new Error("carried " + carried + " rows, wrote back " + written.written + ", found " + there + ", left out " + written.left.length);
+  if (written.left.length || written.edited.length || written.written !== carried || there !== carried) throw new Error("carried " + carried + " rows, wrote back " + written.written + ", found " + there + ", left out " + written.left.length);
   const undone = await time("undo_ms", () => takeBack(kb, person, loader, "demo"));
   if (undone.skipped.length || undone.refused.length || undone.undone.length !== ids.length) throw new Error("made " + ids.length + " changes and undid " + undone.undone.length);
   const rest = await prove(kb, loader, next);
-  if (rest.missing.length !== carried) throw new Error("undone, and " + (carried - rest.missing.length) + " rows still stand");
+  if (rest.proven || !rest.missing.length) throw new Error("undone, and " + rest.proven + " rows still stand");
   const why = new Map<string, number>();
   for (const h of first.held) { const k = h.row.identity.table + ": " + h.why; why.set(k, (why.get(k) ?? 0) + 1); }
   console.table(Object.entries(proof.tables).map(([table, t]) => ({ table, source: t.source, carried: t.proven, held: t.held })));
