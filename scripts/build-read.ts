@@ -1,4 +1,4 @@
-// Keep tsc's declarations and bundle each standalone reader.
+// Keep tsc's declarations and bundle each standalone file.
 import { build } from "esbuild-wasm";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
@@ -13,7 +13,7 @@ async function standalone(name: string) {
     target: "node22.18", minify: true, legalComments: "eof", metafile: true, write: false,
   });
   const output = Object.values(metafile.outputs)[0]!;
-  for (const dep of output.imports) if (!isBuiltin(dep.path)) throw new Error("Reader needs " + dep.path);
+  for (const dep of output.imports) if (!isBuiltin(dep.path)) throw new Error(name + " needs " + dep.path);
 
   // Include the license of every bundled package, even when its source has no notices.
   const packages = new Set(["."]);
@@ -32,3 +32,4 @@ async function standalone(name: string) {
 }
 export const readerBundle = await standalone("read");
 export const referenceBundle = await standalone("reference");
+export const builderBundle = await standalone("build-reference");

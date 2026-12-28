@@ -1,3 +1,10 @@
+# From 0.11 to the next release
+
+Nothing in an existing program has to change. The database format and reference format stay the same.
+
+- `@cleocode/akb-core/build-reference` is a new, self-contained entry with `buildReference` and `writeReference`. The main package still exports both, with identical output. Catch its errors by `code`: its `AkbError` is not the main package's class.
+- Using this subpath **does not stop a package manager from installing the package's dependencies**. If they conflict with yours, vendor `dist/build-reference.js` from the packed release instead of adding the dependency. Pin its SHA-256, keep the licence notices at the end of the file, and name it `.mjs` or place it under a `package.json` with `"type": "module"`.
+
 # From 0.10 to 0.11
 
 Pin `npm install --save-exact @cleocode/akb-core@0.11.0`. AKB keeps database format 2. The optional reference file has its own format 1. It needs no SQLite connection or migration. Build and read with the same pinned package. See the [Git and standalone examples](../README.md#ship-approved-text-from-git).
