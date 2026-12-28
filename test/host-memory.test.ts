@@ -783,14 +783,31 @@ if (process.argv[2] === "--carry") {
     // What stands beneath the edit of someone else: the row as it first came, and its change.
     assert.equal(skipped.length, 2);
     assert.deepEqual((await kb.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [sent[0]!, SECRET].sort());
-    // The carrier's own author at work under both runs of a carry that was stopped, with keys the carrier never sends under.
+    // The carrier's own author at work under both runs of a carry that was stopped, with keys that only look like those of the carry. One would be the next row of the batch.
     const fresh = await open(t);
     await assert.rejects(carry(fresh, loader, store("project-a").read(), { stop: stop(2) }), /stopped/);
     const runs = [...new Set((await fresh.dump()).tables.akb_changeset!.flatMap((c) => c.run ? [String(c.run)] : []))].sort();
     assert.deepEqual(runs.map((r) => r.split("-")[0]), ["carry", "migration"]);
-    for (const [i, key] of ["note.after", "note.beside"].entries()) await fresh.submit(loader, { reason: "by other means", run: runs[i]!, idempotency_key: "other-" + i, ops: [{ op: "create", space: A.space, kind: "memory_note", key, title: key, audience: "personal", data: { text: key, standing: "accepted", origin: "none" } }] });
-    assert.deepEqual((await takeBack(fresh, person, loader, "project-a")).skipped, []);
-    assert.deepEqual((await fresh.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [SECRET, "note.after", "note.beside"].sort());
+    const size = (await fresh.dump()).tables.akb_changeset!.filter((c) => c.run === runs[1]).length, alike: [run: string, key: string][] = [[runs[0]!, "w-manual"], [runs[0]!, "c-manual"], [runs[0]!, "w-" + "0".repeat(64) + "-" + "0".repeat(64)], [runs[1]!, runs[1] + "-manual"], [runs[1]!, runs[1] + "-" + size], [runs[1]!, "other"]], notes = alike.map((_, i) => "note.beside." + "abcdef"[i]), ids: string[] = [];
+    for (const [i, [run, idempotency_key]] of alike.entries()) ids.push((await fresh.submit(loader, { reason: "by other means", run, idempotency_key, ops: [{ op: "create", space: A.space, kind: "memory_note", key: notes[i]!, title: notes[i]!, audience: "personal", data: { text: notes[i]!, standing: "accepted", origin: "none" } }] })).id);
+    const back = await takeBack(fresh, person, loader, "project-a");
+    assert.deepEqual([back.skipped, back.refused.map((x) => x.what.split(": ").at(-1)).sort(), back.undone.filter((x) => ids.includes(x))], [[], ids.sort(), []]);
+    assert.deepEqual((await fresh.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [SECRET, ...notes].sort());
+  });
+
+  test("a carry stopped at any point can be taken back whole, also between two batches", async (t) => {
+    let n = 0;
+    for (let stopped = true; stopped; n++) {
+      const kb = await open(t), s = store("project-a");
+      await carry(kb, loader, s.read());
+      // One closing, two batches of new rows, and two changed rows.
+      change(s.path, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<=" + BATCH + ") INSERT INTO brain_learnings (id, insight, created_at) SELECT 'N-'||i, 'New '||i, '2026-05-01 00:00:00' FROM n; UPDATE brain_learnings SET insight='Moved' WHERE id='L-1'; UPDATE brain_observations SET peer_id='peer-seven' WHERE id='O-2'");
+      stopped = await carry(kb, loader, s.read(), { stop: (step) => { if (step === n) throw new Error("stopped"); } }).then(() => false, (e: Error) => { assert.equal(e.message, "stopped"); return true; });
+      const { skipped, refused } = await takeBack(kb, person, loader, "project-a");
+      assert.deepEqual([skipped, refused, (await kb.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key)], [[], [], [SECRET]], "stopped at " + n);
+    }
+    // Five stops, and the one that went through.
+    assert.equal(n, 6);
   });
 
   test("two rows that share what they are named by are held with what names them, in whatever order they stand", async (t) => {
