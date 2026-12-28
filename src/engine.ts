@@ -2276,7 +2276,7 @@ export class Akb<K extends object = CoreKinds> {
             return { r, data };
           });
           if (page.length < PART.proof) break;
-          const end = page[page.length - 1]!;
+          const end = must(page.at(-1), "the last revision on a full page");
           if (key[0] === end.entry_id && key[1] === end.rev) { broken.push(`revision ${end.id}`); break; }
           key = [end.entry_id, end.rev];
         }
