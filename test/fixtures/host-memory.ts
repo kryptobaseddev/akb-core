@@ -557,7 +557,7 @@ export async function prove(kb: Host, actor: Actor, snap: Snapshot): Promise<Pro
   const serving = (w: Want): string[] => w.kind !== "memory_edge" || w.from > is.now ? [] : LEVELS.flatMap((audience) => {
     const t = given.get(audience)!.get(w.key), may = !stricter(w.told, audience), end = (held: unknown, outside: unknown): Name => Array.isArray(held) ? { key: String(held[0]) } : { outside: String(outside) };
     if (!t || !may) return t ? ["served to " + audience] : may ? ["not served to " + audience] : [];
-    return canonical([t.edge, t.live, t.from, t.to]) === canonical([w.data.edge, w.data.live, end(w.data.from, w.data.from_outside), end(w.data.to, w.data.to_outside)]) ? [] : ["served differently to " + audience];
+    return canonical([t.edge, t.live, t.from, t.to]) === canonical([String(w.data.edge), w.data.live === true, end(w.data.from, w.data.from_outside), end(w.data.to, w.data.to_outside)]) ? [] : ["served differently to " + audience];
   });
   for (const w of wants.values()) {
     const s = is.all.get(w.key);
