@@ -19,18 +19,25 @@ import { hash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { buildReference, writeReference } from "@cleocode/akb-core";
+import { AkbError, buildReference, writeReference } from "@cleocode/akb-core";
+import * as builder from "@cleocode/akb-core/build-reference";
 import { buildGitDocs, buildGitReference, checkGitIndex, gitSource, openGitDocs } from "@cleocode/akb-core/git";
 for (const fn of [buildGitReference, checkGitIndex, gitSource]) assert.equal(typeof fn, "function");
 const text = "Verify staging.\\r\\n";
 let source = hash("sha256", text);
 const file = buildReference([{ id: "publish", text }], source);
-const bytes = readFileSync(await writeReference(".", file));
+assert.deepEqual(builder.buildReference([{ id: "publish", text }], source), file);
+// The bundled builder has its own AkbError. The main package must keep one.
+assert.throws(() => buildReference([], source), AkbError);
+assert.throws(() => builder.buildReference([], source), { name: "AkbError", code: "INVALID" });
+const bytes = readFileSync(await builder.writeReference(".", file));
+assert.deepEqual(readFileSync(await writeReference(".", file)), bytes);
 const require = createRequire(import.meta.url);
 const readerPath = require.resolve("@cleocode/akb-core/reference");
 const sync = require(readerPath).openReference(bytes, file.digest, () => source);
 assert.equal(sync.get("publish").text, text);
-const { openReference } = await import("@cleocode/akb-core/reference");
+const readerModule = await import("@cleocode/akb-core/reference"), { openReference } = readerModule;
+assert.deepEqual(Object.keys(readerModule), ["openReference"]);
 const reader = openReference(bytes, file.digest, () => source);
 assert.deepEqual(sync.get("publish"), reader.get("publish"));
 assert.deepEqual(reader.ids, ["publish"]);
@@ -70,5 +77,5 @@ try {
   console.log(`one install (${(install / 1000).toFixed(1)} s), ${app.trim().split("\n").length} lines, no configuration, no service: first checked answer after ${Math.round(performance.now() - t)} ms`);
   writeFileSync(join(dir, "reference.mjs"), reference);
   run(process.execPath, ["--no-warnings", "reference.mjs"]);
-  console.log("Installed Git exports, synchronous and ESM reference reads and stale rejection passed.");
+  console.log("Installed Git exports, standalone builder, synchronous and ESM reference reads and stale rejection passed.");
 } finally { rmSync(dir, { recursive: true, force: true }); }
