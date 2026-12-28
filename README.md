@@ -48,6 +48,7 @@ console.log(text);
 
 | Way in | How |
 | --- | --- |
+| [Standalone SQLite engine](#run-the-sqlite-engine-from-one-file) | Copy one JavaScript file to read and write a store without installing runtime dependencies |
 | [Library](#what-one-caller-can-do) | `kb.as(actor)`: `ask`, `read`, `write`, `changes`, `todo`, `kinds` |
 | [Any model API](#give-the-tools-to-an-agent) | `akbTools(kb, actor)`: four tools with name, description, JSON schema and `execute` |
 | [MCP](#give-the-tools-to-an-agent) | `npx akb init --mcp --agents` writes `.mcp.json` and a note in `AGENTS.md`. In a server: `akbMcpServer`, `akbHttp` |
@@ -69,21 +70,34 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ## What was measured
 
-### Read-only references in 0.12.0
+### SQLite engine in 0.13.0
+
+The [Linux CI run at `c8f5672`](https://github.com/kryptobaseddev/akb-core/actions/runs/52231805364/job/161521123985) compared the standalone file with the package root on Node 24.24.0. With 20,000 active SQLite entries and a warm filesystem cache, each operation ran in three fresh processes.
+
+| Entry point | Deployment size | Median import | Median time to first `get` |
+| --- | ---: | ---: | ---: |
+| `dist/engine-file.js` | 1.17 MiB | 53.966 ms | 86.690 ms |
+| `dist/index.js` | 22.37 MiB | 101.372 ms | 135.864 ms |
+
+Size compares one file with the whole installed `node_modules` tree. The first answer includes Node startup, import and opening the store. These samples describe startup on one runner. They say nothing about sustained read or write throughput.
+
+After `npm run build`, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. The installed size comes from `npm pack && npm run try`.
+
+### Read-only references in 0.13.0
 
 A fresh verified lookup took longer than reading the source directly. Repeated exact lookups were faster once the host had verified the source digest.
 
-The [Linux CI run at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812) used 10 fresh Node 24.24.0 processes per mode and 15 synthetic sections. All IDs and text matched direct extraction. Reversing the input order produced the same 67,356-byte artifact from 66,914 bytes of source. Verified lookup includes reading and hashing the source and checking the artifact.
+The same CI job used 10 fresh Node 24.24.0 processes per mode and 15 synthetic sections. All IDs and text matched direct extraction. Reversing the input order produced the same 67,356-byte artifact from 66,914 bytes of source. Verified lookup includes reading and hashing the source and checking the artifact.
 
 | Mode | Median ms | p95 ms | Median peak MiB |
 | --- | ---: | ---: | ---: |
-| Bare Node | 15.8871 | 19.8691 | 40.7617 |
-| Read and scan text | 16.0176 | 18.6450 | 40.8828 |
-| Verified lookup | 22.7140 | 25.9157 | 46.5469 |
+| Bare Node | 17.4645 | 25.7972 | 40.8438 |
+| Read and scan text | 16.2200 | 27.2588 | 40.9063 |
+| Verified lookup | 21.7245 | 29.6957 | 46.6563 |
 
-In a running process, a text scan took 3.6574 µs, an exact `get` with a verified digest took 0.0273 µs, offline search took 7.7273 µs and an in-memory build via the package root took 139.6537 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
+In a running process, a text scan took 2.9044 µs, an exact `get` with a verified digest took 0.0264 µs, offline search took 5.9312 µs and an in-memory build via the package root took 108.7832 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
 
-After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [0.11.0 measurements](docs/UPGRADE.md#measuring-the-upgrade) for the older public template. The agent and database measurements below cover earlier releases.
+After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See [earlier measurements](docs/UPGRADE.md#reference-measurements-for-0120) for 0.12.0 and the 0.11.0 public template. The agent and database measurements below cover earlier releases.
 
 ### What it costs an agent
 
@@ -367,7 +381,7 @@ Questions and entries of every audience are sent to the service you name. If it 
 
 Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
 
-Pin the package with `npm install --save-exact @cleocode/akb-core@0.12.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.13.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
 
 ```js
 import { writeReference } from "@cleocode/akb-core";
@@ -478,6 +492,30 @@ function publishProcedure(path, pinnedDigest, approvedBytes) {
 ```
 
 A search miss never lifts a stop or approval requirement. See [upgrade and recovery](docs/UPGRADE.md) for CLEO and Nexus Cloud precautions.
+
+### Run the SQLite engine from one file
+
+Use `@cleocode/akb-core/engine-file` when your host needs to write SQLite and its dependencies conflict with AKB's. It exports `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError`, bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API.
+
+For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.13.0` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
+
+```js
+import { Akb, sqlite } from "./engine-file.mjs";
+
+// The host selects an existing store and authorizes the actor.
+export async function lookup(path, actor) {
+  const kb = await Akb.open(sqlite(path, { readOnly: true }));
+  try {
+    return await kb.get(actor, "returns.window");
+  } finally {
+    await kb.close();
+  }
+}
+```
+
+Keep an open store with the copy that opened it. Check errors by `code`. Use plain JSON Schema for custom kinds because the bundle omits `defineKind`. Strict TypeScript needs the [package declarations](docs/SPEC.md#the-engine-as-one-file). The install check compiled with host Zod 4.3.6 and a separate Zod 4.6.7 for AKB.
+
+To roll back, close the store and use the package root at 0.12.0. Rebuild saved private search indexes after a version change. See [upgrade and rollback](docs/UPGRADE.md#from-012-to-013).
 
 ### Short-lived SQLite readers
 

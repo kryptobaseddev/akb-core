@@ -1,8 +1,23 @@
-# From 0.12 to the next release
+# From 0.12 to 0.13
 
-Nothing in an existing program has to change. The database format stays the same.
+Existing programs can keep their imports. Pin `npm install --save-exact @cleocode/akb-core@0.13.0`. Database format 2 and reference format 1 need no migration.
 
-- `@cleocode/akb-core/engine-file` is new: `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError` as one file, for a host whose own dependencies conflict with ours. Vendor `dist/engine-file.js` like the reference builder: verify its SHA-256 against a trusted pin and keep the license notices. Stores move freely between it and the main package of the same release. It has no `defineKind`: see [how to describe kinds with your own Zod](SPEC.md#the-engine-as-one-file).
+## Deploy the SQLite engine
+
+The optional `@cleocode/akb-core/engine-file` entry exports `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError`. It bundles Zod and Ajv and loads only Node built-ins. The synthetic migration fixture is outside the shipped API.
+
+1. To isolate the runtime, copy `dist/engine-file.js` from the pinned tarball to `engine-file.mjs`. Keep its license notices intact. Verify the file's SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
+2. Import from `./engine-file.mjs`. The bundle omits `defineKind`. Keep the existing schema as plain data or [generate it once with your own Zod](SPEC.md#the-engine-as-one-file). Check the schema digest before changing implementations.
+3. For strict TypeScript, install `@cleocode/akb-core@0.13.0` as a development dependency and put `export * from "@cleocode/akb-core/engine-file"` in an adjacent `engine-file.d.mts`. The JavaScript file alone has no declarations. The install check compiled with the host's Zod 4.3.6 and AKB's separately installed Zod 4.6.7.
+4. Close the store before switching copies. Both can open the same store. Keep each open instance with the copy that opened it and check errors by `code`.
+
+To roll back, close the store, switch imports to the package root and pin `0.12.0`. Reopen with the same schema. On upgrade and rollback, rebuild saved private search indexes because the package version is part of their digest.
+
+## Measurements for 0.13.0
+
+[Linux CI at `c8f5672`](https://github.com/kryptobaseddev/akb-core/actions/runs/52231805364/job/161521123985) measured 1.17 MiB for the standalone file and 22.37 MiB for the full installed dependency tree. On Node 24.24.0 with 20,000 active SQLite entries, a warm filesystem cache and three fresh processes per operation, median import took 53.966 ms for the file and 101.372 ms for the package root. Median time from launch through the first `get` was 86.690 ms and 135.864 ms respectively. These samples measure startup only.
+
+On 15 synthetic reference sections in the same job, median time to first answer across 10 fresh processes per mode was 16.2200 ms for direct extraction and 21.7245 ms for verified lookup. See [the commands and workload limits](../README.md#sqlite-engine-in-0130).
 
 # From 0.11 to 0.12
 
@@ -16,7 +31,7 @@ To roll back, import the builder functions from `@cleocode/akb-core` and pin `0.
 
 ## Reference measurements for 0.12.0
 
-After a build, run `node --no-warnings bench/reference.ts 10`. In the [Linux CI run at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812), all 15 synthetic sections matched direct extraction, and reversing their order produced identical bytes. With 10 fresh Node 24.24.0 processes per mode, median startup through first answer was 16.0176 ms for a direct scan and 22.7140 ms for verified lookup including source hashing. In a running process, a scan took 3.6574 µs and exact lookup with a verified digest took 0.0273 µs, measured as medians of batch averages. See [the full measurements](../README.md#read-only-references-in-0120) for peak memory, p95 and workload limits. These timings exclude database operations.
+After a build, run `node --no-warnings bench/reference.ts 10`. In the [Linux CI run at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812), all 15 synthetic sections matched direct extraction, and reversing their order produced identical bytes. With 10 fresh Node 24.24.0 processes per mode, median startup through first answer was 16.0176 ms for a direct scan and 22.7140 ms for verified lookup including source hashing. In a running process, a scan took 3.6574 µs and exact lookup with a verified digest took 0.0273 µs, measured as medians of batch averages. See [the full measurements](https://github.com/kryptobaseddev/akb-core/blob/v0.12.0/README.md#read-only-references-in-0120) for peak memory, p95 and workload limits. These timings exclude database operations.
 
 # From 0.10 to 0.11
 
