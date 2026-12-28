@@ -119,7 +119,7 @@ Search ranks by words, which is exact, fast and explainable, and misses an entry
 | The entry | `phrasings`: how someone who has not seen the entry would ask | Whoever publishes the entry |
 
 - The question leads. Each other wording counts for 0.4 of it, and an entry that several of them find rises. That weight was chosen on public data sets that people wrote, not on our own.
-- Phrasings are searched like a headline. Prompt text leaves them out, so they cost no tokens. `learn` adds new ones to those of the version it edits, and starts again from what the entry says by then when someone else changes it at the same moment.
+- Phrasings are searched like a headline. Prompt text leaves them out, so they cost no tokens. `learn` adds new ones to those of the version it edits, and starts again from what the entry says by then when someone else changes or ends it at the same moment.
 - An embedding model remains optional. We measured six, from 1 MB to 1.1 GB. The two we tried beside other wordings on public data (MiniLM and BGE small) added 0.01 or less in ranking quality, so none ships.
 - With an embedder, the other wordings are compared by meaning too. If the embedder fails, search goes on by words and warns once.
 

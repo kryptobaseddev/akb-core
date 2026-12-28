@@ -62,7 +62,7 @@ export type Write = {
   temporary?: boolean;
 };
 /** A change set worked out here, whose kinds are known only as the schema has them. */
-type Sub = Omit<Submission, "ops"> & { ops: ContentOp[]; /** Its key holds letters that stand for signs a key cannot spell. */ spelled?: boolean; /** What the caller sent, for telling a repeat from another change under the same idempotency_key. */ sent?: string };
+type Sub = Omit<Submission, "ops"> & { ops: ContentOp[]; /** Its key holds letters that stand for signs a key cannot spell. */ spelled?: boolean; /** What the caller sent, for telling a repeat from another change under the same idempotency_key. */ sent?: string; /** For each change, the revision whose text it was made from. */ built?: (number | undefined)[] };
 type Named = Write & { key: string; space: string; rev: number | undefined };
 /** As much of a version as an edit is compared with, whether it is in force or past. */
 type Version = Pick<Entry, "citation" | "rev" | "kind" | "title" | "audience" | "tags" | "pinned" | "data" | "override" | "flagged">;
@@ -415,7 +415,7 @@ export class AkbAgent<K extends object> {
     const private_: Sub[] = [];
     for (const { what, space, tags } of notes) try { private_.push((await this.#noting(what, { space, tags, reason: opts.why })).sub); } catch (e) { if (!(e instanceof AkbError)) throw e; refused.push(e); }
     // Notes are change sets of their own: no reviewer of shared knowledge may read them, and erasing one must not touch the rest. They are still filed together or not at all.
-    const main: Sub[] = ops.length ? [{ ops, reason: opts.why ?? `Updated ${ops.map(nameIn).join(", ")}`, evidence, ...(opts.run ? { run: opts.run } : {}) }] : [];
+    const main: Sub[] = ops.length ? [{ ops, built: planned.map((p) => p.op.op === "update" ? p.was?.rev : undefined), reason: opts.why ?? `Updated ${ops.map(nameIn).join(", ")}`, evidence, ...(opts.run ? { run: opts.run } : {}) }] : [];
     if (refused.length) throw allOf([...refused, ...await this.#problems([...main, ...private_], without)]);
     const subs = [...main, ...private_].map((sub, i) => sends[i] ? { ...sub, idempotency_key: sends[i].key, sent: sends[i].sent } : sub), results = subs.length ? await this.#send(subs).catch((e: unknown) => this.#explain(e)) : [];
     if (results[0]?.repeated) return must(await this.#again(sends, given), "what it did then");
@@ -756,7 +756,7 @@ export class AkbAgent<K extends object> {
    * Policy, evidence and lookalike checks apply as they do to any change.
    */
   async learn(l: Learn): Promise<Learned> {
-    const base = ({ ops: [op] }: Sub) => op && "base" in op ? op.base : undefined;
+    const from = ({ ops: [op], built }: Sub) => canonical([op && "base" in op ? op.base : null, built?.[0] ?? null]);
     let next = await this.#learning(l), result: SubmitResult | undefined;
     for (let left = LEARN_TRIES; !result;) {
       if (next.wrong.length) throw allOf([...next.wrong, ...await this.kb._problems(this.#send([next.sub], []))]);
@@ -764,8 +764,8 @@ export class AkbAgent<K extends object> {
       catch (e) {
         if (!(e instanceof AkbError) || e.code !== "STALE_BASE" || !--left) throw e;
         // Someone changed it since it was read here, so this is worked out anew from what it says now. Where it was not, the refusal has another reason.
-        const was = base(next.sub); next = await this.#learning(l);
-        if (base(next.sub) === was) throw e;
+        const was = from(next.sub); next = await this.#learning(l);
+        if (from(next.sub) === was) throw e;
       }
     }
     const { sub, held, wrong: _, ...said } = next;
@@ -800,7 +800,7 @@ export class AkbAgent<K extends object> {
     // Ended or scheduled entries still own their key, so they are updated rather than created again.
     const past = await this.kb.history(this.actor, was?.key ?? l.key, { space });
     if (!was && past.length) edits ||= await this.kb._edited(this.actor, space, l.key);
-    // What is added goes to that version. Where the caller may not read it, the engine refuses the change, whatever it is made from.
+    // What is added goes to that version and to no other. Where the caller may not read it, this ends here, in the words of the engine.
     const found = edits ? past.find((r) => r.rev === edits?.on?.rev) : was, over = found && !edits || past.some((r) => r.live) ? [] : apartIn(this.#over(edits?.back ?? [], past), l, data, l.phrasings?.length ? ["phrasings"] : []);
     const ways = (held?: Json) => { if (l.phrasings?.length) data.phrasings = [...new Set([...textsIn(held?.phrasings), ...l.phrasings])]; };
     if (!was && !past.length) {
@@ -808,7 +808,8 @@ export class AkbAgent<K extends object> {
       const kind = l.kind ?? "fact";
       return { sub: sub({ op: "create", key: l.key, kind, title: l.title ?? titleOf(l.key), audience: l.audience, tags: l.tags, pinned: l.pinned, valid: l.valid, distinct_from: l.distinct_from, data }, `Learned ${nameOf(space, l.key)}`), wrong, key: l.key, previous: null, unchanged: false };
     }
-    const held: Version = over[0]?.v ?? found ?? must(was ?? past.find((r) => r.live), "a version"), key = was?.key ?? l.key;
+    const held: Version | undefined | null = over[0]?.v ?? found, key = was?.key ?? l.key;
+    if (!held) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
     if (l.kind && l.kind !== held.kind) throw new AkbError("EXISTS", `${nameOf(space, key)} is already a ${held.kind}; supersede it to change what kind of entry it is`, { existing: held.citation });
     ways(held.data);
     if (over.length > 1) wrong.push(new AkbError("CONFLICT", await this.#which({ space, key }, over)));
@@ -833,7 +834,7 @@ export class AkbAgent<K extends object> {
     // `display` is the old value in words, so it goes when the value does.
     if (held.data.display !== undefined && !("display" in data) && ["value", "unit"].some((f) => f in data && differs(f, data[f]))) data.display = null;
     const set = { ...(l.title !== undefined ? { title: l.title } : {}), ...(l.audience !== undefined ? { audience: l.audience } : {}), ...(l.tags ? { tags: l.tags } : {}), ...(l.pinned !== undefined ? { pinned: l.pinned } : {}), data };
-    return { sub: sub({ op: "update", key, base, valid: l.valid, override: l.valid ? undefined : was?.override, distinct_from: namesIn(l.distinct_from), set }, `Updated ${nameOf(space, key)}`), held, wrong, key, previous: { citation: held.citation, title: held.title, data: held.data }, unchanged: false };
+    return { sub: { ...sub({ op: "update", key, base, valid: l.valid, override: l.valid ? undefined : was?.override, distinct_from: namesIn(l.distinct_from), set }, `Updated ${nameOf(space, key)}`), built: [held.rev] }, held, wrong, key, previous: { citation: held.citation, title: held.title, data: held.data }, unchanged: false };
   }
 
   /**

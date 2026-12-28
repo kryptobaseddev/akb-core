@@ -22,6 +22,12 @@ const project = (more: object = {}): SchemaFile => ({ akb: "1.0", name: "shop", 
 const refusal = async (p: Promise<unknown>): Promise<AkbError> => { try { await p; } catch (e) { assert.ok(e instanceof AkbError, String((e as Error).stack)); return e; } throw new assert.AssertionError({ message: "expected a refusal" }); };
 const fails = async (code: string, p: Promise<unknown>) => { const e = await refusal(p); assert.equal(e.code, code, e.message); return e; };
 const value = async (kb: Akb<any>, who: Actor, key: string, opts = {}) => (await kb.get(who, key, opts))?.data.value;
+/** Does something else right before the first change set is sent. */
+const meanwhile = async <T>(kb: Akb<any>, first: () => Promise<unknown>, send: () => Promise<T>): Promise<T> => {
+  const own = kb._submitAll.bind(kb); let met = false;
+  Object.assign(kb, { _submitAll: async (...a: Parameters<typeof own>) => { if (!met) { met = true; await first(); } return own(...a); } });
+  try { return await send(); } finally { delete (kb as unknown as Record<string, unknown>)._submitAll; }
+};
 const later = "2099-06-01", end = "2099-07-01";
 /** What a version that did not check audiences wrote when it adopted a schema. */
 const adoptedThen = (driver: Driver, file: SchemaFile, ...more: string[]) => driver.write(async (db) => {
@@ -356,26 +362,52 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("a list is added to only in the version that is edited", async () => {
+    const kb = await open(), put = as(kb, olivia), says = (...phrasings: string[]) => ({ data: { value: 11, phrasings } }), said = async (key: string) => (await kb.history(olivia, key)).map((x) => x.data.phrasings), how = { source: "document:memo", why: "memo" };
+    // One the caller may not read is in force, and one they may read comes later.
+    await put(fact("lamp.power", 11, says("watts as a rule"))); await put(change("lamp.power", 1, { audience: "restricted", ...says("watts during works") }, { override: true, valid: { to: "2098-01-01" } })); await put(change("lamp.power", 1, says("watts in June"), { override: true, valid: { from: later, to: end } }));
+    assert.equal((await kb.get(bot, "lamp.power", { at: "2099-06-15" }))!.citation, "lamp.power@3"); const had = await said("lamp.power");
+    const no = await fails("NOT_FOUND", kb.as(bot).learn({ key: "lamp.power", phrasings: ["new watts"], valid: { from: "2099-06-15" }, source: "memo" })); assert.equal(no.message, "no entry lamp.power in main");
+    await refusal(kb.as(bot).write({ key: "lamp.power", asked_as: ["new watts"], from: "2099-06-15" }, how)); assert.deepEqual(await said("lamp.power"), had);
+    // It ends before the change is sent, which makes no new number. What comes back then is the newest text.
+    for (const key of ["ferry.toll", "dock.depth"]) { await put(fact(key, 11, says("as a rule"))); await put(change(key, 1, says("from then on"), { valid: { from: "2098-01-01" } })); }
+    const ends = (key: string) => () => put({ op: "retire", key, base: 2 });
+    await meanwhile(kb, ends("ferry.toll"), () => kb.as(bot).learn({ key: "ferry.toll", phrasings: ["new fare"], valid: { from: "2097-01-01" }, source: "memo" })); assert.deepEqual(await said("ferry.toll"), [["from then on", "new fare"], ["from then on"], ["as a rule"]]);
+    // `write` leaves it to its caller to read again.
+    await fails("STALE_BASE", meanwhile(kb, ends("dock.depth"), () => kb.as(bot).write({ key: "dock.depth@1", asked_as: ["new draught"], from: "2097-01-01", replaces: ["dock.depth@2"] }, how))); assert.deepEqual(await said("dock.depth"), [["from then on"], ["as a rule"]]);
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
   test("whatever is in force, over or to come, learn and write add to the version that is edited and to no other", async () => {
     let now = "2026-10-01T10:00:00Z"; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia), key = "visit.length", rule = "how long it lasts", works = "length during works", added = "time it takes";
     const times = { ended: { from: "2026-11-01", to: "2026-11-15" }, "in force": { from: "2026-11-01", to: "2027-06-01" }, scheduled: { from: "2027-02-01", to: "2027-06-01" } }, states = [undefined, "ended", "in force", "scheduled"] as const, days = { "without dates": undefined, "from today": "2026-12-01", later: "2027-03-01" };
-    const ways: Record<string, (space: string, from?: string) => Promise<unknown>> = {
-      learn: (space, from) => kb.as(olivia).learn({ key, space, phrasings: [added], valid: from ? { from } : undefined, source: "memo" }),
-      write: (space, from) => kb.as(olivia).write({ key, space, asked_as: [added], from }, { source: "document:memo", why: "memo" }),
+    const gus: Actor = { ...olivia, id: "gus", audience: "internal" }, ways: Record<string, (space: string, from?: string) => Promise<unknown>> = {
+      learn: (space, from) => kb.as(gus).learn({ key, space, phrasings: [added], valid: from ? { from } : undefined, source: "memo" }),
+      write: (space, from) => kb.as(gus).write({ key, space, asked_as: [added], from }, { source: "document:memo", why: "memo" }),
     };
-    const cases = Object.keys(ways).flatMap((way) => Object.entries(days).flatMap(([when, from]) => states.flatMap((standing) => states.flatMap((temporary) => standing || temporary ? [{ way, when, from, standing, temporary }] : []))));
+    // The temporary one may be hidden from the caller, or someone ends the entry between the reading and the sending.
+    const turns = [{ hidden: false, ends: false }, { hidden: true, ends: false }, { hidden: false, ends: true }], lasts = (s?: string) => s === "in force" || s === "scheduled";
+    const cases = Object.keys(ways).flatMap((way) => Object.entries(days).flatMap(([when, from]) => states.flatMap((standing) => states.flatMap((temporary) => turns.filter((t) => t.hidden ? lasts(temporary) : t.ends ? lasts(standing) || lasts(temporary) : standing || temporary).map((t) => ({ way, when, from, standing, temporary, ...t }))))));
     const spaceOf = (i: number) => `project:p${i}`, says = (...phrasings: string[]) => ({ data: { value: 5, phrasings } });
-    for (const [i, { standing, temporary }] of cases.entries()) {
-      const space = spaceOf(i), other = temporary && { space, override: true, valid: times[temporary] };
+    for (const [i, { standing, temporary, hidden }] of cases.entries()) {
+      const space = spaceOf(i), other = temporary && { space, override: true, valid: times[temporary] }, whose = hidden ? { audience: "restricted" } : {};
       if (standing) await put(fact(key, 5, { ...says(rule), space, valid: times[standing] }));
-      if (other) await put(standing ? change(key, 1, says(works), other) : fact(key, 5, { ...says(works), ...other }));
+      if (other) await put(standing ? change(key, 1, { ...says(works), ...whose }, other) : fact(key, 5, { ...says(works), ...whose, ...other }));
     }
     now = "2026-12-01T10:00:00Z";
-    for (const [i, { way, when, from, standing, temporary }] of cases.entries()) {
-      const space = spaceOf(i), had = [...(temporary ? [[works]] : []), ...(standing ? [[rule]] : [])];
+    for (const [i, { way, when, from, standing, temporary, hidden, ends }] of cases.entries()) {
+      const space = spaceOf(i), had = [...(temporary ? [[works]] : []), ...(standing ? [[rule]] : [])], send = () => ways[way]!(space, from), about = `${way} ${when}, standing ${standing}, temporary ${temporary}${hidden ? ", hidden" : ""}${ends ? ", ended meanwhile" : ""}`, list = async () => (await kb.history(olivia, key, { space })).map((x) => x.data.phrasings);
+      // Whoever may not read what is in force, or was written last where nothing is, adds to nothing.
+      if (hidden && !(standing === "in force" && temporary === "scheduled")) { await refusal(send()); assert.deepEqual(await list(), had, about); continue; }
       // The lasting one, unless there is none, both are over and the temporary one is newer, or no date is given while the temporary one is in force.
-      const edited = !standing || (standing === "ended" && temporary === "ended") || (!from && temporary === "in force") ? works : rule;
-      await ways[way]!(space, from); assert.deepEqual((await kb.history(olivia, key, { space })).map((x) => x.data.phrasings), [[edited, added], ...had], `${way} ${when}, standing ${standing}, temporary ${temporary}`);
+      let edited = !standing || (standing === "ended" && temporary === "ended") || (!from && temporary === "in force") ? works : rule;
+      if (!ends) await send();
+      else {
+        // What was read comes back where it is the newest text or was the last to apply, and otherwise the newest does.
+        if (temporary && standing !== "in force" && !(standing === "ended" && temporary === "scheduled")) edited = works;
+        await meanwhile(kb, () => put({ op: "retire", key, space, base: lasts(temporary) ? had.length : 1 }), send).catch(async (e: unknown) => { assert.ok(way === "write" && e instanceof AkbError && e.code === "STALE_BASE", `${about}: ${e}`); await send(); });
+      }
+      assert.deepEqual(await list(), [[edited, added], ...had], about);
     }
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });

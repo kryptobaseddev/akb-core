@@ -125,7 +125,8 @@ export type OpenOptions = {
 
 type Ctx = { db: Db; schema: Schema; now: string; /** Periods this change put in force and took out again. Nobody ever saw them, so the states in the log do not tell of them. */ empty?: number;
   /** What `#lives` read for one submission, so deciding, comparing and publishing share it. `#put` and `#cut` drop what they change. */ lives?: Map<string, Promise<Live[]>>;
-  /** Why a submission is refused, so far, and the keys of its changes that were left out for that. Nothing is said of what only follows from their absence. */ wrong?: AkbError[]; without?: Set<string> };
+  /** Why a submission is refused, so far, and the keys of its changes that were left out for that. Nothing is said of what only follows from their absence. */ wrong?: AkbError[]; without?: Set<string>;
+  /** For each change, the revision whose text the caller made it from, where it was worked out here. Never kept. */ built?: (number | undefined)[] };
 /** A change to an entry of any kind the schema knows. */
 export type ContentOp = Op<Record<string, Json>, Json>;
 /** What `forget` did. */
@@ -887,10 +888,10 @@ export class Akb<K extends object = CoreKinds> {
   /** @internal Shared with package import. */
   async _submit(actor: Actor, sub: Proposed, options: InternalOptions): Promise<SubmitResult> { return must((await this._submitAll(actor, [sub], options))[0], "a result"); }
   /** @internal Several change sets at once. If one is refused, none is filed. */
-  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
+  async _submitAll(actor: Actor, subs: (Proposed & { sent?: string; built?: (number | undefined)[] })[], options: InternalOptions = {}, /** Only looks for problems, and always throws: those, or that there are none. These keys are refused already. */ trial?: string[], expected?: Checkpoint | null): Promise<SubmitResult[]> {
     this.assertActor(actor);
     const wrong: AkbError[] = [];
-    const all = subs.map(({ sent, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent }));
+    const all = subs.map(({ sent, built, ...sub }) => ({ said: checked(Submitted, tidy(sub)), sent, built }));
     for (const { said: { ops, evidence } } of all) {
       if (JSON.stringify(ops).length > MOST.changeSet) throw new AkbError("INVALID", `this change set is over ${MOST.changeSet.toLocaleString("en")} characters; send it in parts`);
       for (const e of evidence) if (this.#opts.checkEvidence && !(await this.#opts.checkEvidence(e, actor))) wrong.push(new AkbError("EVIDENCE_REQUIRED", `evidence ${e.type}:${e.ref} could not be confirmed`));
@@ -903,9 +904,9 @@ export class Akb<K extends object = CoreKinds> {
       }
       c.lives = new Map<string, Promise<Live[]>>(); c.wrong = [...wrong]; c.without = new Set(trial);
       const out: SubmitResult[] = [];
-      for (const { said, sent } of all) {
+      for (const { said, sent, built } of all) {
         // After a problem the rest is only looked through for more, and may stumble over what the first left behind.
-        try { out.push(await this.#take(c, actor, said, options, sent)); } catch (e) { if (e instanceof AkbError) { if (!c.wrong.includes(e)) c.wrong.push(e); } else if (!c.wrong.length) throw e; }
+        try { out.push(await this.#take(c, actor, said, options, sent, built)); } catch (e) { if (e instanceof AkbError) { if (!c.wrong.includes(e)) c.wrong.push(e); } else if (!c.wrong.length) throw e; }
         // They were filed together, so if the first is there, all were.
         if (out[0]?.repeated) return out;
       }
@@ -960,7 +961,7 @@ export class Akb<K extends object = CoreKinds> {
   async #sentAs(c: Ctx, actor: Actor, key: string): Promise<ChangeRow | undefined> {
     return (await c.db.all("SELECT * FROM akb_changeset WHERE author_id=? AND idempotency_key IN (?,?) ORDER BY erased", [actor.id, key, erasedKey(sha256(key))]))[0];
   }
-  async #take(c: Ctx, actor: Actor, said: z.output<typeof Submitted>, options: InternalOptions, sent?: string): Promise<SubmitResult> {
+  async #take(c: Ctx, actor: Actor, said: z.output<typeof Submitted>, options: InternalOptions, sent?: string, built?: (number | undefined)[]): Promise<SubmitResult> {
     const { evidence } = said, body = { ops: said.ops, reason: said.reason, evidence };
     if (said.idempotency_key) {
       const old = await this.#sentAs(c, actor, said.idempotency_key);
@@ -972,7 +973,8 @@ export class Akb<K extends object = CoreKinds> {
       }
     }
     const { need, ops } = await this.#decide(c, actor, said.ops, evidence, options), alike = await attempt(c, undefined, () => this.#alike(c, actor, ops, options)) ?? [];
-    const undeclared = alike.flat();
+    const undeclared = alike.flat(), all: ContentOp[] = said.ops;
+    c.built = built && ops.map((o) => built[all.indexOf(o)]);
     if (actor.kind === "agent" && undeclared.length) {
       const names = undeclared.map((u) => `${u.wrote} reads like ${u.existing}`).join("; ");
       refuse(c, new AkbError("COMPETING", c.schema.competing === "refuse" ? `${names}; update or supersede the existing entry` : `${names}; update or supersede the existing entry, or list its key in distinct_from if it is about something else`, { existing: undeclared }));
@@ -1715,7 +1717,7 @@ export class Akb<K extends object = CoreKinds> {
     };
     const view = new View(c.schema);
 
-    for (const op of ops) await attempt(c, op.key, async () => {
+    for (const [i, op] of ops.entries()) await attempt(c, op.key, async () => {
       const space = op.space ?? MAIN, author = options.author ?? actor;
       // Every write passes here. A mark is a name in the data of an edit, and nothing anywhere else.
       const text = op.op === "update" && op.set.data ? options.imported ? op.set.data : await this.#restored(c, author, space, op.key, op.set.data, actor.id === cs.author_id) : undefined;
@@ -1744,7 +1746,9 @@ export class Akb<K extends object = CoreKinds> {
       } else if (op.op === "update") {
         const { e, reach } = await base(space, op, op.base), set = op.set;
         // An entry whose creation was undone keeps its name and nothing of the text that was taken back.
-        const was = reach.content ?? { ...await newest(e.id), data: stored<Json>({}) }, held = parsed(was.data);
+        const was = reach.content ?? { ...await newest(e.id), data: stored<Json>({}) }, held = parsed(was.data), built = c.built?.[i];
+        // Lists were added to in the text of one version, so they fit no other. One that this same change made is known to whoever sent it.
+        if (built !== undefined && was.rev !== built && was.rev <= (start.get(e.id)?.max ?? 0)) throw outdated(nameOf(space, op.key), op.base, op.base);
         // A writer who was never shown a name cannot have meant to drop it.
         const data = patch(held, text), guessed: string[] = [];
         if (!options.imported && set.data && !view.seesAll(author)) for (const f in c.schema.kind(e.kind).relations) if (f in set.data && textsIn(held[f]).length) {
