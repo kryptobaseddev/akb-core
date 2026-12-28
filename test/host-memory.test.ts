@@ -611,25 +611,37 @@ if (process.argv[2] === "--carry") {
     whole(await prove(kb, loader, other.read()));
   });
 
-  test("names that others took before the first carry are passed by and told, and with none left nothing is carried", async (t) => {
-    const s = store("project-a"), stranger: Actor = { ...person, id: "stranger" }, space = A.space;
-    const take = (kb: Akb<HostKinds>, key: string, kind: "memory_secret" | "memory_record") => kb.submit(stranger, { reason: "first", ops: [{ op: "create", space, kind, key, title: "Mine", audience: "restricted", data: { text: kind === "memory_secret" ? "0".repeat(64) : "{}" } }] });
-    // Undone before the carry or only after it: the name stays taken either way.
-    for (const early of [true, false]) {
-      const kb = await open(t), names = [SECRETS[0]!, SECRETS[1]!, "host.ledger"], ids = [(await take(kb, names[0]!, "memory_secret")).id, (await take(kb, names[1]!, "memory_secret")).id, (await take(kb, names[2]!, "memory_record")).id], undo = async () => { for (const x of ids) await kb.undo(person, x, "not theirs"); };
-      if (early) await undo();
-      const done = await carry(kb, loader, s.read()), p = await prove(kb, loader, s.read()), sorted = [...names].sort();
-      assert.deepEqual([done.findings.map((x) => x.row).filter((x) => x.startsWith("host.")).sort(), p.refused.map((x) => x.row).sort(), p.proven, p.ok], early ? [sorted.slice(1), [], 34, true] : [sorted, sorted, 34, false]);
-      assert.equal((await kb.list(loader, { spaces: [space], kind: "memory_secret" })).some((x) => x.key === SECRETS[2]), true);
-      if (!early) await undo();
-      whole(await prove(kb, loader, s.read()));
-      assert.deepEqual([(await carry(kb, loader, s.read())).receipts, (await writeBack(kb, loader, "project-a", blank(s.path).db)).written], [[], 34]);
-    }
-    const full = await open(t);
-    for (const key of SECRETS) await take(full, key, "memory_secret");
-    const head = await full.head();
+  test("a name of the secret that was used and undone is passed by and told, and with none left nothing is carried", async (t) => {
+    const kb = await open(t), full = await open(t), s = store("project-a"), stranger: Actor = { ...person, id: "stranger" }, space = A.space;
+    const put = async (kb: Akb<HostKinds>, key: string, kind: "memory_secret" | "memory_record" = "memory_secret") => (await kb.submit(stranger, { reason: "first", ops: [{ op: "create", space, kind, key, title: "Mine", audience: "restricted", data: { text: kind === "memory_secret" ? "0".repeat(64) : "{}" } }] })).id;
+    const ids = [await put(kb, SECRETS[0]!), await put(kb, SECRETS[1]!)], head = await kb.head();
+    // In force it might be the secret of the real carrier.
+    await assert.rejects(carry(kb, loader, s.read()), { code: "CONFLICT", message: /Check the carrier id/ });
+    assert.equal(await kb.head(), head);
+    for (const x of ids) await kb.undo(person, x, "not theirs");
+    const done = await carry(kb, loader, s.read());
+    assert.deepEqual(done.findings.map((x) => x.row).filter((x) => x.startsWith("host.")), SECRETS.slice(0, 2));
+    assert.deepEqual((await kb.list(loader, { spaces: [space], kind: "memory_secret" })).map((x) => x.key), [SECRETS[2]]);
+    whole(await prove(kb, loader, s.read()));
+    // Once the carrier has its own, a record of someone else is told and stops nothing.
+    await put(kb, SECRETS[3]!);
+    await put(kb, "host.ledger", "memory_record");
+    const p = await prove(kb, loader, s.read());
+    assert.deepEqual([p.ok, p.proven, p.refused.map((x) => x.row).sort()], [false, 34, ["host.ledger", SECRETS[3]]]);
+    assert.deepEqual([(await carry(kb, loader, s.read())).receipts, (await writeBack(kb, loader, "project-a", blank(s.path).db)).written], [[], 34]);
+    for (const key of SECRETS) await full.undo(person, await put(full, key), "not theirs");
+    const last = await full.head();
     await assert.rejects(carry(full, loader, s.read()), { code: "CONFLICT", message: /nothing was carried. Add a name to SECRETS/ });
-    assert.equal(await full.head(), head);
+    assert.equal(await full.head(), last);
+  });
+
+  test("a carrier under another id than the one that carried is refused by every call, and nothing is written", async (t) => {
+    const kb = await open(t), s = store("project-a"), { db, rows } = blank(s.path), renamed: Actor = { ...loader, id: "renamed" };
+    await carry(kb, loader, s.read());
+    const head = await kb.head();
+    for (const ask of [() => carry(kb, renamed, s.read()), () => prove(kb, renamed, s.read()), () => takeBack(kb, person, renamed, "project-a"), () => writeBack(kb, renamed, "project-a", db)]) await assert.rejects(ask, { code: "CONFLICT", message: /Check the carrier id/ });
+    assert.deepEqual([await kb.head(), rows(), db.isTransaction], [head, 0, false]);
+    whole(await prove(kb, loader, s.read()));
   });
 
   test("a receipt and a ledger too long for one record come in parts, and are written again after an undo", async (t) => {
@@ -692,9 +704,7 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([p.extra.sort(), (await prove(kb, { ...loader, spaces: ["main", "project:*"] }, a.read())).extra.sort()], [["note.bridge", "note.loose", GLOBAL_SPACE + "/note.stray"], ["note.bridge", "note.loose"]]);
     // A real one that someone changed stops everything that needs it, until that is undone.
     const base = (await kb.get(loader, receipt, { spaces: [space] }))!.rev, r = await kb.submit(person, { reason: "altered", ops: [{ op: "update", space, key: receipt, base, set: { data: { text: "{}" } } }] });
-    for (const ask of [() => carry(kb, loader, a.read()), () => writeBack(kb, loader, "project-a", blank(a.path).db)]) await assert.rejects(ask, { code: "CONFLICT" });
-    // Nor has someone else anything here to take back.
-    assert.deepEqual((await takeBack(kb, person, person, "project-a")).undone, []);
+    for (const ask of [() => carry(kb, loader, a.read()), () => writeBack(kb, loader, "project-a", blank(a.path).db), /* Nor has someone else anything here to take back. */ () => takeBack(kb, person, person, "project-a")]) await assert.rejects(ask, { code: "CONFLICT" });
     await kb.undo(person, r.id, "as it was");
     const back = await takeBack(kb, person, loader, "project-a");
     assert.deepEqual([back.undone.sort(), back.skipped, back.refused.map((x) => x.row).sort()], [mine.sort(), [], wrong]);
