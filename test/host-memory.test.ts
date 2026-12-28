@@ -881,6 +881,12 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([...new Set(await hits(one))], [spaceOf("project-b")]);
     assert.ok((await kb.list(one, { limit: 10_000 })).every((f) => f.space === spaceOf("project-b")));
     for (const ask of [() => kb.get(one, key, { spaces: [A.space] }), () => kb.search(one, "relay", { spaces: [A.space] }), () => kb.history(one, key, { space: A.space }), () => kb.trace(one, key, { spaces: [A.space] }), () => graph(kb, loader, one, "project-a")]) await assert.rejects(async () => ask(), { code: "DENIED" });
+    // The same holds for whoever carries, though they may still read everything elsewhere.
+    const lost = { ...loader, spaces: ["main", spaceOf("project-b")] }, apart = { ...person, spaces: lost.spaces }, s = store("project-a"), { db, rows } = blank(s.path), head = await kb.head();
+    t.after(() => db.close());
+    for (const ask of [() => writeBack(kb, lost, "project-a", db), () => carry(kb, lost, s.read()), () => prove(kb, lost, s.read()), () => takeBack(kb, apart, loader, "project-a"), () => close(kb, apart, loader, "project-a", key), () => graph(kb, lost, both, "project-a")]) await assert.rejects(ask, { code: "DENIED" });
+    assert.deepEqual([rows(), db.isTransaction, await kb.head()], [0, false, head]);
+    assert.ok((await writeBack(kb, loader, "project-a", db)).written > 0);
     assert.ok(!JSON.stringify([await kb.changes(one, { since: 0, limit: 10_000 }), await kb.published(one, { limit: 200 })]).includes(A.space));
   });
 }

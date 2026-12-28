@@ -195,6 +195,8 @@ const receiptKey = (seed: string, n: number) => RECEIPT + lettered(seed + " " + 
 export async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.id): Promise<Standing> {
   const space = spaceOf(scope), now = new Date().toISOString();
   if (!kb.schema.canRead(actor.audience, "restricted")) throw new AkbError("DENIED", "only whoever may read everything carries, proves or closes");
+  // A dump asks nobody. So the library's own guard is asked first whether this space is still theirs, and it throws if not.
+  await kb.list(actor, { spaces: [space], limit: 1 });
   const { tables } = await kb.dump(), all = new Map<string, Stand>();
   const by = <T,>(list: T[] | undefined, key: (x: T) => unknown) => { const m = new Map<unknown, T[]>(); for (const x of list ?? []) { const k = key(x), l = m.get(k); if (l) l.push(x); else m.set(k, [x]); } return m; };
   const revs = by(tables.akb_revision, (r) => r.entry_id), pubs = by(tables.akb_publication, (p) => p.entry_id), heirs = by(tables.akb_successor, (s) => s.entry_id), sets = by(tables.akb_changeset, (c) => c.published_seq), names = new Map<unknown, string>(tables.akb_entry?.map((e) => [e.id, String(e.key)]));
