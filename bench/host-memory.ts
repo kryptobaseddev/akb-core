@@ -76,22 +76,38 @@ try {
 }
 
 /** What one process reports. */
-type Told = { ms: number; peak_mb: number; rows_read?: number; [more: string]: number | string | undefined };
+type Told = { ms: number; peak_mb: number; /** Of the AKB. */ akb_rows?: number; /** Of the source. */ source_rows?: number; [more: string]: number | string | undefined };
 const ROW = { scope: "demo", table: "demo_notes", id: ["tn1"] }, NOTE = keyOf(ROW, "memory_observation"), QUERY = "refund parcel warranty";
+const OPEN = "carry one changed row, by name, in an open process", NEW = "carry one changed row, by name, in a new process", CRASH = "crash while one changed row is carried";
 /** One step, as a host that starts anew for every command pays for it: from the start of the process to the answer. */
 async function step(what: string, to: string, from: string): Promise<Told> {
   const count = counting(sqlite(to)), kb = what === "start only" ? undefined : await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), more: { [name: string]: number | string } = {};
   const need = (ok: unknown) => { if (!ok) throw new Error(what + ": no answer"); }, read = () => readStore(from, "demo", PLAN, /^demo_/, mark), all = { spaces: [SPACE] };
-  if (kb && what === "first carry") {
-    const done = await carry(kb, loader, read());
-    Object.assign(more, { made: done.made, held: done.held.length });
+  const byName = (kb: Akb<HostKinds>) => carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] });
+  if (kb && what === "first carry, whole") {
+    const snap = read(), done = await carry(kb, loader, snap);
+    Object.assign(more, { source_rows: snap.rows.length, made: done.made, held: done.held.length });
   } else if (kb && what === "carry one changed row, whole") {
-    const done = await carry(kb, loader, read());
+    const snap = read(), done = await carry(kb, loader, snap);
     need(done.updated === 1);
-  } else if (kb && what === "carry one changed row, by name") {
-    const done = await carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] });
+    more.source_rows = snap.rows.length;
+  } else if (kb && (what === OPEN || what === NEW)) {
+    // A process that stays open has loaded the AKB long before, so there only the carry itself counts.
+    if (what === OPEN) await kb.warm();
+    const rows = count.rows(), start = performance.now(), done = await byName(kb);
     if (done.whole) throw new Error("the whole scope was carried: " + done.whole);
     need(done.updated === 1 && !done.read.unindexed.length);
+    more.source_rows = done.read.rows;
+    if (what === OPEN) Object.assign(more, { ms: Math.round(performance.now() - start), akb_rows: count.rows() - rows });
+  } else if (kb && what === CRASH) {
+    // It ends after the row was written and before the ledger was.
+    const submit = kb.submit.bind(kb);
+    let records = 0;
+    kb.submit = async (who, sub) => { if (sub.reason === "a record of the carrier" && ++records > 1) throw new Error(CRASH); return submit(who, sub); };
+    need(await byName(kb).then(() => false, (e: unknown) => { if (e instanceof Error && e.message === CRASH) return true; throw e; }));
+  } else if (kb && what === "go on after a crash, whole") {
+    const done = await byName(kb);
+    need(done.whole && !done.conflicts.length);
     more.source_rows = done.read.rows;
   } else if (kb && what === "make a search index") {
     const index = await kb.searchIndex(worker);
@@ -112,7 +128,7 @@ async function step(what: string, to: string, from: string): Promise<Told> {
   } else if (kb && what === "open and search") need((await kb.search(worker, QUERY)).length);
   else if (kb && what === "open and search with a saved index") need((await kb.search(worker, QUERY, { index: JSON.parse(readFileSync(to + ".idx", "utf8")) })).length);
   else if (kb) throw new Error("no such step: " + what);
-  const told = { ms: Math.round(performance.now()), peak_mb: peak(), rows_read: count.rows(), ...more };
+  const told = { ms: Math.round(performance.now()), peak_mb: peak(), akb_rows: count.rows(), ...more };
   if (kb && /carry/.test(what)) Object.assign(told, { ledger_parts: (await kb.list(loader, { ...all, prefix: "host.ledger", limit: 1_000_000 })).length });
   await kb?.close();
   return told;
@@ -146,14 +162,14 @@ else {
       const db = new DatabaseSync(moved);
       db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'; PRAGMA user_version=1");
       db.close();
-      console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer");
-      const first = run("first carry", to);
+      console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer. In an open process, ms and rows are of the carry alone");
+      const first = run("first carry, whole", to);
       if (first) {
         first.akb_mb = +size(to).toFixed(1);
-        for (const way of ["whole", "by name"]) {
+        for (const steps of [["carry one changed row, whole"], [OPEN], [NEW], [CRASH, "go on after a crash, whole"]]) {
           const copy = to + ".moved";
           copyFileSync(to, copy);
-          run("carry one changed row, " + way, copy, moved);
+          for (const what of steps) if (!run(what, copy, moved)) break;
           rmSync(copy);
         }
         run("make a search index", to);
