@@ -1,6 +1,6 @@
 # From 0.13 to 0.14
 
-Existing programs can keep their imports and calls. Database format 2 needs no migration.
+Pin `npm install --save-exact @cleocode/akb-core@0.14.0`. Existing programs can keep their imports and calls. Database format 2 and reference format 1 need no migration. Rebuild saved private search indexes when changing versions. The digest includes the package version.
 
 - A change that waited for review now goes stale when it would put back time that was taken from an entry while it waited, for example because someone ended the entry. Before, approving it made the ended entry apply again. `review` answers `stale` with the reason. This also covers a waiting `supersede` when an entry it replaces was ended, now or for a later day. An edit without dates also goes stale when the entry has run out while it waited, or when an end it had was taken back: before, approving it after the end made the entry apply again without one. An edit with dates, or of an entry that had already ended when the edit was sent, can still bring the entry back. To go ahead on purpose, submit a new change.
 - `update` takes an optional `read`, the entry's `valid` as it was read: `{ op: "update", key, base: entry.rev, read: entry.valid, valid: { to: "2027-07-01" }, set }`. If that period has changed, the edit is refused with `STALE_BASE`. A host that plans an edit with dates from an earlier read should always give it. To extend an ended entry on purpose, pass the ended period, or leave `read` out. Leave it out as well for an entry that was ended before it ever applied, because no period is left to read.
@@ -10,9 +10,20 @@ Existing programs can keep their imports and calls. Database format 2 needs no m
 - `published`, `pending`, `review`, `undo`, `undoRun`, `trace`, `history` and the review screen show each part of a change set to those who may read the versions it is about. A published edit is for those who may read the version it wrote; an end, a confirmation or a replacement for those who may read the versions it touched; and a change that has not been published for those who may also read its `base`. An edit that opened an entry stays visible to those it was opened to, without the names of fields it took out. `trace`, `history` and `read` with `why` name the reason, run, sources, author, approvers and confirming person of a change set only to staff who may see all of it. For anyone else those fields are `null` or empty, as they are for public readers, and the version itself stays. A caller without every audience may see fewer changes, and some versions without author or reason. Give reviewers access to the base of what they judge. For a caller who may read every audience nothing changes, and neither does anything stored. See [the rule](SPEC.md#6-time-history-and-undo).
 - `STALE_BASE` gives, in its text and in `detail.current`, the newest revision that both the caller and the author of the change may read. Where the change already names that one, the text says that it no longer applies for the time it was based on. What the guard refuses is the same as before. Read the entry again and redo the change, as always, or limit it to the time of one version with `from` and `to`.
 - A confirmation that waited goes stale when the entry got another version meanwhile and the number it names did not exist when it was sent. `learn` and `write` are refused with `STALE_BASE` when the edit would build on another version than the one their text came from; `learn` reads again by itself, three times at most.
-- One limit stays. A change with dates that covers several versions and waits until its start has passed builds on the version that applies when it is approved, which may be another than its author read. Look at the dates before approving such a change late, or submit it again.
+- A change with dates that covers several versions and waits until its start has passed builds on the version that applies when it is approved, which may be another than its author read. Look at the dates before approving such a change late, or submit it again.
+- A temporary version outside the caller's visibility can cause `learn` or `write` to decline an overlapping edit. Check the intended dates against the versions the caller may read.
 
-To roll back, stop sending `read` first: 0.13 refuses it as `INVALID`. A change already waiting is published there without either check.
+## Roll back to 0.13.0
+
+1. Pause writers and resolve waiting changes under 0.14.0. The older reviewer can publish them without checking what happened to their periods. Withdraw any proposal that needs a fresh decision and revisit it before resuming writes.
+2. Check access to previous revisions and change metadata. The older release can expose more information. Keep affected readers offline if their access cannot be preserved.
+3. Stop sending `read` before switching. Version 0.13.0 rejects it as `INVALID`. Close the store, pin `@cleocode/akb-core@0.13.0` and reopen with the same schema. Replace any copied JavaScript bundles with the corresponding verified files. Rebuild private search indexes and check permissions before resuming service.
+
+## Measurements for 0.14.0
+
+[Linux CI at `b493318`](https://github.com/kryptobaseddev/akb-core/actions/runs/52279858749/job/161677191318) measured 1.18 MiB for the standalone engine file and 22.41 MiB for the whole installed tree. On Node 24.24.0 with 20,000 active SQLite entries, a warm filesystem cache and three fresh processes per operation, median import took 72.197 ms for the file and 133.182 ms for the package root. Median time from launch through the first `get` was 109.034 ms and 171.412 ms respectively.
+
+For 15 synthetic reference sections, median time to first answer across 10 fresh processes per mode was 20.3999 ms for direct extraction and 26.5441 ms for verified lookup. See the [workloads and commands](../README.md#sqlite-engine-in-0140). The agent token comparison in the README covers 0.8.0 and a 0.10.0 candidate.
 
 # From 0.12 to 0.13
 
@@ -33,7 +44,7 @@ To roll back, close the store, switch imports to the package root and pin `0.12.
 
 [Linux CI at `c8f5672`](https://github.com/kryptobaseddev/akb-core/actions/runs/52231805364/job/161521123985) measured 1.17 MiB for the standalone file and 22.37 MiB for the full installed dependency tree. On Node 24.24.0 with 20,000 active SQLite entries, a warm filesystem cache and three fresh processes per operation, median import took 53.966 ms for the file and 101.372 ms for the package root. Median time from launch through the first `get` was 86.690 ms and 135.864 ms respectively. These samples measure startup only.
 
-On 15 synthetic reference sections in the same job, median time to first answer across 10 fresh processes per mode was 16.2200 ms for direct extraction and 21.7245 ms for verified lookup. See [the commands and workload limits](../README.md#sqlite-engine-in-0130).
+On 15 synthetic reference sections in the same job, median time to first answer across 10 fresh processes per mode was 16.2200 ms for direct extraction and 21.7245 ms for verified lookup. See [the commands and workload limits](https://github.com/kryptobaseddev/akb-core/blob/v0.13.0/README.md#sqlite-engine-in-0130).
 
 # From 0.11 to 0.12
 
