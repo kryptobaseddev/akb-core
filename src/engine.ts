@@ -2262,7 +2262,7 @@ export class Akb<K extends object = CoreKinds> {
     async function* revisions() {
       for (const part of since ? chunks(near) : [[]]) {
         const where = part.length ? `entry_id IN (${marks(part.length)})` : "1=1";
-        let key: [] | [string, number] = [];
+        let key: SqlValue[] = [];
         for (;;) {
           const page: RevisionRow[] = await db.all(`SELECT * FROM akb_revision WHERE ${where}${key.length ? " AND (entry_id, rev)>(?,?)" : ""} ORDER BY entry_id, rev LIMIT ?`, [...part, ...key, PART.proof]);
           if (!page.length) break;
