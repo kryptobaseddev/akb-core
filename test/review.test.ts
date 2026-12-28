@@ -57,6 +57,15 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`the review screen 
     await kb.close();
   });
 
+  test("the period an author read is shown, and holds when a reviewer approves", async () => {
+    const { kb, get, post } = await setup(), read = { from: null, to: null }, id: string[] = [];
+    for (const key of ["points.rule", "returns.window"]) id.push((await kb.submit(who.bot!, { reason: "Memo", evidence, ops: [{ op: "update", key, base: 1, read, set: { audience: "public" } }] })).id);
+    await kb.submit(who.olivia!, { reason: "x", ops: [{ op: "retire", key: "points.rule", base: 1, from: "2099-01-01" }] });
+    for (const c of (await get("olivia", "/api/pending")).body.changes) assert.deepEqual(c.entries[0].fields.find((f: any) => f.field === "read"), { field: "read", before: null, after: JSON.stringify(read, null, 2) });
+    assert.deepEqual([(await post("olivia", "/review", { id: id[0], decision: "approve" })).body.status, (await post("olivia", "/review", { id: id[1], decision: "approve" })).body.status], ["stale", "published"]);
+    await kb.close();
+  });
+
   test("a rejection reaches its author with the reason", async () => {
     const { kb, post } = await setup(), { id } = await kb.submit(who.bot!, { reason: "Points memo", evidence, ops: [{ op: "retire", key: "points.rule", base: 1 }] });
     assert.equal((await post("olivia", "/review", { id, decision: "reject", comment: "The memo is about gift cards" })).body.status, "rejected");

@@ -1,10 +1,11 @@
-# From 0.13 to the next release
+# From 0.13 to 0.14
 
 Existing programs can keep their imports and calls. Database format 2 needs no migration.
 
-- A change that waited for review now goes stale when it would put back time that was taken from an entry while it waited, for example because someone ended the entry. Before, approving it made the ended entry apply again. `review` answers `stale` with the reason. To bring the entry back on purpose, read it again and submit a new change.
-- `update` takes an optional `read`, the entry's `valid` as it was read: `{ op: "update", key, base: entry.rev, read: entry.valid, valid: { to: "2027-07-01" }, set }`. If that period has changed, the edit is refused with `STALE_BASE`. Hosts that send dates with every update should add it. To extend an ended entry on purpose, pass the ended period, or leave `read` out.
-- Without `read`, an edit that publishes at once behaves as before. With dates it can still bring back an entry that someone ended after the author read it, because the revision alone does not show the end. The agent tools do not take `read`.
+- A change that waited for review now goes stale when it would put back time that was taken from an entry while it waited, for example because someone ended the entry. Before, approving it made the ended entry apply again. `review` answers `stale` with the reason. This also covers a waiting `supersede` when an entry it replaces was ended. To go ahead on purpose, submit a new change.
+- `update` takes an optional `read`, the entry's `valid` as it was read: `{ op: "update", key, base: entry.rev, read: entry.valid, valid: { to: "2027-07-01" }, set }`. If that period has changed, the edit is refused with `STALE_BASE`. A host that plans an edit with dates from an earlier read should always give it. To extend an ended entry on purpose, pass the ended period, or leave `read` out. Leave it out as well for an entry that was ended before it ever applied, because no period is left to read.
+- Without `read`, an edit that publishes at once behaves as before: with or without dates it can bring back an entry that someone ended after the author read it, and with dates it can also undo an end still to come. `read` catches both.
+- `submit`, the command line, the review screen and dumps carry `read`. The agent tools do not: `akb_submit` refuses it as `INVALID`, so a host that needs the check calls `submit`. `reconcile` leaves `read` out of what it replays, because it compares both histories itself.
 - `read` is part of the change. Adding it to a change that is sent again under the same `idempotency_key` gives `IDEMPOTENCY_CONFLICT`.
 
 To roll back, stop sending `read` first: 0.13 refuses it as `INVALID`. A change already waiting is published there without either check.

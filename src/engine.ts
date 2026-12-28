@@ -1544,9 +1544,14 @@ export class Akb<K extends object = CoreKinds> {
     const trust = options.imported ? "machine" : cs.author_kind === "human" || cs.reviews_needed > 0 ? "human" : "machine";
     /** How each entry stood before this change set: its newest revision, those in force or scheduled, and every period. Null for entries it made. */
     const start = new Map<string, { max: number; live: Set<number>; periods: Live[] } | null>();
-    /** Does the entry still apply as the author of this edit could know? Ending it makes no revision, so only the period they read tells, or for a change that waited, the log. */
-    const lasts = async (id: string, op: Extract<Touch, { op: "update" }>, pieces: Stretch[], periods: Live[]): Promise<boolean> => {
-      if (op.read) {
+    const author = must(readers.at(-1), "a reader"), known = (p: { audience: string }) => c.schema.canRead(author.audience, p.audience);
+    /**
+     * Does the entry still apply as the author of this change could know? Ending it makes no revision, so only the period they read tells, or
+     * for a change that waited, the log. What they may not read counts for nothing, so no answer here tells of it, and no guess can test it.
+     */
+    const lasts = async (id: string, op: Touch, pieces: Stretch[], all: Live[]): Promise<boolean> => {
+      const periods = all.filter(known);
+      if (op.op === "update" && op.read) {
         const from = op.read.from === null ? MIN_TIME : toTime(op.read.from), to = op.read.to === null ? MAX_TIME : toTime(op.read.to);
         if (!periods.some((p) => p.rev === op.base && p.pf === from && p.pt === to)) return false;
       }
@@ -1554,8 +1559,8 @@ export class Akb<K extends object = CoreKinds> {
       // Nothing is logged yet for a change that is being submitted.
       const sent = open.length && cs.reviews_needed ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
       if (!sent) return true;
-      const then = await c.db.all("SELECT valid_from AS pf, valid_to AS pt FROM akb_publication WHERE entry_id=? AND published_seq<=? AND (retired_seq IS NULL OR retired_seq>?)", [id, sent, sent]);
-      return open.every(([a, b]) => then.every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
+      const then = await c.db.all("SELECT p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?)", [id, sent, sent]);
+      return open.every(([a, b]) => then.filter(known).every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
     };
     const base = async (space: string, op: Touch & { key: string }, rev: number): Promise<{ e: EntryRow; reach: Reach }> => {
       const e = await this.#entry(c, space, op.key);
@@ -1570,7 +1575,7 @@ export class Akb<K extends object = CoreKinds> {
       if (s) {
         const current = overtaken(op, rev, s, reach);
         if (current !== undefined) throw new AkbError("STALE_BASE", `${nameOf(space, op.key)} is at revision ${current}, not ${rev}; read it again and redo the change`, { current });
-        if (op.op === "update" && !(await lasts(e.id, op, reach.pieces, s.periods))) throw await seesEntry(e) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
+        if ((op.op === "update" || op.op === "supersede") && !(await lasts(e.id, op, reach.pieces, s.periods))) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
       }
       touched.add(e.id); places.set(e.id, typeOf(e.space));
       return { e, reach };
