@@ -37,6 +37,9 @@ jobs:
       - name: Measure verified delivery on synthetic reference sections
         if: matrix.node == '24'
         run: node --no-warnings bench/reference.ts 10
+      - name: Measure a host's memory carried in and back, and check every count
+        if: matrix.node == '24'
+        run: node --no-warnings bench/host-memory.ts 1000
       - name: Refuse tracked SQLite databases and side files
         run: node --input-type=module -e "import { checkGitIndex } from '@cleocode/akb-core/git'; checkGitIndex('.')"
       - run: npm run check
