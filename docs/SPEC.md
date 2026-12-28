@@ -340,7 +340,7 @@ So nobody can switch `team` off alone, by editing the file, importing a package 
 | Call | What it gives |
 | --- | --- |
 | `changes(actor, { since })` | What is new, changed, ended or scheduled since a change number or a time, with each entry before and after. Versions that started or ended by their dates count too. The cost follows what changed, not what was read |
-| `trace(actor, key)` | Where the version in force comes from: sources, author, approvals, confirmations, open reports, and what embeds it or rests on it. Who and why are for staff |
+| `trace(actor, key)` | Where the version in force comes from: sources, author, approvals, confirmations, open reports, and what embeds it or rests on it. Who and why are for staff who may see the whole change set |
 | `published(actor, { before })` | Published change sets, newest first, page by page. Only those whose every part the caller may see ([how that is decided](#6-time-history-and-undo)). Agents see only their own |
 | `withdraw(actor, id)` | Takes back a change of the caller's own that still waits |
 
@@ -376,7 +376,7 @@ await kb.get(actor, "returns.window", { at: "2026-12-10", known: 412 });   // as
 ```
 
 - **Who may read the past is decided today.** Once an entry is restricted, its earlier versions are too, in `at`, `known`, history and `changes`.
-- **A change is for those who may read what it is about.** `published`, `pending`, `review`, `undo` and the review screen judge each part of a change set twice: by what the entry says today, and by the versions of the part itself. For a published edit those are the versions it wrote, so one that opens an entry is shown to those it was opened to, without the `read` period and without the names of fields it took out. For an end, a confirmation or a replacement they are the versions it touched. A change that has not been published also counts by the `base` it names. Of what was erased, every version counts. If one part is not for the caller, the whole change set is as good as not there, and `trace` gives neither its reason nor its sources. A reviewer therefore needs access to the base as well as to the new text.
+- **A change is for those who may read what it is about.** `published`, `pending`, `review`, `undo` and the review screen judge each part of a change set twice: by what the entry says today, and by the versions of the part itself. For a published edit those are the versions it wrote, so one that opens an entry is shown to those it was opened to, without the `read` period and without the names of fields it took out. For an end, a confirmation or a replacement they are the versions it touched. A change that has not been published also counts by the `base` it names. Of what was erased, every version counts. If one part is not for the caller, the whole change set is as good as not there. A version it wrote still shows to those who may read that version, but `trace`, `history`, `read` with `why` and the review screen then leave out its reason, run, sources, author and approvers, and the name of who confirmed something in it. `ask`, `changes` and the public pages never give any of these for a change. A reviewer therefore needs access to the base as well as to the new text.
 - **A past version speaks for its own time.** With `known`, its source, author, confirmations, reports and marks, and what rests on it, are those of that moment. `trace` and `history` take `known` too.
 - **Scheduled changes need no timer.** A holiday policy is published early and takes effect by its dates.
 - **What is to come is told.** `ask` and `read` add a line to an entry with a scheduled change, `From 2027-03-01 fee.cod@2: 1 eur → 2 eur`, and nothing to any other. One too long for a line is cut, has no revision number and says how to read it. A version the reader may not see is not mentioned.
@@ -535,7 +535,7 @@ With `maxBytes`, context counts UTF-8 bytes of whole entries and separators. If 
 | `akb_search` | Finds entries by word, other wordings, misspelling, meaning or situation |
 | `akb_get` | Reads one entry, for any date |
 | `akb_list` | Browses keys by prefix, kind or tag, page by page with `after` |
-| `akb_history` | Shows every version, with who and why |
+| `akb_history` | Shows every version, with who and why where the caller may see the whole change set |
 | `akb_describe` | Lists the kinds and fields an agent may write |
 | `akb_learn` | Records one fact or answer: creates, updates or confirms it, and returns what it said before and who can read it. `note` says when it replaced other text that the session had not shown, and where to see it |
 | `akb_remember` | Keeps a note, episode, lesson or preference in private memory |

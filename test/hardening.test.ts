@@ -9,6 +9,7 @@ import Database from "better-sqlite3";
 import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
 import type { Driver } from "../src/driver.ts";
 import { canonical, sha256 } from "../src/util.ts";
+import { akbPublic } from "../src/public.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 
 const all = ["main", "user:*", "agent:*", "project:*", "market:*"];
@@ -377,6 +378,22 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("who changed an entry and why is told to whoever may see the whole change set", async () => {
+    const kb = await open(), inside: Actor = { ...ed, audience: "internal" }, scribe: Actor = { ...bot, id: "scribe", audience: "restricted" }, rule = (key: string, title: string, statement: string, audience: string) => ({ op: "create", key, kind: "policy", title, audience, data: { statement } }) as Op;
+    const { id } = await kb.submit(scribe, { reason: "Quarter plan", run: "run-7", evidence: [{ type: "document", ref: "memo-7" }], ops: [rule("yard.badge", "Visitor badges", "Everyone wears one.", "public"), rule("rate.card", "Pallet prices", "Fifty euro each.", "restricted")] });
+    assert.equal((await kb.review(omar, id, "approve")).status, "published");
+    const { seq } = await as(kb, ona)({ op: "verify", key: "yard.badge", base: 1 }, { op: "verify", key: "rate.card", base: 1 }); await kb.submit(olivia, { reason: "Plain words", ops: [change("yard.badge", 1, { data: { statement: "Everyone wears one, always." } })] });
+    const past = async (who: Actor) => (await kb.history(who, "yard.badge")).map((r) => [r.rev, r.author, r.reason, r.run, r.approved_by]), first = async (who: Actor) => { const t = (await kb.trace(who, "yard.badge", { known: seq! }))!; return [t.citation, t.author, t.approved_by, t.reason, t.sources, t.confirmed.map((x) => x.by)]; };
+    assert.deepEqual([await past(inside), await past(omar)], [[[2, "olivia", "Plain words", null, []], [1, null, null, null, []]], [[2, "olivia", "Plain words", null, []], [1, "scribe", "Quarter plan", "run-7", ["omar"]]]]);
+    assert.deepEqual([await first(inside), await first(omar)], [["yard.badge@1", null, [], null, null, [""]], ["yard.badge@1", "scribe", ["omar"], "Quarter plan", [{ type: "document", ref: "memo-7" }], ["ona"]]]);
+    // Nor does any other answer about the entry carry those words.
+    const site = akbPublic(kb), page = async (path: string) => (await site(new Request(`http://kb.test${path}`))).text();
+    const all = async (who: Actor) => { const a = kb.as(who); return JSON.stringify([await kb.get(who, "yard.badge"), await kb.changes(who, { since: 0 }), await a.changes(0), (await a.ask("visitor badges")).text, await a.read(["yard.badge"], { why: true }), await a.read(["yard.badge"], { why: true, known: seq! })]); };
+    const words = /Quarter|run-7|memo-7|scribe|omar|\bona\b/; assert.doesNotMatch(await all(inside), words); assert.match(await all(omar), /Quarter plan/);
+    for (const path of ["/entries/yard.badge", "/browse", "/search?q=visitor%20badges"]) { const text = await page(path); assert.match(text, /yard\.badge/); assert.doesNotMatch(text, words); }
+    await kb.close();
+  });
+
   test("undone text stays undone", async () => {
     const kb = await open(), put = as(kb, olivia);
     await put(fact("returns.window", 30, { audience: "public" }));
@@ -478,8 +495,8 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const editor: Actor = { ...ed, audience: "public" };
     assert.deepEqual(await kb.pending(editor), []);
     assert.deepEqual((await kb.pending(omar)).map((x) => x.id), [p.id, s.id]);
-    const [h] = await kb.history(visitor, "ship.abroad"), [full] = await kb.history(bot, "ship.abroad");
-    assert.deepEqual([h!.reason, h!.author, full!.reason, full!.author], [null, null, "test", "olivia"]);
+    const [h] = await kb.history(visitor, "ship.abroad"), [part] = await kb.history(bot, "ship.abroad"), [full] = await kb.history(omar, "ship.abroad");
+    assert.deepEqual([h, part, full].map((x) => [x!.reason, x!.author]), [[null, null], [null, null], ["test", "olivia"]]);
     assert.equal((await kb.context(bot)).expires_at, null); assert.ok((await kb.context(olivia)).expires_at);
     // A nearer version the caller may not read hides the key in lists as it does in `get`.
     await put(fact("ship.fee", 5, { audience: "public" }), fact("ship.fee", 1, { space: "market:eu", audience: "restricted" }));
