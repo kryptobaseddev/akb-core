@@ -1,3 +1,34 @@
+# From 0.14 to 0.15
+
+Pin `npm install --save-exact @cleocode/akb-core@0.15.0`. Existing calls keep working. There are no schema or agent tool changes. Database format 2 and reference format 1 need no migration. Close the store before switching versions. Rebuild saved private search indexes afterward because each digest includes the package version.
+
+A trusted host can now count how often a saved index serves a search. Pass an optional fourth argument to `kb.search`. Keep the counters private and separate from agent input and output.
+
+```ts
+const counts = { used: 0, bypassed: 0, rejected: 0 };
+const hits = await kb.search(actor, query, { index }, status => {
+  counts[status]++;
+});
+```
+
+- `used` means AKB used the index, even when there were no hits.
+- `bypassed` means no index was supplied or the search was ineligible. If the file is missing, record that separately and pass `index: null`.
+- `rejected` means the supplied index failed validation and AKB ran an ordinary search. A stale index or a placeholder like `{ digest: "", content: "" }` gives this status on an eligible search.
+
+AKB calls the observer once after a successful search and skips it on a denied or failed search. It waits for the observer and ignores callback failures, so keep the work short. The return value is still the list of hits. Neither the agent tools nor the standalone reader expose this signal.
+
+## Roll back to 0.14.0
+
+Remove the fourth argument and stop relying on the counters. Close the store, pin `npm install --save-exact @cleocode/akb-core@0.14.0` or restore the matching standalone engine and declarations, and verify any copied file against its trusted digest. Reopen the store and rebuild saved private search indexes.
+
+## Measurements for 0.15.0
+
+[Linux CI at `98765da`](https://github.com/kryptobaseddev/akb-core/actions/runs/52384168522/job/162032043017) measured the 0.15.0 engine while the package still carried the 0.14.0 version number. On Node 24.24.0, the standalone engine file was 1.18 MiB and the whole installed tree was 22.42 MiB. With 20,000 active SQLite entries, a warm filesystem cache and three fresh processes per operation, median import took 53.866 ms for the file and 94.916 ms for the package root. Median time from launch through the first `get` was 84.823 ms and 129.247 ms respectively.
+
+For the standalone file, median time from launch through the first search was 409.405 ms without a saved index and 99.693 ms with one. The package root took 459.543 ms and 138.565 ms respectively. Indexed search includes loading an existing index and excludes building it.
+
+For 15 synthetic reference sections and 10 fresh processes per mode, median time to first answer was 15.7867 ms for direct extraction and 21.5634 ms for verified lookup. See the [workloads and commands](../README.md#sqlite-engine-in-0150). The agent token comparison is historical and covers 0.8.0 and a 0.10.0 candidate.
+
 # From 0.13 to 0.14
 
 Pin `npm install --save-exact @cleocode/akb-core@0.14.0`. Existing programs can keep their imports and calls. Database format 2 and reference format 1 need no migration. Rebuild saved private search indexes when changing versions. The digest includes the package version.
@@ -23,7 +54,13 @@ Pin `npm install --save-exact @cleocode/akb-core@0.14.0`. Existing programs can 
 
 [Linux CI at `b493318`](https://github.com/kryptobaseddev/akb-core/actions/runs/52279858749/job/161677191318) measured 1.18 MiB for the standalone engine file and 22.41 MiB for the whole installed tree. On Node 24.24.0 with 20,000 active SQLite entries, a warm filesystem cache and three fresh processes per operation, median import took 72.197 ms for the file and 133.182 ms for the package root. Median time from launch through the first `get` was 109.034 ms and 171.412 ms respectively.
 
-For 15 synthetic reference sections, median time to first answer across 10 fresh processes per mode was 20.3999 ms for direct extraction and 26.5441 ms for verified lookup. See the [workloads and commands](../README.md#sqlite-engine-in-0140). The agent token comparison in the README covers 0.8.0 and a 0.10.0 candidate.
+For 15 synthetic reference sections, median time to first answer across 10 fresh processes per mode was 20.3999 ms for direct extraction and 26.5441 ms for verified lookup. See the [workloads and commands](../README.md#sqlite-engine-in-0150). The agent token comparison in the README covers 0.8.0 and a 0.10.0 candidate.
+
+### SQLite recovery on 0.14.0
+
+In a separate [synthetic recovery experiment](https://github.com/kryptobaseddev/akb-core/tree/42be90c7d4d00779fe511d8cb679b7449d99cc82/bench) on macOS with Node 26.12.1, all 10 runs passed after the writer received `SIGKILL` following a commit. The fixture checks competing edits, project isolation, revocation, decision history, source citations and retry after a lost receipt. Median time was 179.785 ms from launch through the first write, 2.416 ms for the next write and 155.973 ms from relaunch through reading the decision, its trace and its reference. These runs cover a process crash. Power loss and replication were outside the experiment.
+
+To reproduce it, copy `bench/continuity.mjs` and `bench/continuity.json` from the linked commit into an empty directory. Install `@cleocode/akb-core@0.14.0` there and run `node --no-warnings continuity.mjs 10`.
 
 # From 0.12 to 0.13
 

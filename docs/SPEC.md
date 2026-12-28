@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Describes release 0.14.0 · December 28, 2026
+Describes release 0.15.0 · December 28, 2026
 
 ## 1. What AKB is
 
@@ -485,11 +485,13 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 `@cleocode/akb-core/engine-file` exports `Akb`, `sqlite`, `defineSchema`, `importRecords`, `AkbError` and their types. The SQLite engine bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API. A successful synthetic import cannot establish that a live migration preserves every source record or permission.
 
-For runtime isolation, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.14.0` tarball to `engine-file.mjs`. Preserve its license notices and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies. Keep an open store with the copy that opened it, check errors by `code` and never pass the bundle's `Akb` to a function of the main package.
+For runtime isolation, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.0` tarball to `engine-file.mjs`. Preserve its license notices and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies. Keep an open store with the copy that opened it, check errors by `code` and never pass the bundle's `Akb` to a function of the main package.
 
-The file alone has no declarations. Strict TypeScript reports TS7016. Install the matching package as a development dependency and put `export * from "@cleocode/akb-core/engine-file"` in `engine-file.d.mts` beside the file. The declarations refer to Zod and Ajv. In the [install check](https://github.com/kryptobaseddev/akb-core/actions/runs/52279858749/job/161677191318), the host used Zod 4.3.6, npm installed Zod 4.6.7 separately for AKB, and the host compiled with `skipLibCheck` off. Ajv compiles kinds with `new Function`. As with the main package, a host that forbids code generation from strings cannot open a store with custom kinds or create or change entries.
+The file alone has no declarations. Strict TypeScript reports TS7016. Install the matching package as a development dependency and put `export * from "@cleocode/akb-core/engine-file"` in `engine-file.d.mts` beside the file. The declarations refer to Zod and Ajv. In the [install check](https://github.com/kryptobaseddev/akb-core/actions/runs/52384168522/job/162032043017), the host used Zod 4.3.6, npm installed Zod 4.6.7 separately for AKB, and the host compiled with `skipLibCheck` off. Ajv compiles kinds with `new Function`. As with the main package, a host that forbids code generation from strings cannot open a store with custom kinds or create or change entries.
 
-Before [rolling back to 0.13.0](UPGRADE.md#from-013-to-014), resolve pending changes under 0.14.0 and stop sending `read`. The earlier release rejects the new field, lacks the new review checks and may reveal more historical metadata. Check the intended access rules before restoring service. Close the store before switching versions. Database format 2 requires no conversion. Rebuild saved private search indexes because their digests include the package version.
+Before [rolling back to 0.14.0](UPGRADE.md#from-014-to-015), remove the optional search callback. Close the store before switching versions. Database format 2 requires no conversion. Rebuild saved private search indexes because their digests include the package version.
+
+Before [rolling back to 0.13.0](UPGRADE.md#from-013-to-014), also resolve pending changes and stop sending `read`. That release rejects the field, lacks the newer review checks and may reveal more historical metadata. Check the intended access rules before restoring service.
 
 The bundle leaves out `defineKind`, which would read your Zod objects with another copy of Zod. A kind is plain data, with each field as JSON Schema. Write it by hand, or generate it once with your own Zod 4 and commit the result as plain data. Another Zod version may write different JSON Schema, which changes the schema's digest and stops `Akb.open` with `SCHEMA_DRIFT`. The digest is tested to equal that of `defineKind` only with the Zod version in this package's lockfile.
 
@@ -503,6 +505,8 @@ const schema = defineSchema({ name: "lab", version: "1.0.0", extends: "akb-core"
 ### Short-lived readers
 
 The single-file `@cleocode/akb-core/read` entry point opens an existing SQLite file read-only and follows the live WAL. `get` and citation checks fetch only the relevant rows. `search` can take an optional index produced by `kb.searchIndex(actor)`. The host stores the private contents and protects the digest separately. The digest binds the contents to the reader, schema, release and event hash. A mismatch or backwards clock means a normal search. A hit loads the live rows in the same read transaction that checked the event hash and applies the ordinary visibility rules. The saved index is disposable. It covers current keyword search in the caller's non-erasable spaces. The index holds terms and postings. Only current documents have result keys. A superseded phrase can score its active successor. Historical revisions stay available to `history`.
+
+A trusted host can pass a fourth argument to `kb.search(actor, query, { index }, onIndex)`. After a successful search AKB calls `onIndex` once with `used` if it used the index, including for zero hits, `bypassed` if the index was absent or the search was ineligible, or `rejected` if validation failed and AKB ran an ordinary search. For a missing file, pass `index: null`. A placeholder such as `{ digest: "", content: "" }` fails validation on an eligible search. A denied or failed search sends no status. AKB waits for the callback and ignores errors it throws or returns as rejected promises. Keep the callback quick and the status private. Agent tools and the standalone reader expose no status. The schema and search results are unchanged.
 
 A saved index can expire at a scheduled start or end, or when a recent period leaves the search statistics. The earliest of these boundaries applies. For an ordinary edit that ends the previous period, that point is 60 seconds after the period ended. An index built during that minute can therefore expire in less than 60 seconds, even without another event. At the boundary AKB falls back to ordinary search. Rebuilding the index during that minute cannot extend the deadline. Keep expiry times private and rebuild in a quiet window once the minute has elapsed.
 
@@ -602,15 +606,15 @@ The README has timings. `AGENTS.md` lists what to build next.
 
 ### Measuring the SQLite engine
 
-After a build, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. In [Linux CI at `b493318`](https://github.com/kryptobaseddev/akb-core/actions/runs/52279858749/job/161677191318), Node 24.24.0 used three fresh processes per operation, 20,000 active SQLite entries and a warm filesystem cache. The standalone file took 72.197 ms to import and 109.034 ms from process launch through the first `get`. The package root took 133.182 ms and 171.412 ms respectively. These medians describe startup only. The install check measured 1.18 MiB for the JavaScript file and 22.41 MiB for the complete installed `node_modules` tree.
+After a build, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. In [Linux CI at `98765da`](https://github.com/kryptobaseddev/akb-core/actions/runs/52384168522/job/162032043017), Node 24.24.0 used three fresh processes per operation, 20,000 active SQLite entries and a warm filesystem cache. CI measured the 0.15.0 engine while the package still carried the 0.14.0 version number. The standalone file took 53.866 ms to import and 84.823 ms from process launch through the first `get`. The package root took 94.916 ms and 129.247 ms respectively. From launch through the first search, the standalone file took 409.405 ms without a saved index and 99.693 ms with one. The package root took 459.543 ms and 138.565 ms respectively. These medians include loading any saved index and exclude building it. The install check measured 1.18 MiB for the JavaScript file and 22.42 MiB for the complete installed `node_modules` tree.
 
 ### Measuring a shipped reference
 
 After a build, `node --no-warnings bench/reference.ts 10` compares fresh Node startup, direct text extraction and verified lookup. Append a template path to use your own sections. The same Linux CI job ran this workload on Node 24.24.0. All 15 synthetic IDs and texts matched direct extraction. Reversing input order produced the same 67,356-byte JSON artifact from 66,914 bytes of source.
 
-With 10 fresh processes per mode, median and p95 times were 18.8766 and 20.9800 ms for bare Node, 20.3999 and 32.7420 ms for direct extraction and 26.5441 and 36.8586 ms for verified lookup including source hashing. Median peak memory was 40.7109, 40.8398 and 46.6289 MiB respectively.
+With 10 fresh processes per mode, median and p95 times were 15.7711 and 18.4961 ms for bare Node, 15.7867 and 17.9602 ms for direct extraction and 21.5634 and 24.1946 ms for verified lookup including source hashing. Median peak memory was 41.7734, 41.9141 and 47.8438 MiB respectively.
 
-Warm medians of batch averages were 3.6269 µs for a text scan, 0.0358 µs for exact lookup with a verified digest in memory, 7.5831 µs for offline search and 153.7133 µs for an in-memory build through the package root. The experiment excludes a cached map baseline, Git calls, network access and database operations. The [0.11.0 measurements](UPGRADE.md#measuring-the-upgrade) used a different source and runtime.
+Warm medians of batch averages were 2.8468 µs for a text scan, 0.0252 µs for exact lookup with a verified digest in memory, 5.7983 µs for offline search and 105.2239 µs for an in-memory build through the package root. The experiment excludes a cached map baseline, Git calls, network access and database operations. The [0.11.0 measurements](UPGRADE.md#measuring-the-upgrade) used a different source and runtime.
 
 ### Known limits
 
