@@ -528,11 +528,15 @@ const status = await read(path, support, "returns.window@1");
 const hits = await search(path, support, "return policy", index);
 ```
 
-The last argument is optional. A trusted writer can run `const index = await kb.searchIndex(support)` after publishing. For a non-null index, `await writeSearchIndex(directory, index)` from the main package flushes a private temporary file and atomically publishes it under a content-specific name. Use a private directory. Keep the returned path and `index.digest` in trusted storage and switch to that pair only after success. An interrupted build leaves the previous file intact. Load the file as UTF-8 and pass `{ content, digest }` to search. If it is missing, omit the index. Never take either value from an agent. Indexes contain terms and keys. Remove superseded files after readers finish.
+The last argument is optional. A trusted writer can run `const index = await kb.searchIndex(support)` during a quiet period. For a non-null index, `await writeSearchIndex(directory, index)` from the main package flushes a private temporary file and atomically publishes it under a content-specific name. Use a private directory. Keep the returned path and `index.digest` in trusted storage and switch to that pair only after success. An interrupted build leaves the previous file intact. Load the file as UTF-8 and pass `{ content, digest }` to search. If it is missing, omit the index. Never take either value from an agent. Indexes contain terms and keys. Remove superseded files after readers finish.
 
 For project and shared knowledge, assign the caller only its own spaces, such as `["project:shop", "main"]`. Use `kb.search(support, query, { spaceFirst: true, index })` or `search(path, support, query, index, { spaceFirst: true })` to put project hits first, before applying the limit. Each result includes its space. Context accepts `spaceFirst` too.
 
-The shortcut covers current keyword search in non-erasable spaces. Corrections return current text and old phrases can find a successor. Read earlier versions with `kb.history(actor, key, { space })`. Saved results expire when a scheduled entry starts or ends, even without a write. Rebuild in the host after changes or during maintenance. The builder can return `null`, for example with overlapping keys or an embedder. A changed reader, schema, log hash, library version or damaged content causes a normal search. Results always come from live, permission-checked rows.
+The shortcut covers current keyword search in non-erasable spaces. Corrections return current text and old phrases can find a successor. Read earlier versions with `kb.history(actor, key, { space })`. The builder can return `null`, for example with overlapping keys or an embedder.
+
+When an ordinary edit ends the previous version's period, an index saved during the next minute can expire 60 seconds after that period ended, even without another write. Saving it halfway through that minute leaves at most 30 seconds. A scheduled start or end can invalidate it sooner. Rebuild in a quiet window once that minute has elapsed.
+
+Keep the index and its timing private. AKB falls back to ordinary search if the index expires, its content is damaged or the reader, schema, event hash or library version changes. Results always come from live, permission-checked rows.
 
 ### Bound a prompt and refresh a reader
 

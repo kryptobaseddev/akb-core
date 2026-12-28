@@ -54,6 +54,32 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   assert.equal(await kb.head(), head);
 });
 
+for (const [name, make] of Object.entries(DRIVERS)) test(name + " expires the saved index one minute after an ordinary edit without another event", async t => {
+  let ms = Date.parse("2026-04-02T00:00:00Z");
+  const kb = await Akb.open(await make(), { clock: () => new Date(ms) });
+  t.after(() => kb.close());
+  const key = "east.rate";
+  await kb.submit(owner, { reason: "seed", ops: [{ op: "create", key, kind: "fact", title: "Overnight express", data: { value: 9 } }] });
+  ms += 1000;
+  await kb.submit(owner, { reason: "edit", ops: [{ op: "update", key, base: 1, set: { title: "Morning delivery" } }] });
+  const index = await kb.searchIndex(desk), checkpoint = await kb.checkpoint();
+  assert.ok(index);
+  const load = t.mock.method(Kernel.prototype, "loadSearch");
+  ms += 59_999;
+  assert.deepEqual(await kb.search(desk, "morning", { index }), await kb.search(desk, "morning"));
+  assert.deepEqual(load.mock.calls.map(call => call.result), [true]);
+  ms++;
+  const fresh = await kb.search(desk, "morning");
+  assert.equal(fresh[0]?.citation, "east.rate@2");
+  assert.deepEqual(await kb.search(desk, "morning", { index }), fresh);
+  assert.equal(load.mock.callCount(), 1);
+  const rebuilt = await kb.searchIndex(desk);
+  assert.ok(rebuilt);
+  assert.deepEqual(await kb.search(desk, "morning", { index: rebuilt }), fresh);
+  assert.deepEqual(load.mock.calls.map(call => call.result), [true, true]);
+  assert.deepEqual(await kb.checkpoint(), checkpoint);
+});
+
 for (const [name, make] of Object.entries(DRIVERS)) test(name + " keeps ties independent of index insertion order", async t => {
   const kb = await Akb.open(await make());
   t.after(() => kb.close());
