@@ -2,7 +2,7 @@
 // The host owns this schema and plan. The library knows nothing of them, and the source is only ever read.
 import { hash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { AkbError, defineSchema, importRecords, type Actor, type Akb, type MigrationRecord, type Op, type Submission } from "../../src/index.ts";
+import { AkbError, defineSchema, importRecords, type Actor, type Akb, type Driver, type MigrationRecord, type Op, type Sql, type Submission } from "../../src/index.ts";
 import { MOST } from "../../src/limits.ts";
 import type { Json } from "../../src/schema.ts";
 import { MAX_TIME, canonical, digest as digestOf, sha256, toTime } from "../../src/util.ts";
@@ -159,6 +159,13 @@ export function instant(c: Cell | undefined, utc = false): string | undefined {
   } catch (e) { if (e instanceof AkbError) return undefined; throw e; }
 }
 const readable = (s: string) => s.replaceAll("\0", " ").replaceAll("{{", "{ {").replace(/\[(?=unavailable)/g, "(");
+
+/** The same database, counting every row it hands out. */
+export function counting(driver: Driver): { driver: Driver; rows: () => number } {
+  let rows = 0;
+  const counted = (db: Sql): Sql => ({ all: async (q, p) => { const found = await db.all(q, p); rows += found.length; return found; }, script: (q) => db.script(q) });
+  return { rows: () => rows, driver: { ...driver, read: (fn) => driver.read((db) => fn(counted(db))), write: (fn) => driver.write((db) => fn(counted(db))) } };
+}
 
 type Host = Akb<HostKinds>;
 type Piece = { rev: number; layer: number; from: string; to: string };
