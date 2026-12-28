@@ -552,6 +552,8 @@ Keep the index and its timing private. AKB falls back to ordinary search if the 
 
 To measure that fallback, a trusted host can call `await kb.search(support, query, { index }, onIndex)`. After a successful search the callback receives just one word. `used` includes an empty result, `bypassed` means no index was supplied or the search was ineligible, and `rejected` means validation failed and ordinary search ran. A denied or failed search sends nothing. AKB waits for the callback and ignores failures, so keep it quick. Keep this signal private. Agent tools and standalone readers never receive it.
 
+If your host's `savedIndex()` returns `{ digest: "", content: "" }` for a missing file, an eligible search reports `rejected`, so record the missing file separately and pass `index: null` for `bypassed`.
+
 ### Bound a prompt and refresh a reader
 
 `kb.context(support, { query, maxBytes })` fits whole entries into the UTF-8 byte limit, including separators. Budget separately for the returned metadata. If the visible pins cannot all fit, catch `PINNED_OVERFLOW` and raise the budget or stop. The first 32 omitted citations are in `left_out`. Pass `next_omission` as `omissionOffset` to get the next page. Keep the reader, time, query and store fixed. `omitted_count` counts examined omissions and `more` flags unexamined matches.

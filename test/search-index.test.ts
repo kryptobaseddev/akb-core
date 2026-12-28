@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Akb, type Actor } from "../src/index.ts";
+import { Akb, sqlite, type Actor } from "../src/index.ts";
 import { Kernel } from "../src/kernel.ts";
 import { DRIVERS } from "./drivers.ts";
 
@@ -10,25 +10,41 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   let ms = Date.parse("2026-04-02T00:00:00Z");
   const clock = () => new Date(ms), kb = await Akb.open(await make(), { clock });
   t.after(() => kb.close());
-  await kb.submit(owner, { reason: "seed", ops: [
+  const personal = { ...desk, spaces: ["user:sample"] };
+  await kb.submit({ ...owner, spaces: ["main", ...personal.spaces] }, { reason: "seed", ops: [
     { op: "create", key: "west.rate", kind: "fact", title: "Overnight express west", data: { value: 5 } },
     { op: "create", key: "east.rate", kind: "fact", title: "Overnight express east", data: { value: 9 } },
     { op: "create", key: "private.rate", kind: "fact", title: "Overnight voucher", audience: "restricted", data: { value: 3 } },
+    { op: "create", space: "user:sample", key: "sample.taste", kind: "preference", title: "Flavor", data: { topic: "taste", value: "tea" } },
   ] });
   const index = await kb.searchIndex(desk);
   assert.ok(index);
   assert.doesNotMatch(index.content, /private\.rate/);
   assert.ok(!Buffer.from(JSON.parse(index.content).data, "base64").includes("voucher"));
-  const check = async (query: string, opts: Parameters<typeof kb.search>[2], status: string) => {
+  const check = async (query: string, opts: Parameters<typeof kb.search>[2], status: string, actor: Actor = desk) => {
     const calls: string[][] = [];
-    const hits = await kb.search(desk, query, opts, (...args) => { calls.push(args); });
+    const hits = await kb.search(actor, query, opts, (...args) => { calls.push(args); });
     assert.deepEqual(calls, [[status]]);
-    assert.deepEqual(hits, await kb.search(desk, query, { ...opts, index: null }));
+    assert.deepEqual(hits, await kb.search(actor, query, { ...opts, index: null }));
     return hits;
   };
   await check("overnight", { index }, "used");
   for (const query of ["voucher", "nothing"]) assert.deepEqual(await check(query, { index }, "used"), []);
   await check("east", {}, "bypassed");
+  await check("east", { index: null }, "bypassed");
+  await check("east", { index: { digest: "", content: "" } }, "rejected");
+  assert.equal(await kb.searchIndex(personal), null);
+  assert.equal((await check("flavor", { index }, "bypassed", personal))[0]?.key, "sample.taste");
+  assert.deepEqual(await check("flavor", { index }, "used"), []);
+  const other = await Akb.open(sqlite(":memory:"), { clock });
+  t.after(() => other.close());
+  await other.submit(owner, { reason: "another store", ops: [
+    { op: "create", key: "east.rate", kind: "fact", title: "Voucher", data: { value: 6 } },
+  ] });
+  const foreign = await other.searchIndex(desk);
+  assert.ok(foreign);
+  assert.equal((await other.search(desk, "voucher", { index: foreign }))[0]?.key, "east.rate");
+  assert.deepEqual(await check("voucher", { index: foreign }, "rejected"), []);
   assert.deepEqual(await kb.search(desk, "east", { index }, async () => { throw new Error("offline"); }), await kb.search(desk, "east"));
   const load = t.mock.method(Kernel.prototype, "loadSearch");
   for (const query of ["overnight", "overnigt", "east", "voucher", "nothing"]) {
@@ -54,13 +70,13 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   assert.deepEqual(await kb.search(desk, "holiday", { index: scheduled }), []);
   assert.equal(load.mock.callCount(), 6);
   ms = Date.parse("2027-01-01T00:00:00Z");
-  assert.equal((await kb.search(desk, "holiday", { index: scheduled }))[0]?.key, "future.rate");
+  assert.equal((await check("holiday", { index: scheduled }, "rejected"))[0]?.key, "future.rate");
   assert.equal(load.mock.callCount(), 6);
   const active = await kb.searchIndex(desk);
   assert.ok(active);
   assert.deepEqual(await kb.search(desk, "holiday", { index: active }), await kb.search(desk, "holiday"));
   ms = Date.parse("2027-02-01T00:00:00Z");
-  assert.deepEqual(await kb.search(desk, "holiday", { index: active }), []);
+  assert.deepEqual(await check("holiday", { index: active }, "rejected"), []);
   assert.equal(load.mock.callCount(), 7);
   assert.equal(await kb.head(), head);
 });
