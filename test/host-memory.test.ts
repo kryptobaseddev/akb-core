@@ -1094,13 +1094,19 @@ if (process.argv[2] === "--carry") {
       }) as typeof kb.submit;
       change(s.path, sql);
       const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
-      // The first meets the end only when it writes, the second when it reads.
-      for (const time of ["at once", "again"]) {
+      // The first meets the end only when it writes, so its two ties still follow the source, where an end in whatever year closes them. The second reads the end,
+      // and they follow the row as the person left it: open again while it is in force, closed once it is over.
+      const ends = sql.includes("invalid_at"), ties = { "at once": [0, ends ? 2 : 0], again: [ends && from ? 2 : 0, !ends && !from ? 2 : 0], "a third time": [0, 0] };
+      let head: Awaited<ReturnType<typeof kb.head>> | undefined;
+      for (const [time, moved] of Object.entries(ties)) {
+        head = await kb.head();
         const done = await next();
         assert.ok(left, what);
-        assert.deepEqual([done.updated, done.conflicts.map((c) => c.row)], [0, [row]], what + ", " + time);
+        assert.deepEqual([done.updated, done.closed, done.conflicts.map((c) => c.row)], [...moved, [row]], what + ", " + time);
         assert.deepEqual(await stands(), left, what + ", " + time);
       }
+      // Then all is said, and a repeat writes nothing at all, not even a record of the carrier.
+      assert.deepEqual(await kb.head(), head, what);
       assert.equal(await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }), null, what);
       assert.deepEqual(await kb.verifyIntegrity(), []);
     }
@@ -1127,13 +1133,15 @@ if (process.argv[2] === "--carry") {
       const done = await next(), then = await stands();
       assert.ok(left, what);
       assert.deepEqual([done.made, done.updated, done.conflicts.map((c) => c.row)], [1, after ? 1 : 0, [row]], what);
-      // The successor stands by itself, and everything else is as the person left it.
+      // The successor stands by itself, and everything else is as the person left it: the library ties no successor to the row.
       const { [heir]: made, ...others } = then;
-      assert.deepEqual([made?.live.length, made?.heir, others], [1, "", left], what);
+      assert.deepEqual([made?.live.length, made?.heir, others[key]?.heir, others], [1, undefined, undefined, left], what);
       assert.equal(await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }), null, what);
       const again = await next();
       assert.deepEqual([again.made, again.updated, again.closed, again.conflicts.map((c) => c.row)], [0, 0, 0, [row]], what);
       assert.deepEqual(await stands(), then, what);
+      const head = await kb.head();
+      assert.deepEqual([(await next()).receipts, await kb.head()], [[], head], what);
       const proof = await prove(kb, loader, s.read());
       assert.deepEqual([proof.ok, proof.missing, proof.changed.map((c) => c.row)], [false, [], [row]], what);
       assert.deepEqual(await kb.verifyIntegrity(), []);
