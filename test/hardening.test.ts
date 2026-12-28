@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { describe, test } from "node:test";
 import Database from "better-sqlite3";
 import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, openAkb, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
@@ -312,20 +313,27 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   test("what two add to the same entry at the same moment both stays", async () => {
     const kb = await open(), bob: Actor = { ...bot, id: "bob", spaces: ["main"] }, valid = { from: "2097-01-01", to: "2098-01-01" }, source = "document:memo";
     const nouns = ["pallet", "carton", "drum", "crate", "barrel", "sack", "roll", "tube", "bucket", "ladder", "tarp", "trolley", "hammer", "cone", "rope", "fence", "valve", "ramp", "winch", "anvil"];
-    const learn = (when?: typeof valid) => (who: Actor, key: string, words: string): Promise<unknown> => kb.as(who).learn({ key, phrasings: [words], valid: when, source }), write = (when?: typeof valid) => (who: Actor, key: string, words: string): Promise<unknown> => kb.as(who).write({ key, asked_as: [words], ...when }, { source, why: "memo" });
-    const says = { "learn, with dates": learn(valid), learn: learn(), "write, with dates": write(valid), write: write() };
+    const learn = (when?: typeof valid) => (who: Actor, key: string, words: string): Promise<unknown> => kb.as(who).learn({ key, phrasings: [words], valid: when, source }), write = (when?: typeof valid) => (who: Actor, key: string, words: string, replaces?: string[]): Promise<unknown> => kb.as(who).write({ key, asked_as: [words], replaces, ...when }, { source, why: "memo" });
+    const stopped: Record<string, string> = {}, says = { "learn, with dates": learn(valid), learn: learn(), "write, with dates": write(valid), write: write() };
     for (const [n, [how, say]] of Object.entries(says).entries()) for (const [i, step] of (["_get", "history", "_edited", "_versions", "_submitAll"] as const).entries()) {
       const at = n * 5 + i, noun = nouns[at]!, key = `${noun}.weight`, [one, two] = [`heavy ${noun}`, `${noun} mass`], own = (kb[step] as (...a: unknown[]) => Promise<unknown>).bind(kb); await as(kb, olivia)(fact(key, 11 + at));
       // The other one comes right after the first read of this kind, or right before the change is sent.
       let met = false; const meet = async () => { if (!met) { met = true; await say(bob, key, one); } };
       Object.assign(kb, { [step]: async (...a: unknown[]) => { if (step === "_submitAll") await meet(); const out = await own(...a); await meet(); return out; } });
-      // `write` leaves it to its caller to send a change again.
-      try { await say(bot, key, two).catch(async (e: unknown) => { assert.ok(how.startsWith("write") && e instanceof AkbError && e.code === "STALE_BASE", String(e)); await say(bot, key, two); }); }
+      // `write` leaves it to its caller to send a change again, and stops where it finds a version for those dates that it would replace. Nothing is stored then.
+      try {
+        await say(bot, key, two).catch(async (e: unknown) => {
+          assert.ok(e instanceof AkbError, String(e)); stopped[`${how}, ${step}`] = e.code; assert.equal((await kb.history(olivia, key)).length, 2, `${how}, ${step}`);
+          if (e.code !== "CONFLICT") return say(bot, key, two);
+          assert.ok(e.message.endsWith(`This would replace that too. If it should, write to ${key}@1 with replaces: ["${key}@2"].`), e.message); return write(valid)(bot, `${key}@1`, two, [`${key}@2`]);
+        });
+      }
       finally { delete (kb as unknown as Record<string, unknown>)[step]; }
       // Without dates, `learn` needs no word from the engine about a version in force: that is the one it adds to.
       if (!met) { assert.deepEqual([how, step], ["learn", "_edited"]); await meet(); }
       const [last] = await kb.history(olivia, key); assert.deepEqual([[...last!.data.phrasings].sort(), last!.data.value], [[one, two].sort(), 11 + at], `${how}, ${step}`);
     }
+    assert.deepEqual(stopped, { "write, with dates, _edited": "CONFLICT", "write, with dates, _versions": "STALE_BASE", "write, with dates, _submitAll": "STALE_BASE", "write, _edited": "STALE_BASE", "write, _versions": "STALE_BASE", "write, _submitAll": "STALE_BASE" });
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
@@ -371,10 +379,12 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await refusal(kb.as(bot).write({ key: "lamp.power", asked_as: ["new watts"], from: "2099-06-15" }, how)); assert.deepEqual(await said("lamp.power"), had);
     // On a day when the one that is edited applies, it is added to, whatever is in force today.
     assert.equal((await kb.as(bot).learn({ key: "lamp.power", phrasings: ["new watts"], valid: { from: "2098-02-01" }, source: "memo" })).status, "published"); assert.deepEqual(await said("lamp.power"), [["watts as a rule", "new watts"], ...had]);
-    // It ends before the change is sent, which makes no new number. What comes back then is the newest text.
+    // It ends before the change is sent, which makes no new number. Either of two texts could come back then, so `learn` reads again and asks. What it offers adds to the one that is named.
     for (const key of ["ferry.toll", "dock.depth"]) { await put(fact(key, 11, says("as a rule"))); await put(change(key, 1, says("from then on"), { valid: { from: "2098-01-01" } })); }
     const ends = (key: string) => () => put({ op: "retire", key, base: 2 });
-    await meanwhile(kb, ends("ferry.toll"), () => kb.as(bot).learn({ key: "ferry.toll", phrasings: ["new fare"], valid: { from: "2097-01-01" }, source: "memo" })); assert.deepEqual(await said("ferry.toll"), [["from then on", "new fare"], ["from then on"], ["as a rule"]]);
+    const asks = await fails("CONFLICT", meanwhile(kb, ends("ferry.toll"), () => kb.as(bot).learn({ key: "ferry.toll", phrasings: ["new fare"], valid: { from: "2097-01-01" }, source: "memo" })));
+    assert.match(asks.message, /^ferry\.toll has ended, and either of two texts could come back\.\n[^]*\nWrite to ferry\.toll@2, or to ferry\.toll@1 with replaces: \["ferry\.toll@2"\]\.$/); assert.deepEqual(await said("ferry.toll"), [["from then on"], ["as a rule"]]);
+    await kb.as(bot).write({ key: "ferry.toll@2", asked_as: ["new fare"], from: "2097-01-01" }, how); assert.deepEqual(await said("ferry.toll"), [["from then on", "new fare"], ["from then on"], ["as a rule"]]);
     // `write` leaves it to its caller to read again.
     await fails("STALE_BASE", meanwhile(kb, ends("dock.depth"), () => kb.as(bot).write({ key: "dock.depth@1", asked_as: ["new draught"], from: "2097-01-01", replaces: ["dock.depth@2"] }, how))); assert.deepEqual(await said("dock.depth"), [["from then on"], ["as a rule"]]);
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
@@ -396,21 +406,24 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
       if (standing) await put(fact(key, 5, { ...says(rule), space, valid: times[standing] }));
       if (other) await put(standing ? change(key, 1, { ...says(works), ...whose }, other) : fact(key, 5, { ...says(works), ...whose, ...other }));
     }
-    now = "2026-12-01T10:00:00Z";
+    now = "2026-12-01T10:00:00Z"; const differs: string[] = [];
     for (const [i, { way, when, from, standing, temporary, hidden, ends }] of cases.entries()) {
-      const space = spaceOf(i), had = [...(temporary ? [[works]] : []), ...(standing ? [[rule]] : [])], send = () => ways[way]!(space, from), about = `${way} ${when}, standing ${standing}, temporary ${temporary}${hidden ? ", hidden" : ""}${ends ? ", ended meanwhile" : ""}`, list = async () => (await kb.history(olivia, key, { space })).map((x) => x.data.phrasings);
-      // Whoever may not read what is in force, or was written last where nothing is, adds to nothing.
-      if (hidden && !(standing === "in force" && temporary === "scheduled")) { await refusal(send()); assert.deepEqual(await list(), had, about); continue; }
-      // The lasting one, unless there is none, both are over and the temporary one is newer, or no date is given while the temporary one is in force.
-      let edited = !standing || (standing === "ended" && temporary === "ended") || (!from && temporary === "in force") ? works : rule;
-      if (!ends) await send();
-      else {
-        // What was read comes back where it is the newest text or was the last to apply, and otherwise the newest does.
-        if (temporary && standing !== "in force" && !(standing === "ended" && temporary === "scheduled")) edited = works;
-        await meanwhile(kb, () => put({ op: "retire", key, space, base: lasts(temporary) ? had.length : 1 }), send).catch(async (e: unknown) => { assert.ok(way === "write" && e instanceof AkbError && e.code === "STALE_BASE", `${about}: ${e}`); await send(); });
-      }
-      assert.deepEqual(await list(), [[edited, added], ...had], about);
+      const space = spaceOf(i), had = [...(temporary ? [[works]] : []), ...(standing ? [[rule]] : [])], send = () => ways[way]!(space, from), list = async () => (await kb.history(olivia, key, { space })).map((x) => x.data.phrasings);
+      // Whoever may not read what is in force, or was written last where nothing is, adds to nothing. Where both are over, either text could come back, so the caller is asked for one.
+      const refused = hidden && !(standing === "in force" && temporary === "scheduled"), asks = standing === "ended" && temporary === "ended";
+      // The lasting one, unless there is none or no date is given while the temporary one is in force.
+      const read = !standing || (!from && temporary === "in force") ? works : rule;
+      // Once someone has ended it, what was read comes back where it is the newest text or was the last to apply, and otherwise the newest does. The way the question offers first is the newest too.
+      const edited = asks || (ends && temporary && standing !== "in force" && !(standing === "ended" && temporary === "scheduled")) ? works : read;
+      const told = (sent: Promise<unknown>) => sent.then(() => "published", (e: unknown) => !(e instanceof AkbError) ? String(e) : e.code === "STALE_BASE" ? "read again" : e.code === "CONFLICT" && /has ended, and either of two texts could come back/.test(e.message) ? "asks" : refused ? "refused" : String(e));
+      const first = await told(ends ? meanwhile(kb, () => put({ op: "retire", key, space, base: lasts(temporary) ? had.length : 1 }), send) : send()), got: unknown[] = [first, await list()];
+      if (first === "read again") got.push(await told(send()), await list());
+      if (first === "asks") got.push(await told(kb.as(gus).write({ key: `${space}/${key}@2`, asked_as: [added], from }, { source: "document:memo", why: "memo" })), await list());
+      // `learn` reads again by itself.
+      const after = [[edited, added], ...had], want = refused ? ["refused", had] : asks ? ["asks", had, "published", after] : way === "write" && read !== edited ? ["read again", had, "published", after] : ["published", after];
+      if (!isDeepStrictEqual(got, want)) differs.push(`${way} ${when}, standing ${standing}, temporary ${temporary}${hidden ? ", hidden" : ""}${ends ? ", ended meanwhile" : ""}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
     }
+    assert.ok(!differs.length, `${differs.length} of ${cases.length} differ:\n${differs.join("\n")}`);
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
