@@ -69,21 +69,21 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ## What was measured
 
-### Read-only references in 0.11.0
+### Read-only references in 0.12.0
 
-All 15 section IDs and texts matched direct extraction from the public CLEO reference at `c04cc16a7c`. The 73,927-byte template produced 73,370 bytes of JSON, identical when rebuilt in reverse order.
+A fresh verified lookup took longer than reading the source directly. Repeated exact lookups were faster once the host had verified the source digest.
 
-We ran 20 fresh Node 26.12.1 processes per mode with a warm filesystem. Verified lookup includes reading and hashing the source and checking the artifact.
+The [Linux CI run at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812) used 10 fresh Node 24.24.0 processes per mode and 15 synthetic sections. All IDs and text matched direct extraction. Reversing the input order produced the same 67,356-byte artifact from 66,914 bytes of source. Verified lookup includes reading and hashing the source and checking the artifact.
 
 | Mode | Median ms | p95 ms | Median peak MiB |
 | --- | ---: | ---: | ---: |
-| Bare Node | 89.04 | 105.61 | 37.17 |
-| Read and scan text | 90.85 | 95.86 | 37.58 |
-| Verified lookup | 96.26 | 100.28 | 44.22 |
+| Bare Node | 15.8871 | 19.8691 | 40.7617 |
+| Read and scan text | 16.0176 | 18.6450 | 40.8828 |
+| Verified lookup | 22.7140 | 25.9157 | 46.5469 |
 
-In a running process, repeated scans of the template took 2.4554 µs per call and exact `get` took 0.0225 µs with an already verified source digest. The **109×** ratio applies only to these two warm operations. A fresh verified lookup took longer than reading the text directly. Offline search took 2.2558 µs and building the reference in memory took 203.6 µs. These are medians of batch averages. The comparison excludes a cached map, Git calls, network access and SQLite writes.
+In a running process, a text scan took 3.6574 µs, an exact `get` with a verified digest took 0.0273 µs, offline search took 7.7273 µs and an in-memory build via the package root took 139.6537 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
 
-After `npm run build`, run `node --no-warnings bench/reference.ts 20` for 15 synthetic sections or append the path to `packages/core/templates/CLEO-REFERENCE.md` from the indicated CLEO commit. The agent and database measurements below cover earlier releases.
+After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [0.11.0 measurements](docs/UPGRADE.md#measuring-the-upgrade) for the older public template. The agent and database measurements below cover earlier releases.
 
 ### What it costs an agent
 
@@ -367,7 +367,7 @@ Questions and entries of every audience are sent to the service you name. If it 
 
 Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
 
-Pin the package with `npm install --save-exact @cleocode/akb-core@0.11.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.12.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
 
 ```js
 import { writeReference } from "@cleocode/akb-core";
@@ -434,7 +434,7 @@ A host can compile approved sections directly. Here one UTF-8 source supplies on
 ```js
 import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { buildReference } from "@cleocode/akb-core";
+import { buildReference } from "@cleocode/akb-core/build-reference";
 import { openReference } from "@cleocode/akb-core/reference";
 import { referenceMcpServer } from "@cleocode/akb-core/mcp";
 
@@ -447,6 +447,10 @@ const procedure = reader.get("publish");
 const matches = reader.search("release checks", 3);
 const server = referenceMcpServer(reader);
 ```
+
+The standalone builder exports `buildReference` and `writeReference` and loads only Node built-ins. The package root still exports both functions with identical output. The reader at `@cleocode/akb-core/reference` exports only `openReference`.
+
+Installing the package still installs its dependencies. To isolate a build, copy `dist/build-reference.js` from the pinned tarball, retain the license notices, verify its SHA-256 against a trusted pin and load it as an ES module. The optional MCP server uses a separate package entry. Catch builder errors by `code` because the bundle has its own `AkbError` class.
 
 The standalone reader checks the pinned artifact hash on open, then calls the source function on open and every access to `ids`, `get` or `search`. The source digest alone cannot prove that an extractor supplied the right text. During the build, compare each returned section byte-for-byte with the canonical input and reject missing or extra IDs.
 
