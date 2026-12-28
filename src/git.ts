@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { buildReference } from "./build-reference.ts";
+import { buildReference } from "./reference-file.ts";
 import type { Actor } from "./engine.ts";
 import { MOST } from "./limits.ts";
 import { CALLERS, GIT_COMMIT, KEY, PUBLIC, REFERENCE_FILE, SHA256_HEX, STORE_FILE, cite, named } from "./names.ts";

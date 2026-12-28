@@ -1,6 +1,6 @@
 export * from "./engine.ts";
 export { writeSearchIndex } from "./write-index.ts";
-export { buildReference, writeReference, type ReferenceFile } from "./build-reference.ts";
+export { buildReference, writeReference, type ReferenceFile } from "./reference-file.ts";
 export type { Section } from "./reference-format.ts";
 export { sqlite, betterSqlite3, postgres, type Driver, type Sql } from "./driver.ts";
 export { Schema, SchemaFile, defineKind, defineSchema, generateTypes, parseSchema } from "./schema.ts";

@@ -42,6 +42,10 @@
       "types": "./dist/reference.d.ts",
       "default": "./dist/reference.js"
     },
+    "./build-reference": {
+      "types": "./dist/build-reference.d.ts",
+      "default": "./dist/build-reference.js"
+    },
     "./read": {
       "types": "./dist/read.d.ts",
       "default": "./dist/read.js"

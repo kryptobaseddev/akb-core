@@ -24,7 +24,8 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/agent.ts` | One caller's view: `ask`, `read`, `write` with its merge, `changes`, `todo`, `kinds`, and `learn`, `remember`, `recall`, `promote` |
 | `src/brief.ts` | Entries, changes and history in as few words as an agent needs |
 | `src/tools.ts`, `src/mcp.ts` | The four default tools, compact dispatcher and thirteen full tools, shared with MCP |
-| `src/read.ts`, `scripts/build-read.ts` | Single-file reader for live SQLite stores |
+| `src/read.ts`, `scripts/build-read.ts` | Single-file reader for live SQLite stores, and the script that bundles each standalone file |
+| `src/reference-file.ts`, `src/build-reference.ts` | Builds and publishes reference files, and its standalone entry. Library code imports the first, never the entry |
 | `src/search-index.ts`, `src/write-index.ts` | Private index publication and validation against the store and schedule |
 | `src/reconcile.ts`, `src/migration.ts` | Offline publication plans and repeatable source imports |
 | `src/public.ts` | Public knowledge over plain HTTP: read only, nobody signed in |
