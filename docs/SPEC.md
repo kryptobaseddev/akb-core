@@ -476,6 +476,19 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 **Agents must never open the database directly.** They go through the library or the MCP server, because that is where identity and audience are enforced. Neither database applies those limits by itself in this version.
 
+### The engine as one file
+
+`@cleocode/akb-core/engine-file` holds `Akb`, `sqlite`, `defineSchema`, `importRecords`, `AkbError` and their types for a host whose own dependencies conflict with the package's. It imports only Node built-ins, carries its own Zod and Ajv, and works on SQLite. Vendor `dist/engine-file.js` as `.mjs`, pin its SHA-256 and keep the licence notices at its end. Use one copy for a store you have open: check errors by `code`, and never pass its `Akb` to a function of the main package. The file has no types of its own, so by itself a strict TypeScript project reports TS7016. The declarations are in the package and refer to Zod and Ajv. To use them, install the package as a development dependency and put `export * from "@cleocode/akb-core/engine-file"` in `engine-file.d.mts` beside the file. That brings those dependencies back, for development only, and npm keeps the package's Zod apart from yours when the versions do not fit. `npm run try` checks this with a host on Zod 4.3.6. Ajv compiles kinds with `new Function`, so a host that forbids code generation from strings can neither open a store with custom kinds nor create or change entries, the same as with the main package.
+
+It leaves out `defineKind`, which would read your Zod objects with another copy of Zod. A kind is plain data, with each field as JSON Schema. Write it by hand, or generate it once with your own Zod 4 and commit the result as plain data. Another Zod version may write different JSON Schema, which changes the schema's digest and stops `Akb.open` with `SCHEMA_DRIFT`. The digest is tested to equal that of `defineKind` only with the Zod version in this package's lockfile.
+
+```ts
+// Run once and commit what it gives. Zod leaves out an empty `required`, and defineKind writes [].
+const { properties: fields, required = [] } = JSON.parse(JSON.stringify(z.toJSONSchema(Assay, { io: "input" })));
+
+const schema = defineSchema({ name: "lab", version: "1.0.0", extends: "akb-core", kinds: { assay: { identity: ["compound", "lot"], review_days: 90, fields, required } } });
+```
+
 ### Short-lived readers
 
 The single-file `@cleocode/akb-core/read` entry point opens an existing SQLite file read-only and follows the live WAL. `get` and citation checks fetch only the relevant rows. `search` can take an optional index produced by `kb.searchIndex(actor)`. The host stores the private contents and protects the digest separately. The digest binds the contents to the reader, schema, release and event hash. A mismatch or backwards clock means a normal search. A hit loads the live rows in the same read transaction that checked the event hash and applies the ordinary visibility rules. The saved index is disposable. It covers current keyword search in the caller's non-erasable spaces. The index holds terms and postings. Only current documents have result keys. A superseded phrase can score its active successor. Historical revisions stay available to `history`. At the next start or end of a period, or as a recent revision leaves the search statistics, the image expires without a write. A host can rebuild in its own maintenance pass. The builder returns `null` for an embedder, overlapping visible keys in different spaces or unsupported scopes. With `spaceFirst`, live and indexed searches prioritize the caller's ordered spaces, with shared `main` last. Grouping precedes the limit and preserves relevance within each space. Results name the resolved space. The host assigns an exact project space and `main` to a project reader.

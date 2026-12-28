@@ -26,6 +26,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `src/tools.ts`, `src/mcp.ts` | The four default tools, compact dispatcher and thirteen full tools, shared with MCP |
 | `src/read.ts`, `scripts/build-read.ts` | Single-file reader for live SQLite stores, and the script that bundles each standalone file |
 | `src/reference-file.ts`, `src/build-reference.ts` | Builds and publishes reference files, and its standalone entry. Library code imports the first, never the entry |
+| `src/engine-file.ts` | Entry of the one-file engine that hosts vendor. The library never imports it |
 | `src/search-index.ts`, `src/write-index.ts` | Private index publication and validation against the store and schedule |
 | `src/reconcile.ts`, `src/migration.ts` | Offline publication plans and repeatable source imports |
 | `src/public.ts` | Public knowledge over plain HTTP: read only, nobody signed in |
@@ -40,7 +41,7 @@ Building needs Rust (`rustup target add wasm32-unknown-unknown`). Using the pack
 | `docs/UPGRADE.md` | What a release changes for programs, and how to go back |
 | `src/names.ts` | Shared words and shapes: keys, citations, spaces, fixed lists |
 | `src/cli.ts` | A thin wrapper. No rules live here |
-| `bench/cold.ts` | Fresh processes paired with empty Node. Run after building against `dist/index.js` or `dist/read.js` |
+| `bench/cold.ts` | Fresh processes paired with empty Node. Run after building against `dist/index.js`, `dist/engine-file.js` or `dist/read.js` |
 | `bench/agents.ts` | Paired agent jobs. Use `--compact` to exercise prompt-first routing and the single tool |
 
 ## Rules that must stay true

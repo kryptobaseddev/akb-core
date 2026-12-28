@@ -1,3 +1,9 @@
+# From 0.12 to the next release
+
+Nothing in an existing program has to change. The database format stays the same.
+
+- `@cleocode/akb-core/engine-file` is new: `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError` as one file, for a host whose own dependencies conflict with ours. Vendor `dist/engine-file.js` like the reference builder: verify its SHA-256 against a trusted pin and keep the license notices. Stores move freely between it and the main package of the same release. It has no `defineKind`: see [how to describe kinds with your own Zod](SPEC.md#the-engine-as-one-file).
+
 # From 0.11 to 0.12
 
 Pin `npm install --save-exact @cleocode/akb-core@0.12.0`. Existing programs can keep their imports. Database format 2 and reference format 1 need no migration. Rebuild saved private search indexes on upgrade and rollback because the package version is part of their digest.

@@ -1,5 +1,6 @@
 // Compile-time checks: each marked line must be an error, or `npm run check` fails.
 import { Akb, akbTools, evaluate, exportBundle, openAkb, postgres, type Actor, type AkbAgent, type Driver } from "../src/index.ts";
+import * as vendored from "../src/engine-file.ts";
 import { akbHttp, akbMcpServer } from "../src/mcp.ts";
 import { akbPublic } from "../src/public.ts";
 import { akbReview } from "../src/review.ts";
@@ -72,6 +73,14 @@ export async function since08(driver: Driver, given: Record<string, unknown>, ce
   akbTools(own, actor); akbPublic(own, {}); akbMcpServer(own, actor); akbHttp(own, { authenticate: () => actor }); akbReview(own, { authenticate: () => actor });
   await exportBundle(own, actor, { name: "n", version: "1.0.0" }); await evaluate(own, actor, [{ ask: "q", expect: "k" }]);
   return Akb.restore<Mine>(driver, { tables: cells });
+}
+/** A host without this package's Zod writes the fields of its kinds as JSON Schema. */
+export async function vendoring() {
+  const schema = vendored.defineSchema({ name: "lab", version: "1.0.0", extends: "akb-core",
+    kinds: { assay: { identity: ["compound"], required: ["compound"], fields: { compound: { type: "string" }, purity: { type: "number", minimum: 0, maximum: 100 } } } } });
+  const own = await vendored.Akb.open<vendored.CoreKinds & { assay: { compound: string; purity?: number } }>(vendored.sqlite("lab.db"), { schema });
+  return vendored.importRecords(own, actor, "first", [{ id: "1", date: "2024-01-01", sources: [{ type: "document", ref: "Lab book" }],
+    entry: { key: "assay.cobalt", kind: "assay", title: "Cobalt salt", data: { compound: "Cobalt salt" } } }]);
 }
 /** Drivers whose parameters and rows say nothing about what they hold. */
 export const plain: Driver = {
