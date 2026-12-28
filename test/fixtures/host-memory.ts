@@ -10,10 +10,10 @@ import { MAX_TIME, canonical, digest as digestOf, sha256, toTime } from "../../s
 export const GLOBAL_SPACE = "shared:host", BATCH = 250;
 /** What an entry holds beside its text and its source row: a standing, and the keys it names. */
 const ROOM = 1_000;
-/** Where the secret of a space, the receipts of its carries, and the list of rows whose bytes here are out of date stand. */
-export const SECRET = "host.secret", RECEIPT = "host.receipt.", OUTDATED = "host.outdated";
-/** How many ids or keys one record holds. */
-const LINES = 10_000;
+/** Where the secret of a space, the receipts of its carries, and the digest of every row at the last carry stand. */
+export const SECRET = "host.secret", RECEIPT = "host.receipt.", LEDGER = "host.ledger";
+/** How many ids one receipt holds, and about how many rows one part of the ledger. */
+const LINES = 10_000, SHARE = 500;
 
 /** Proposed and unverified rows are never told as accepted ones. */
 export const STANDINGS = ["proposed", "accepted", "superseded", "invalidated", "unverified"] as const;
@@ -42,7 +42,7 @@ export const HOST_SCHEMA = defineSchema({
       // Hence every tie is restricted, and only `graph` tells readers of it, once it has asked whether they may know both ends. `level` is the rest of what decides.
       fields: { edge: text, live: { type: "boolean" }, level: { enum: ["internal", "personal", "restricted"] }, from: link, to: link, from_outside: text, to_outside: text, origin },
     },
-    memory_record: { description: "What the carrier keeps for itself: which changes are its own, and which rows are out of date here", spaces: ["project", "shared"], required: ["text"], fields: { text } },
+    memory_record: { description: "What the carrier keeps for itself: which changes are its own, and what the source held at the last carry", spaces: ["project", "shared"], required: ["text"], fields: { text } },
     memory_secret: { description: "What the names of ties are made with, so that nobody can work out from one what it ties", spaces: ["project", "shared"], required: ["text"], fields: { text } },
   },
 });
@@ -160,51 +160,85 @@ export type Stand = { key: string; kind: string; title: string; audience: string
 /** A change of the carrier: "w" for one that wrote, "c" for one that closed. A closing says only who may read, not what is said, so it never counts as having written a row again. */
 type Use = "w" | "c";
 type Book = { seed: string; done: boolean; /** The use and id of every change set. */ ids: string[] };
+/** The digest of each row as the source held it at the last carry, by key. One that could not follow has a "-" before it. */
+type Ledger = { [key: string]: string };
 export type Standing = { space: string; secret: string; now: string; person: boolean; all: Map<string, Stand>;
+  /** Who carries here, as the host says. Nothing in the store decides that. */ carrier: string;
+  /** Records in this space that the carrier did not write, or that do not hold together. Nothing in them counts. */ refused: Finding[]; /** Whether one of the carrier's own is among them, so that what it knew is not known. */ damaged: boolean;
   /** The receipts this actor began and never finished, with what was found of them. */ open: { key: string; base: number; book: Book }[]; /** Whether anyone has such a receipt. */ unfinished: boolean;
   /** The carrier's own changes that count now, newest first. */ own: string[]; /** What became of each change this actor sent under a key. */ sent: Map<string, string>;
-  /** Keys whose bytes here are not what the source held at the last carry. */ outdated: { list: string[]; /** The last revision of each record of them. */ revs: Map<string, number> } };
+  ledger: Ledger; /** Every record that stands, with its last revision and what it says. */ records: Map<string, { rev: number; text: string }> };
 const inForce = (s: Stand, now: string) => s.pieces.some((p) => p.from <= now && now < p.to);
 /** The library does not edit an entry whose successor has taken over. */
 const frozen = (s: Stand, now: string) => !!s.successor && !s.pieces.some((p) => p.to > now);
 
 /** Who may be told of an entry. For a tie its own field says so, beside its ends. */
 const openTo = (s: Stand) => s.kind === "memory_edge" ? String(s.data.level) : s.audience;
-/** A key for sending that only the holder of the secret can make, so a change can be told as the carrier's own when a crash kept its id from the receipt. */
-const signed = (secret: string, use: Use, what: string) => use + what + sha256(secret + "\n" + use + what);
-/** The names of the imports of one carry, in order. */
-const batchOf = (seed: string, n: number) => sha256(seed + " import " + n), importRun = (author: string, batch: string) => "migration-" + digestOf([author, batch]);
-const recordKey = (start: string, name: string, n: number) => start + (n || start === RECEIPT ? (start === RECEIPT ? "" : ".") + lettered(name + " " + n) : "");
+/** What only the holder of the secret of a space can make. */
+const signed = (secret: string, ...what: string[]) => sha256(JSON.stringify([secret, ...what]));
+/** Every entry a change set touches, with its space. */
+const touched = (ops: unknown[]) => [...new Set(ops.map(fields).flatMap((o) => [o, ...Array.isArray(o?.replaces) ? o.replaces.map(fields) : []]).map((o) => String(o?.space ?? "main") + "/" + String(o?.key)))].sort();
+/** The mark each change of the carrier carries among its sources. It binds the change to the space, the carry, what it does, all it touches and the one key it was sent under, so no other change can pass for it. */
+const markOf = (secret: string, seed: string, use: Use, sent: string, entries: string[]) => signed(secret, "change", seed, use, sent, ...entries);
+/** A record with its signature, which binds it to its own name. */
+const sealed = (secret: string, key: string, says: Book | Ledger) => { const body = canonical(says); return JSON.stringify({ body, sign: signed(secret, "record", key, body) }); };
+const parse = (s: string): unknown => { try { return JSON.parse(s); } catch { return undefined; } };
+const fields = (x: unknown): Record<string, unknown> | undefined => typeof x === "object" && x !== null && !Array.isArray(x) ? x as Record<string, unknown> : undefined;
+/** What a record says, if the carrier signed it under this name. */
+function unsealed(secret: string, key: string, text: string): Record<string, unknown> | undefined { const r = fields(parse(text)); return typeof r?.body === "string" && r.sign === signed(secret, "record", key, r.body) ? fields(parse(r.body)) : undefined; }
+function bookOf(x: Record<string, unknown> | undefined): Book | undefined { return typeof x?.seed === "string" && typeof x.done === "boolean" && Array.isArray(x.ids) && x.ids.every((i): i is string => typeof i === "string" && /^[wc]./.test(i)) ? { seed: x.seed, done: x.done, ids: [...x.ids] } : undefined; }
+/** The run `importRecords` gives a batch, on which it bases the keys it sends under. */
+const importRun = (author: string, batch: string) => "migration-" + digestOf([author, batch]);
+const receiptKey = (seed: string, n: number) => RECEIPT + lettered(seed + " " + n);
 
-/** What one scope of the AKB holds. Only for whoever may read everything. */
-export async function standing(kb: Host, actor: Actor, scope: string): Promise<Standing> {
+/** What one scope of the AKB holds. Only for whoever may read everything. The host says who carries: the store holds names that anyone could write. */
+export async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.id): Promise<Standing> {
   const space = spaceOf(scope), now = new Date().toISOString();
   if (!kb.schema.canRead(actor.audience, "restricted")) throw new AkbError("DENIED", "only whoever may read everything carries, proves or closes");
-  const secret = (await kb.history(actor, SECRET, { space })).at(-1)?.data.text, { tables } = await kb.dump(), all = new Map<string, Stand>();
+  const { tables } = await kb.dump(), all = new Map<string, Stand>();
   const by = <T,>(list: T[] | undefined, key: (x: T) => unknown) => { const m = new Map<unknown, T[]>(); for (const x of list ?? []) { const k = key(x), l = m.get(k); if (l) l.push(x); else m.set(k, [x]); } return m; };
   const revs = by(tables.akb_revision, (r) => r.entry_id), pubs = by(tables.akb_publication, (p) => p.entry_id), heirs = by(tables.akb_successor, (s) => s.entry_id), sets = by(tables.akb_changeset, (c) => c.published_seq), names = new Map<unknown, string>(tables.akb_entry?.map((e) => [e.id, String(e.key)]));
-  // A run is a label anyone may use. What is the carrier's own is told by the ids in its private receipts, and only for changes by the author of that receipt.
-  const key = typeof secret === "string" ? secret : "", uses = new Map<string, Use>(), open: Standing["open"] = [], outdated: Standing["outdated"] = { list: [], revs: new Map() }, ids = new Map((tables.akb_changeset ?? []).map((c) => [String(c.id), c]));
-  let unfinished = false;
+  // A run, a name and a shape are what anyone may use. So a record counts only if the carrier alone wrote it and it is signed, and a change only if the
+  // carrier sent it and it bears the mark of that receipt, which holds for this space and these entries.
+  const uses = new Map<string, Use>(), open: Standing["open"] = [], refused: Finding[] = [], records: Standing["records"] = new Map(), ledger: Ledger = {}, changes = tables.akb_changeset ?? [], ids = new Map(changes.map((c) => [String(c.id), c]));
+  const authors = new Map(changes.map((c) => [c.id, c.author_kind === "agent" ? "" : String(c.author_id)])), kept: { key: string; rev: number; text: string; own: boolean; before: string[] }[] = [];
+  let secret = "", unfinished = false, damaged = false;
   for (const e of tables.akb_entry ?? []) {
-    const versions = e.space === space && e.kind === "memory_record" ? (revs.get(e.id) ?? []).sort((a, b) => Number(a.rev) - Number(b.rev)) : [], last = versions.at(-1);
-    if (!last || last.audience !== "restricted") continue;
-    const says = (JSON.parse(String(last.data)) as { text: string }).text, at = String(e.key), author = String(last.author_id);
-    if (at.startsWith(OUTDATED)) { outdated.list.push(...JSON.parse(says) as string[]); outdated.revs.set(at, Number(last.rev)); continue; }
-    if (!at.startsWith(RECEIPT) || versions.some((v) => v.author_id !== last.author_id)) continue;
-    const book = JSON.parse(says) as Book;
-    if (!book.done) {
-      // The carrier was stopped before it could write the ids down. Its imports have names made from the seed, and everything else a signed key.
-      const mine = (tables.akb_changeset ?? []).filter((c) => c.author_id === last.author_id), runs = new Set(mine.map((c) => c.run)), imports = new Set<unknown>();
-      for (let n = 0, run = importRun(author, batchOf(book.seed, 0)); runs.has(run); run = importRun(author, batchOf(book.seed, ++n))) imports.add(run);
-      for (const c of mine) {
-        const sent = String(c.idempotency_key ?? ""), use = sent[0] === "c" ? "c" : "w";
-        if (imports.has(c.run) && sent.startsWith(c.run + "-")) book.ids.push("w" + c.id); else if (sent.length === 129 && sent === signed(key, use, sent.slice(1, 65))) book.ids.push(use + c.id);
-      }
-      unfinished = true;
-      if (author === actor.id) open.push({ key: at, base: Number(last.rev), book });
+    if (e.space !== space || e.key !== SECRET && e.kind !== "memory_record") continue;
+    const versions = (revs.get(e.id) ?? []).map((v) => ({ id: v.id, rev: Number(v.rev), own: authors.get(v.changeset_id) === carrier && v.audience === "restricted", text: String(fields(parse(String(v.data)))?.text) })).sort((a, b) => a.rev - b.rev);
+    const live = new Set((pubs.get(e.id) ?? []).filter((p) => p.retired_seq === null && String(p.valid_to) > now).map((p) => p.revision_id)), said = versions.filter((v) => live.has(v.id)).at(-1) ?? versions.at(-1);
+    if (!said) continue;
+    if (e.key !== SECRET) kept.push({ key: String(e.key), rev: said.rev, text: said.text, own: said.own, before: versions.filter((v) => v.own).map((v) => v.text) });
+    else if (said.own && e.kind === "memory_secret") secret = said.text;
+    else throw new AkbError("CONFLICT", "the secret of this space is not the carrier's own; nothing here can be told as carried");
+  }
+  const owns = (c: typeof changes[number], seed: string, use: Use) => {
+    if (c.author_id !== carrier || c.author_kind === "agent") return false;
+    const ops = parse(String(c.ops)), evidence = parse(String(c.evidence)), sent = c.idempotency_key;
+    if (!Array.isArray(ops) || !Array.isArray(evidence) || typeof sent !== "string") return false;
+    const entries = touched(ops);
+    return entries.every((k) => k.startsWith(space + "/")) && evidence.some((x) => fields(x)?.ref === markOf(secret, seed, use, sent, entries));
+  };
+  for (const { key, rev, text, own, before } of kept) {
+    const says = own && secret ? unsealed(secret, key, text) : undefined, book = key.startsWith(RECEIPT) ? bookOf(says) : undefined;
+    if (says && key.startsWith(LEDGER) && Object.values(says).every((d) => typeof d === "string")) { Object.assign(ledger, says); records.set(key, { rev, text }); continue; }
+    if (!book) {
+      refused.push({ row: key, what: "is a record that the carrier did not write or sign, so it counts for nothing" });
+      // One that it did sign once is worse than a stranger's: what it said is lost until someone undoes the change.
+      if (before.some((t) => unsealed(secret, key, t))) damaged = true;
+      continue;
     }
-    for (const x of book.ids) if (ids.get(x.slice(1))?.author_id === last.author_id) uses.set(x.slice(1), x[0] === "c" ? "c" : "w");
+    records.set(key, { rev, text });
+    if (!book.done) {
+      // The carrier was stopped before it could write the ids down. The marks tell which changes are of this carry.
+      for (const c of changes) for (const use of ["w", "c"] as const) if (owns(c, book.seed, use)) book.ids.push(use + String(c.id));
+      unfinished = true;
+      if (carrier === actor.id) open.push({ key, base: rev, book });
+    }
+    for (const x of book.ids) {
+      const use = x[0] === "c" ? "c" : "w", id = x.slice(1), c = ids.get(id);
+      if (c && owns(c, book.seed, use)) uses.set(id, use); else refused.push({ row: key, what: "names a change that is not of this carry, so that change is left alone: " + id });
+    }
   }
   for (const e of tables.akb_entry ?? []) {
     if (e.space !== space || e.key === SECRET || e.kind === "memory_record") continue;
@@ -224,9 +258,8 @@ export async function standing(kb: Host, actor: Actor, scope: string): Promise<S
     all.set(String(e.key), { key: String(e.key), kind: String(e.kind), title: String(said.title), audience: String(said.audience), bare: said.tags === "[]" && Number(said.pinned) === 0, data: JSON.parse(String(said.data)) as Json,
       base: open.length ? Math.max(...open) : Number(last.rev), last: Number(last.rev), pieces: pieces.map(({ id: _, ...p }) => p), ...(heir ? { successor: heir } : {}), foreign: theirs > ours });
   }
-  outdated.list.sort();
   const own = [...uses.keys()].map((id) => ids.get(id)!).filter((c) => c.status === "published" && c.undone_seq === null).sort((a, b) => Number(b.published_seq) - Number(a.published_seq)).map((c) => String(c.id));
-  return { space, secret: key, now, person: actor.kind === "human", all, open, unfinished, own, outdated, sent: new Map((tables.akb_changeset ?? []).flatMap((c) => c.author_id === actor.id && c.idempotency_key ? [[String(c.idempotency_key), String(c.status)] as const] : [])) };
+  return { space, secret, now, person: actor.kind === "human", all, carrier, refused, damaged, open, unfinished, own, ledger, records, sent: new Map((tables.akb_changeset ?? []).flatMap((c) => c.author_id === actor.id && c.idempotency_key ? [[String(c.idempotency_key), String(c.status)] as const] : [])) };
 }
 
 /** How one source row has to stand in the AKB. */
@@ -300,21 +333,24 @@ export function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Stand
     for (let one = r; one && !stays.has(one); one = next.get(one)) stays.set(one, "is in a circle of successors");
   }
 
-  /** Who may read a row, as the source says. A tie is as private as its more private end. An end that should be here and is not may have been private. */
-  const level = (r: Carried, deep = 0): Level => {
-    if (r.plan.as !== "entry" || r.plan.closed?.(r.row) || deep > LEVELS.length) return "restricted";
-    const about = r.plan.about?.(r.row), end = about && where(about);
-    return about ? strictest(r.plan.level, "outside" in about ? about.level : end && !stays.has(end) ? known(keyFor(end), deep + 1) : "restricted") : r.plan.level;
+  /**
+   * Who may read a row, as the source says. A tie is as private as its more private end. What repeats something of another entry holds a copy of its
+   * words, which would still be found after someone restricted that entry by itself. So a copy is for nobody but whoever reads everything.
+   */
+  const level = (r: Carried): Level => {
+    if (r.plan.as !== "entry" || r.plan.closed?.(r.row)) return "restricted";
+    const about = r.plan.about?.(r.row);
+    return about ? strictest(r.plan.level, "outside" in about ? about.level : "restricted") : r.plan.level;
   };
   /** Opening something to more readers needs a person, so until one agrees it stays as closed as it is. */
-  const waits = (r: Carried, s: Stand | undefined, deep = 0) => !person && !!s && stricter(s.audience, level(r, deep));
+  const waits = (r: Carried, s: Stand | undefined) => !person && !!s && stricter(s.audience, level(r));
   /** The key of what the library says, or will say, replaced a row. */
   const heirs = new Map<Carried, string>();
   const heirOf = (key: string) => all.get(key)?.successor ?? (rows.has(key) ? heirs.get(rows.get(key)!) : undefined);
   /** Who may know of an entry as it will stand, or of what it leads to. */
-  const known = (key: string, deep = 0): Level => {
+  const known = (key: string): Level => {
     const r = rows.get(key), s = all.get(key), heir = heirOf(key);
-    return strictest(r ? level(r, deep) : "internal", ...(s && (!r || s.foreign || waits(r, s, deep)) ? [s.audience] : []), ...(heir ? [known(heir, deep)] : []));
+    return strictest(r ? level(r) : "internal", ...(s && (!r || s.foreign || waits(r, s)) ? [s.audience] : []), ...(heir ? [known(heir)] : []));
   };
   for (const [r, heir] of next) {
     if (stays.has(r)) continue;
@@ -382,16 +418,21 @@ function differs(w: Want, s: Stand): string[] {
   return out;
 }
 type Origin = { scope: string; table: string; id: string[]; cells: Row };
-/** The source row an entry was made from. Undefined for what the host's people wrote here themselves. */
+/** The source row an entry says it was made from. Undefined where it says no such thing. Anyone who may edit it could have written that, so it proves nothing by itself. */
 function originOf(s: Stand): Origin | undefined {
-  const { origin } = s.data;
-  if (typeof origin !== "string" || !origin.startsWith("{")) return undefined;
-  try { const o = JSON.parse(origin) as Partial<Origin>; return typeof o.scope === "string" && typeof o.table === "string" && Array.isArray(o.id) && o.cells ? o as Origin : undefined; } catch { return undefined; }
+  const o = typeof s.data.origin === "string" ? fields(parse(s.data.origin)) : undefined, cells = fields(o?.cells);
+  if (!o || !cells || typeof o.scope !== "string" || typeof o.table !== "string" || !Array.isArray(o.id) || !o.id.every((x): x is string => typeof x === "string")) return undefined;
+  const row: Row = {};
+  for (const [c, v] of Object.entries(cells)) { if (v !== null && typeof v !== "string") return undefined; row[c] = v; }
+  return { scope: o.scope, table: o.table, id: o.id, cells: row };
 }
+const digestIn = (s: Stand) => sha256(String(s.data.origin));
+/** The row an entry stands for, by a name that its own key bears out. Otherwise only the key is known. */
+const rowOf = (s: Stand, secret: string) => { const o = originOf(s); return o && s.key === (s.kind === "memory_edge" ? tieKey(o, secret) : keyOf(o, s.kind)) ? identityText(o) : s.key; };
 /** What stands here for a row the source no longer has. */
-const gone = (scope: string, wants: Map<string, Want>, held: Held[], all: Map<string, Stand>) => {
-  const here = new Set([...wants.keys(), ...held.map((h) => identityText(h.row.identity))]);
-  return [...all.values()].flatMap((s) => { const o = s.pieces.length ? originOf(s) : undefined, me = o?.scope === scope ? identityText(o) : undefined; return me !== undefined && !here.has(me) ? [me] : []; });
+const gone = (scope: string, wants: Map<string, Want>, held: Held[], { all, ledger, secret }: Standing) => {
+  const here = new Set([...[...wants.values()].map((w) => w.key), ...held.flatMap((h) => h.key ?? [])]);
+  return [...all.values()].filter((s) => s.pieces.length && !here.has(s.key) && (s.key in ledger || originOf(s)?.scope === scope)).map((s) => ({ key: s.key, row: rowOf(s, secret) }));
 };
 
 export type Receipt = { run: string; ids: string[]; pending: number };
@@ -400,7 +441,7 @@ const REPLACED = "was replaced here, and the library edits nothing that was repl
 /** Whether what was carried of a row that is held now is out of everyone's way. */
 const putAway = (h: Held, s: Stand) => openTo(s) === "restricted" && (s.foreign || s.kind === "memory_edge" || s.data.standing === h.standing);
 /** Closes entries to all but whoever sees everything, each together with every tie that names it and every copy of what it says, in one change. Gives those the library does not let anyone edit. */
-async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys: string[], opts: { run?: string; /** Called before anything is written. Gives the key to send it under. */ begin?: () => Promise<string>; /** What some of them read as from now on. */ standing?: Map<string, Held["standing"]> } = {}): Promise<Sent & { left: string[]; closed: string[] }> {
+async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys: string[], opts: { run?: string; /** Called before anything is written. Gives the key to send it under, and its mark. */ begin?: (entries: string[]) => Promise<{ sent: string; mark: string }>; /** What some of them read as from now on. */ standing?: Map<string, Held["standing"]> } = {}): Promise<Sent & { left: string[]; closed: string[] }> {
   const naming = new Map<string, Stand[]>(), todo = new Set(keys), ops: Op<HostKinds>[] = [], left: string[] = [], done: Stand[] = [];
   for (const s of all.values()) for (const f of ["from", "to", "about"]) for (const k of Array.isArray(s.data[f]) ? s.data[f] : []) naming.set(String(k), [...naming.get(String(k)) ?? [], s]);
   for (const key of todo) {
@@ -415,13 +456,13 @@ async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys:
     if (standing) s.data = { ...s.data, standing };
   }
   if (!ops.length) return { ids: [], pending: 0, left, closed: [] };
-  const idempotency_key = await opts.begin?.(), r = await kb.submit(actor, { reason: "close to all but whoever sees everything", ops, ...(opts.run ? { run: opts.run } : {}), ...(idempotency_key ? { idempotency_key } : {}) });
+  const own = await opts.begin?.(touched(ops)), r = await kb.submit(actor, { reason: "close to all but whoever sees everything", ops, ...(opts.run ? { run: opts.run } : {}), ...(own ? { idempotency_key: own.sent, evidence: [{ type: "system" as const, ref: own.mark }] } : {}) });
   if (r.status === "published") for (const s of done) { if (s.kind === "memory_edge") s.data = { ...s.data, level: "restricted" }; s.audience = "restricted"; s.base = ++s.last; }
   return { ids: [r.id], pending: r.status === "published" ? 0 : 1, left, closed: done.map((s) => s.key) };
 }
 /** Closes one entry with everything that names it. The carrier leaves it closed, whatever the source says. */
-export async function close(kb: Host, actor: Actor, scope: string, key: string): Promise<{ closed: string[]; left: string[]; pending: number }> {
-  const { closed, left, pending } = await shut(kb, actor, await standing(kb, actor, scope), [key]);
+export async function close(kb: Host, actor: Actor, carrier: Actor, scope: string, key: string): Promise<{ closed: string[]; left: string[]; pending: number }> {
+  const { closed, left, pending } = await shut(kb, actor, await standing(kb, actor, scope, carrier.id), [key]);
   return { closed, left, pending };
 }
 
@@ -440,15 +481,17 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
     is = await standing(kb, actor, snap.scope);
     if (!is.secret) throw new Error("the secret needs someone whose changes count at once; nothing was carried");
   }
-  const { all, now, secret } = is, { wants, findings, held } = prepare(snap, is);
-  const out: Done = { receipts: [], findings, held, conflicts: [], gone: gone(snap.scope, wants, held, all), again: [], made: 0, updated: 0, closed: 0, same: 0 };
+  if (is.damaged) throw new AkbError("CONFLICT", "a record of the carrier was changed by someone else or does not hold together, so nobody can tell what is its own. A person can undo that change: " + is.refused.map((r) => r.row).join(", "));
+  const { all, now, secret } = is, { wants, findings, held } = prepare(snap, is), left = gone(snap.scope, wants, held, is);
+  findings.push(...is.refused);
+  const out: Done = { receipts: [], findings, held, conflicts: [], gone: left.map((g) => g.row), again: [], made: 0, updated: 0, closed: 0, same: 0 };
   for (const row of out.gone) findings.push({ row, what: "is gone from the source, and stays here" });
   // A receipt is begun before the first change and gets the ids after the last, so one that was never finished tells that a carry was stopped.
-  let step = 0, imports = 0, begun = false;
+  let step = 0, begun = false;
   const seed = randomBytes(32).toString("hex"), name = "carry-" + sha256(seed), book: Book = { seed, done: false, ids: [] };
-  const record = (key: string, says: unknown, base?: number): Op<HostKinds> => base === undefined ? { op: "create", space, key, kind: "memory_record", title: "Record of the carrier", audience: "restricted", data: { text: JSON.stringify(says) } } : { op: "update", space, key, base, set: { data: { text: JSON.stringify(says) } } };
+  const record = (key: string, says: Book | Ledger, base?: number): Op<HostKinds> => { const text = sealed(secret, key, says); return base === undefined ? { op: "create", space, key, kind: "memory_record", title: "Record of the carrier", audience: "restricted", data: { text } } : { op: "update", space, key, base, set: { data: { text } } }; };
   const keep = async (ops: Op<HostKinds>[]) => { const r = await kb.submit(actor, { reason: "a record of the carrier", ops }); if (r.status !== "published") throw new Error("the records of the carrier need someone whose changes count at once"); };
-  const begin = async () => { if (!begun) await keep([record(recordKey(RECEIPT, seed, 0), book)]); begun = true; };
+  const begin = async () => { if (!begun) await keep([record(receiptKey(seed, 0), book)]); begun = true; };
   const receipt = (use: Use, run: string, { ids, pending }: Sent) => { book.ids.push(...ids.map((id) => use + id)); const last = out.receipts.at(-1); if (last?.run === run) { last.ids.push(...ids); last.pending += pending; } else if (ids.length) out.receipts.push({ run, ids, pending }); };
 
   // First what fewer may read from now on, also where someone changed the text since. What was carried of a row that is held now is put away with it.
@@ -457,7 +500,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
   for (let i = 0; i < shutting.length; i += BATCH) {
     stop?.(step);
     step++;
-    const done = await shut(kb, actor, is, shutting.slice(i, i + BATCH), { run: name, begin: async () => { await begin(); return signed(secret, "c", sha256(seed + " " + step)); }, standing: away });
+    const done = await shut(kb, actor, is, shutting.slice(i, i + BATCH), { run: name, begin: async (entries) => { await begin(); const sent = signed(secret, "close", seed, String(step)); return { sent, mark: markOf(secret, seed, "c", sent, entries) }; }, standing: away });
     out.closed += done.closed.length;
     receipt("c", name, done);
     for (const h of held) if (h.key !== undefined && done.left.includes(h.key)) findings.push({ row: identityText(h.row.identity), what: REPLACED + "audience" });
@@ -469,7 +512,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
   const order = [...wants.values()].map((w) => ({ w, at: place(w) })).sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1] || a.at[2] - b.at[2] || (a.w.me < b.w.me ? -1 : 1)).map((x) => x.w);
   let part: Want[] = [];
   const entry = (w: Want) => ({ key: w.key, space, kind: w.kind, title: w.title, audience: w.audience, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, data: w.data }) as MigrationRecord<HostKinds>["entry"];
-  const evidence = (w: Want) => [{ type: "system" as const, ref: w.me }];
+  const evidence = (w: Want, sent: string, entries: string[]) => [{ type: "system" as const, ref: w.me }, { type: "system" as const, ref: markOf(secret, seed, "w", sent, entries) }];
   const stands = (w: Want, rev: number, successor?: string) => { all.set(w.key, { key: w.key, kind: w.kind, title: w.title, audience: w.audience, bare: true, data: w.data, base: rev, last: rev, pieces: [{ rev, layer: 0, from: w.from, to: w.to }], foreign: false, ...(successor ? { successor } : {}) }); };
   const flush = async () => {
     if (!part.length) return;
@@ -477,7 +520,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
     step++;
     // The history shows this to every reader: a key they can see, and one date for all. A hash of the row would let someone confirm a guess.
     await begin();
-    const batch = batchOf(seed, imports++), records = part.map((w): MigrationRecord<HostKinds> => ({ id: w.key, date: "1970-01-01", sources: evidence(w), entry: entry(w) }));
+    const batch = sha256(seed + " " + step), under = importRun(actor.id, batch), records = part.map((w, i): MigrationRecord<HostKinds> => ({ id: w.key, date: "1970-01-01", sources: evidence(w, under + "-" + i, touched([entry(w)])), entry: entry(w) }));
     const { digest } = await importRecords(kb, actor, batch, records), r = await importRecords(kb, actor, batch, records, { apply: digest }), results = r.results ?? [];
     receipt("w", r.run, { ids: results.map((x) => x.id), pending: results.filter((x) => x.status !== "published").length });
     for (const w of part) stands(w, 1);
@@ -488,10 +531,10 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
     await flush();
     stop?.(step);
     step++;
-    const idempotency_key = signed(secret, "w", sha256([w.key, base, canonical(JSON.parse(JSON.stringify(ops)))].join(" "))), before = is.sent.get(idempotency_key);
+    const idempotency_key = signed(secret, "write", w.key, String(base), canonical(JSON.parse(JSON.stringify(ops)))), before = is.sent.get(idempotency_key);
     if (before !== undefined && before !== "published") { findings.push({ row: w.me, what: before === "pending" ? "waits for a person to agree" : "was put to a person before, and is " + before }); return false; }
     await begin();
-    const sub: Submission<HostKinds> = { reason: "carry what the source says now", run: name, evidence: evidence(w), ops, idempotency_key }, r = await kb.submit(actor, sub), done = r.status === "published";
+    const sub: Submission<HostKinds> = { reason: "carry what the source says now", run: name, evidence: evidence(w, idempotency_key, touched(ops)), ops, idempotency_key }, r = await kb.submit(actor, sub), done = r.status === "published";
     if (!done) findings.push({ row: w.me, what: "waits for a person to agree" });
     receipt("w", name, { ids: [r.id], pending: done ? 0 : 1 });
     return done;
@@ -520,20 +563,26 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step
   }
   await flush();
 
-  // Last what only the carrier reads: whose the changes are, and which bytes here are older than the source.
-  const ops: Op<HostKinds>[] = [], old: string[] = [];
-  for (const b of [...is.open, ...begun ? [{ key: recordKey(RECEIPT, seed, 0), base: 1, book }] : []])
-    for (let n = 0; n === 0 || n * LINES < b.book.ids.length; n++) { const says: Book = { seed: b.book.seed, done: true, ids: b.book.ids.slice(n * LINES, (n + 1) * LINES) }; ops.push(n ? record(recordKey(RECEIPT, b.book.seed, n), says) : record(b.key, says, b.base)); }
-  for (const [key, origin] of [...[...wants.values()].map((w) => [w.key, w.row.origin] as const), ...held.flatMap((h) => h.key === undefined ? [] : [[h.key, h.row.origin] as const])]) { const s = all.get(key); if (s?.pieces.length && s.data.origin !== origin) old.push(key); }
-  if (old.sort().join() !== is.outdated.list.join())
-    for (let n = 0; n * LINES < old.length || is.outdated.revs.has(recordKey(OUTDATED, "", n)); n++) { const key = recordKey(OUTDATED, "", n); ops.push(record(key, old.slice(n * LINES, (n + 1) * LINES), is.outdated.revs.get(key))); }
+  // Last what only the carrier reads: whose the changes are, and what the source held.
+  const ops: Op<HostKinds>[] = [], rows: [key: string, digest: string][] = [];
+  for (const b of [...is.open, ...begun ? [{ key: receiptKey(seed, 0), base: 1, book }] : []])
+    for (let n = 0; n === 0 || n * LINES < b.book.ids.length; n++) { const says: Book = { seed: b.book.seed, done: true, ids: b.book.ids.slice(n * LINES, (n + 1) * LINES) }; ops.push(n ? record(receiptKey(b.book.seed, n), says) : record(b.key, says, b.base)); }
+  const heldAt = new Map([...[...wants.values()].map((w) => [w.key, w.row.digest] as const), ...held.flatMap((h) => h.key === undefined ? [] : [[h.key, h.row.digest] as const]), ...left.flatMap((g) => { const was = is.ledger[g.key]; return was === undefined ? [] : [[g.key, was.replace("-", "")] as const]; })]);
+  for (const [key, digest] of heldAt) { const s = all.get(key); if (s?.pieces.length) rows.push([key, (digestIn(s) === digest ? "" : "-") + digest]); }
+  // By the first letters of a digest of the key, so that one new row changes one part and not all of them.
+  let letters = 0;
+  while (rows.length / 16 ** letters > SHARE) letters++;
+  const parts = new Map<string, Ledger>();
+  for (const [key, digest] of rows) { const at = letters ? LEDGER + "." + lettered(key).slice(0, letters) : LEDGER; let p = parts.get(at); if (!p) parts.set(at, p = {}); p[key] = digest; }
+  for (const key of is.records.keys()) if (key.startsWith(LEDGER) && !parts.has(key)) parts.set(key, {});
+  for (const [key, p] of parts) if (is.records.get(key)?.text !== sealed(secret, key, p)) ops.push(record(key, p, is.records.get(key)?.rev));
   if (ops.length) await keep(ops);
   return out;
 }
 
-export type Proof = { /** Nothing is missing, changed or left over, and no table that nobody planned for holds a row. What is held is still not proven. */ ok: boolean; /** Tables with rows that nobody planned for. */ unplanned: { table: string; rows: number }[]; tables: Record<string, { source: number; /** Rows that stand exactly as the source implies. */ proven: number; /** Rows that stay with the host. Nothing is proven of them. */ held: number; digest: string; equal: boolean }>;
+export type Proof = { /** Nothing is missing, changed or left over, no record is refused, and no table that nobody planned for holds a row. What is held is still not proven. */ ok: boolean; /** Tables with rows that nobody planned for. */ unplanned: { table: string; rows: number }[]; tables: Record<string, { source: number; /** Rows that stand exactly as the source implies. */ proven: number; /** Rows that stay with the host. Nothing is proven of them. */ held: number; digest: string; equal: boolean }>;
   /** How many readings were compared: every proven row as each kind of reader is told of it. */ readings: number;
-  missing: string[]; changed: Finding[]; extra: string[]; /** Rows that stay with the host, each with its reason. */ held: Finding[] };
+  missing: string[]; changed: Finding[]; extra: string[]; /** Records in this space that are not the carrier's, or not whole. */ refused: Finding[]; /** Rows that stay with the host, each with its reason. */ held: Finding[] };
 /** What readers are told of one entry, beside what the source implies: its text, dates, standing, audience and links, and nothing at all for those it is not for. Gives what is wrong, for each kind of reader. */
 async function readings(kb: Host, actor: Actor, space: string, now: string, w: Want): Promise<string[]> {
   const current = w.from <= now && now < w.to, out: string[] = [];
@@ -550,7 +599,7 @@ async function readings(kb: Host, actor: Actor, space: string, now: string, w: W
 }
 /** Compares what is in force, and what readers are told of it, with a fresh read of the source: every cell, and all that follows from them. */
 export async function prove(kb: Host, actor: Actor, snap: Snapshot): Promise<Proof> {
-  const is = await standing(kb, actor, snap.scope), { wants, held } = prepare(snap, is), out: Proof = { ok: false, unplanned: snap.unplanned.filter((u) => u.rows), tables: {}, readings: 0, missing: [], changed: [], extra: gone(snap.scope, wants, held, is.all), held: held.map((h) => ({ row: identityText(h.row.identity), what: h.why })) };
+  const is = await standing(kb, actor, snap.scope), { wants, held } = prepare(snap, is), out: Proof = { ok: false, unplanned: snap.unplanned.filter((u) => u.rows), tables: {}, readings: 0, missing: [], changed: [], extra: gone(snap.scope, wants, held, is).map((g) => g.row), refused: is.refused, held: held.map((h) => ({ row: identityText(h.row.identity), what: h.why })) };
   const back = new Map<string, string[]>(Object.keys(snap.tables).map((t) => [t, []])), given = new Map<Level, Map<string, Served>>();
   for (const audience of LEVELS) given.set(audience, new Map((await served(kb, actor, { ...actor, audience }, snap.scope)).map((t) => [t.key, t])));
   /** What `graph` tells each kind of reader of a tie. */
@@ -572,7 +621,7 @@ export async function prove(kb: Host, actor: Actor, snap: Snapshot): Promise<Pro
     out.tables[t] = { source: rows, proven: all.length, held: held.filter((h) => h.row.identity.table === t).length, digest: now, equal: now === digest && all.length === rows };
   }
   for (const { table, rows } of out.unplanned) out.tables[table] = { source: rows, proven: 0, held: 0, digest: "", equal: false };
-  out.ok = !(out.missing.length + out.changed.length + out.extra.length + out.unplanned.length);
+  out.ok = !(out.missing.length + out.changed.length + out.extra.length + out.refused.length + out.unplanned.length);
   return out;
 }
 
@@ -639,22 +688,27 @@ function value(c: Cell): string | number | bigint | null | Uint8Array {
 }
 /**
  * The way back, as old as the last carry: writes the rows that stand in one scope into empty tables, from what the AKB holds and nothing else.
- * All of them or none: whatever goes wrong, the tables stay as they were. A row whose bytes the source had changed by the last carry, and which
- * could not follow, is not written but named. Rows the source no longer had are written, since they may be all that is left of it.
+ * All of them or none: whatever goes wrong, the tables stay as they were. Each row must be, to the byte, what the source held at the last carry. If one
+ * was changed, damaged or taken away here since, nothing is written, and the error names it: undo that, or carry again. A row that could not follow the
+ * source even then is left out and named. Rows the source no longer had are written, since this may be all that is left of them.
  */
 export async function writeBack(kb: Host, actor: Actor, scope: string, db: DatabaseSync): Promise<{ written: number; left: Finding[] }> {
-  const { all, outdated, unfinished } = await standing(kb, actor, scope), old = new Set(outdated.list), left: Finding[] = [];
-  if (unfinished) throw new Error("a carry was stopped before its end, so nobody can tell which rows are out of date; carry again first");
-  let written = 0;
+  const { all, ledger, unfinished, damaged, secret } = await standing(kb, actor, scope), left: Finding[] = [], wrong: string[] = [], rows: Origin[] = [];
+  if (damaged) throw new AkbError("CONFLICT", "a record of the carrier was changed by someone else or does not hold together, so no row can be compared; nothing was written");
+  if (unfinished) throw new AkbError("CONFLICT", "a carry was stopped before its end, so nobody can tell which rows are out of date; carry again first");
+  for (const [key, was] of Object.entries(ledger)) {
+    const s = all.get(key), o = s && originOf(s), row = s ? rowOf(s, secret) : key;
+    if (was.startsWith("-")) left.push({ row, what: "said something else in the source at the last carry, so its older bytes here are not written" });
+    else if (!s?.pieces.length || !o || o.scope !== scope || digestIn(s) !== was || row !== identityText(o)) wrong.push(row);
+    else rows.push(o);
+  }
+  if (wrong.length) throw new AkbError("CONFLICT", "not what the last carry left here, so nothing was written: " + wrong.sort().join(", "));
+  for (const s of all.values()) if (s.pieces.length && !(s.key in ledger) && originOf(s)?.scope === scope) left.push({ row: s.key, what: "says that it is a row of the source, and was never carried" });
   db.exec("BEGIN");
   try {
-    for (const s of all.values()) {
-      const o = s.pieces.length ? originOf(s) : undefined;
-      if (o?.scope !== scope) continue;
-      if (old.has(s.key)) { left.push({ row: identityText(o), what: "said something else in the source at the last carry, so its older bytes here are not written" }); continue; }
-      const { table, cells } = o, columns = Object.keys(cells);
-      db.prepare("INSERT INTO " + name(table) + " (" + columns.map(name).join(",") + ") VALUES (" + columns.map((c) => cells[c]?.[0] === "x" ? "CAST(? AS TEXT)" : "?").join(",") + ")").run(...columns.map((c) => value(cells[c]!)));
-      written++;
+    for (const { table, cells } of rows) {
+      const columns = Object.keys(cells);
+      db.prepare("INSERT INTO " + name(table) + " (" + columns.map(name).join(",") + ") VALUES (" + columns.map((c) => cells[c]?.[0] === "x" ? "CAST(? AS TEXT)" : "?").join(",") + ")").run(...columns.map((c) => value(cells[c] ?? null)));
     }
     db.exec("COMMIT");
   } catch (e) {
@@ -662,12 +716,16 @@ export async function writeBack(kb: Host, actor: Actor, scope: string, db: Datab
     if (db.isTransaction) db.exec("ROLLBACK");
     throw e;
   }
-  return { written, left };
+  return { written: rows.length, left };
 }
 
-/** Takes back everything the carrier wrote in one scope, by the ids in its private receipts, newest first. Work of others stays, whatever run it names, and what cannot be undone beneath it is named. Called again, it goes on where it stopped. */
-export async function takeBack(kb: Host, person: Actor, scope: string) {
-  const undone: string[] = [], skipped: { id: string; why: string }[] = [];
-  for (const id of (await standing(kb, person, scope)).own) try { await kb.undo(person, id, "take back the import"); undone.push(id); } catch (e) { if (!(e instanceof AkbError)) throw e; skipped.push({ id, why: e.message }); }
-  return { undone, skipped };
+/**
+ * Takes back everything the carrier wrote in one scope, newest first, by the ids in its private receipts. Each change must be the carrier's own, of this
+ * space, and touch just what it was marked with. Whatever else a receipt names stays, and is named in `refused`. Work of others stays, whatever run it
+ * names, and what cannot be undone beneath it is in `skipped`. Called again, it goes on where it stopped.
+ */
+export async function takeBack(kb: Host, person: Actor, carrier: Actor, scope: string) {
+  const undone: string[] = [], skipped: { id: string; why: string }[] = [], { own, refused } = await standing(kb, person, scope, carrier.id);
+  for (const id of own) try { await kb.undo(person, id, "take back the import"); undone.push(id); } catch (e) { if (!(e instanceof AkbError)) throw e; skipped.push({ id, why: e.message }); }
+  return { undone, skipped, refused };
 }
