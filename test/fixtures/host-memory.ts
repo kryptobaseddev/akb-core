@@ -654,20 +654,31 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, opts: Limits
 
 /**
  * What was done in one space since some event. It is a `clash` if anything there that the carrier keeps is not as `wrote` says, and `stray` if something else there names others.
- * An end date or a successor leaves the version as it is. So with the `ids` of what the carrier did itself, or if someone else made something, it also looks at each change for what it touched.
+ * An end date or a successor leaves the version as it is. So the dates count too, and with `own`, what the carrier did itself and how it left each entry, or if someone else made
+ * something, it also looks at each change for what it touched. A change that also touches a space the carrier may not enter is not told. The dates show an end it set, and
+ * something new that no change accounts for may be a successor, for the library makes one only together with the tie.
  */
-async function since(kb: Host, actor: Actor, space: string, seq: number, wrote: Map<string, number>, ids?: Set<string>): Promise<{ head: number; clash: boolean; stray: boolean }> {
+async function since(kb: Host, actor: Actor, space: string, seq: number, wrote: Map<string, number>, own?: { ids: Set<string>; all: Map<string, Stand> }): Promise<{ head: number; clash: boolean; stray: boolean }> {
   const { head, changes, more } = await kb.changes(actor, { since: seq, spaces: [space], limit: LOOKED }), entry = (c: typeof changes[number]) => c.after ?? c.before;
   // A record of someone else counts under whatever name, for a full carry refuses it.
   const isKept = (c: typeof changes[number]) => isCarried(c.key) || entry(c)?.kind === "memory_record", others = changes.filter((c) => !isKept(c));
-  let clash = more || changes.some((c) => isKept(c) && !(c.after && c.after.rev === wrote.get(c.key)));
-  const page = 200;
-  for (let n = 0, before: number | undefined; !clash && (ids || others.length); n += page) {
+  const asLeft = ({ key, after }: typeof changes[number]) => {
+    const s = own?.all.get(key), [p] = s?.pieces ?? [];
+    return !!after && after.rev === wrote.get(key) && (after.valid.to ?? MAX_TIME) === (s ? p?.to : MAX_TIME) && (!s || after.valid.from === p?.from);
+  };
+  let clash = more || changes.some((c) => isKept(c) && !asLeft(c));
+  const page = 200, told = new Set<unknown>();
+  for (let n = 0, before: number | undefined; !clash && (own || others.length); n += page) {
     const sets = (await kb.published(actor, { limit: page, ...(before === undefined ? {} : { before }) })).filter((x) => x.seq > seq);
-    clash = n >= LOOKED || sets.some((x) => !ids?.has(x.id) && touchedBy(x.ops).some((o) => o?.space === space && typeof o.key === "string" && isCarried(o.key) && (!!ids || !wrote.has(o.key))));
+    for (const x of sets) for (const o of touchedBy(x.ops)) if (o?.space === space && typeof o.key === "string") {
+      told.add(o.key);
+      if (!own?.ids.has(x.id) && isCarried(o.key) && (own || !wrote.has(o.key))) clash = true;
+    }
+    clash ||= n >= LOOKED;
     before = sets.at(-1)?.seq;
     if (sets.length < page) break;
   }
+  clash ||= others.some((c) => !c.before && !told.has(c.key));
   return { head, clash, stray: others.some((c) => { const e = entry(c); return !e || linksOf(e.data).length > 0; }) };
 }
 
@@ -748,7 +759,8 @@ export type NamedDone = Done & { /** Why the whole scope was carried and not onl
  * Carries the rows that changed between two states of the source, with all that touches them. It ends as a full carry would, by the same rules, and reads only what is
  * concerned, in a process that stays open. A new one first loads the whole AKB. `held`, `gone` and the findings tell of the concerned rows alone. Wherever it is not certain
  * of that, it carries the whole scope and says why in `whole`. What it cannot notice is a changed row that is missing from `named` and that no named row touches: that stays as it was here until a full carry.
- * The last carry must have been one that knew the state of the source, so the first is always a full one.
+ * The last carry must have been one that knew the state of the source, so the first is always a full one. While the library keeps another successor of a row than the source names,
+ * every carry of that scope is a full one.
  */
 export async function carryNamed(kb: Host, actor: Actor, from: Source, named: Named, opts: Limits = {}): Promise<NamedDone> {
   const read: Read = { rows: 0, unindexed: [] }, { path, scope, plan, mine, mark } = from;
@@ -900,7 +912,7 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
     const until = times.reduce<string>((a, t) => t !== undefined && t > now && t < a ? t : a, last?.until ?? MAX_TIME), key = markName(secret), had = is.mark;
     let seq = (await kb.checkpoint())?.seq ?? 0, stray = last?.stray || [...all.values()].some((s) => !here.has(s.key) && s.pieces.length > 0 && linksOf(s.data).length > 0 && openTo(s) !== "restricted" && !inForce(s, now));
     // Someone wrote something meanwhile. In another space that is nothing to this one.
-    if (seq !== is.seen + events) { const x = await since(kb, actor, space, is.seen, wrote, ids); if (x.clash) return; seq = x.head; stray ||= x.stray; }
+    if (seq !== is.seen + events) { const x = await since(kb, actor, space, is.seen, wrote, { ids, all }); if (x.clash) return; seq = x.head; stray ||= x.stray; }
     const says: Mark = { mark, seq, rows: total, share, until, stray };
     // Nothing new to say: then a repeat writes nothing, however much was done in other spaces.
     if (!events && had?.says && canonical({ ...says, seq: had.says.seq }) === canonical(had.says) && !(await since(kb, actor, space, had.says.seq, new Map([[key, had.rev]]))).clash) return;

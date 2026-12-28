@@ -1116,6 +1116,34 @@ if (process.argv[2] === "--carry") {
     assert.equal(await level(), "restricted");
   });
 
+  test("a carry of named rows keeps what a person did meanwhile in a change that the carrier may not see", async (t) => {
+    const key = A.pattern("P-1"), until = "2100-01-01T00:00:00.000Z", at = { spaces: [A.space] }, carrier: Actor = { ...loader, spaces: ["main", A.space] }, other = spaceOf("project-b");
+    const edits: ((base: number) => Op<HostKinds>)[] = [
+      (base) => ({ op: "retire", space: A.space, key, base, from: until }),
+      (base) => ({ op: "supersede", space: A.space, key: "pattern.next", kind: "memory_pattern", title: "Mine", audience: "personal", valid: { from: until }, data: { text: "Mine", standing: "accepted", origin: "none" }, replaces: [{ space: A.space, key, base }] }),
+    ];
+    for (const edit of edits) {
+      const kb = await open(t), a = watched("project-a"), submit = kb.submit.bind(kb);
+      await carry(kb, loader, store("project-b").read());
+      await carry(kb, carrier, a.read());
+      let since = a.at(), theirs = "";
+      kb.submit = (async (who, sub) => {
+        const r = await submit(who, sub);
+        // One change of a person, in this project and in one that this carrier may not enter.
+        if (sub.reason === "carry what the source says now") theirs = (await submit(person, { reason: "both", ops: [edit((await kb.get(person, key, at))!.rev), { op: "update", space: other, key: keyOf(id("project-b", "brain_sticky_notes", "SN-001"), "memory_note"), base: 1, set: { title: "Mine" } }] })).id;
+        return r;
+      }) as typeof kb.submit;
+      const next = async (says: string) => { change(a.path, "UPDATE brain_patterns SET context='" + says + "'"); const done = await carryNamed(kb, carrier, a.from, a.named(since)); since = a.at(); return done; };
+      assert.equal((await next("Slow network")).whole, undefined);
+      kb.submit = submit;
+      assert.ok(theirs && !(await kb.published(carrier, { limit: 200 })).some((x) => x.id === theirs));
+      const done = await next("No network");
+      assert.match(done.whole!, /another state/);
+      assert.equal(done.conflicts.length, 1);
+      assert.equal((await kb.get(carrier, key, at))!.valid.to, until);
+    }
+  });
+
   test("a carry of named rows takes the whole scope when it is not sure, and never for what happens in another", async (t) => {
     const kb = await open(t), a = watched("project-a"), b = watched("project-b"), sn = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
     let since = "0", n = 0;
