@@ -1,4 +1,4 @@
-// Run after building: node bench/cold.ts [path/to/dist/index.js or dist/read.js] [samples per operation] [superseded count]
+// Run after building: node bench/cold.ts [path/to/dist/index.js, dist/engine-file.js or dist/read.js] [samples per operation] [superseded count]
 // Each sample starts a new Node process. The filesystem cache stays warm.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

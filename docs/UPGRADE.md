@@ -4,6 +4,7 @@ Nothing in an existing program has to change. The database format and reference 
 
 - `@cleocode/akb-core/build-reference` is a new, self-contained entry with `buildReference` and `writeReference`. The main package still exports both, with identical output. Catch its errors by `code`: its `AkbError` is not the main package's class.
 - Using this subpath **does not stop a package manager from installing the package's dependencies**. If they conflict with yours, vendor `dist/build-reference.js` from the packed release instead of adding the dependency. Pin its SHA-256, keep the licence notices at the end of the file, and name it `.mjs` or place it under a `package.json` with `"type": "module"`.
+- `@cleocode/akb-core/engine-file` is new too: `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError` as one file, to vendor in the same way from `dist/engine-file.js`. Stores move freely between it and the main package of the same release. It has no `defineKind`: see [how to describe kinds with your own Zod](SPEC.md#the-engine-as-one-file).
 
 # From 0.10 to 0.11
 

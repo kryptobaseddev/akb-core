@@ -1,10 +1,10 @@
 // Installs the packed file into an empty project and times it from nothing to a checked answer. Usage: npm pack && npm run try
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"; import { createRequire } from "node:module"; import { tmpdir } from "node:os"; import { join, resolve } from "node:path";
 const pack = resolve("cleocode-akb-core-" + JSON.parse(readFileSync("package.json", "utf8")).version + ".tgz");
 if (!existsSync(pack)) throw new Error("run npm pack first");
-const dir = mkdtempSync(join(tmpdir(), "akb-try-"));
-const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: dir, encoding: "utf8", shell: process.platform === "win32" });
+const dir = mkdtempSync(join(tmpdir(), "akb-try-")), alone = mkdtempSync(join(tmpdir(), "akb-alone-"));
+const run = (cmd: string, args: string[], cwd = dir) => execFileSync(cmd, args, { cwd, encoding: "utf8", shell: process.platform === "win32" });
 const app = `import { openAkb, type Actor } from "@cleocode/akb-core";
 const kb = await openAkb();
 const me: Actor = { id: "support", kind: "agent", audience: "internal" };
@@ -70,6 +70,23 @@ pin = hash("sha256", "changed pin");
 assert.throws(() => view.get("missing"), { code: "STALE_BASE" });
 assert.throws(() => view.read(space + "/publish@1"), { code: "STALE_BASE" });
 `;
+const engine = (from: string) => `import { Akb, defineSchema, importRecords, sqlite } from "${from}";
+const [path, write] = process.argv.slice(2);
+const fields = { compound: { type: "string" }, purity: { type: "number", minimum: 0, maximum: 100 } };
+const schema = defineSchema({ name: "lab", version: "1.0.0", extends: "akb-core", kinds: { assay: { identity: ["compound"], required: ["compound"], fields } } });
+const owner = { id: "operator", kind: "human", audience: "restricted", roles: ["owner"] };
+const kb = await Akb.open(sqlite(path), { schema });
+if (write) {
+  const records = [{ id: "legacy/1", date: "2024-01-01", sources: [{ type: "document", ref: "Lab book" }],
+    entry: { key: "assay.cobalt", kind: "assay", title: "Cobalt salt", data: { compound: "Cobalt salt", purity: 99.1 } } }];
+  const { digest } = await importRecords(kb, owner, "first", records);
+  await importRecords(kb, owner, "first", records, { apply: digest });
+}
+const entry = await kb.get(owner, "assay.cobalt"), problems = await kb.verifyIntegrity();
+if (entry?.citation !== "assay.cobalt@1" || problems.length) throw new Error(JSON.stringify({ entry, problems }));
+console.log(JSON.stringify([entry, await kb.dump()]));
+await kb.close();
+`;
 try {
   writeFileSync(join(dir, "package.json"), '{"type":"module"}'); writeFileSync(join(dir, "app.ts"), app);
   let t = performance.now(); run("npm", ["install", "--no-audit", "--no-fund", pack]);
@@ -78,4 +95,16 @@ try {
   writeFileSync(join(dir, "reference.mjs"), reference);
   run(process.execPath, ["--no-warnings", "reference.mjs"]);
   console.log("Installed Git exports, standalone builder, synchronous and ESM reference reads and stale rejection passed.");
-} finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // A host vendors the file: nothing else is installed beside it.
+  const file = createRequire(join(dir, "app.ts")).resolve("@cleocode/akb-core/engine-file");
+  copyFileSync(file, join(alone, "engine-file.mjs"));
+  writeFileSync(join(alone, "engine.mjs"), engine("./engine-file.mjs")); writeFileSync(join(dir, "engine.mjs"), engine("@cleocode/akb-core"));
+  for (const [writer, reader] of [[alone, dir], [dir, alone]] as const) {
+    const store = join(writer, "engine.db"), use = (cwd: string, ...more: string[]) => run(process.execPath, ["--no-warnings", "engine.mjs", store, ...more], cwd);
+    if (use(writer, "write") !== use(reader)) throw new Error("the engine file and the main package read one store differently");
+  }
+  const mib = (bytes: number) => (bytes / 2 ** 20).toFixed(2) + " MiB";
+  const installed = readdirSync(join(dir, "node_modules"), { recursive: true, withFileTypes: true }).filter(f => f.isFile()).reduce((sum, f) => sum + statSync(join(f.parentPath, f.name)).size, 0);
+  console.log(`Vendored engine file shares its stores with the main package. One file of ${mib(statSync(file).size)}, against ${mib(installed)} installed.`);
+} finally { for (const d of [dir, alone]) rmSync(d, { recursive: true, force: true }); }

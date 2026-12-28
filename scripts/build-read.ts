@@ -33,3 +33,4 @@ async function standalone(name: string) {
 export const readerBundle = await standalone("read");
 export const referenceBundle = await standalone("reference");
 export const builderBundle = await standalone("build-reference");
+export const engineBundle = await standalone("engine-file");
