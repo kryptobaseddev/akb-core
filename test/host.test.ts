@@ -81,18 +81,21 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       assert.deepEqual((await send(many, mine)).got.citations, []);
       assert.deepEqual((await send(two, mine)).got.citations, first[2]!.citations);
       // Once an entry is closed its last audience decides, and only that version is read, however many there were.
-      const ended = async (name: string, was: "restricted" | "internal", then: "restricted" | "internal") => {
-        const keys = ["a", "b", "c"].map((x) => name + "." + x), made: Submission = { idempotency_key: name, reason: name, ops: keys.map((key, i) => fact(key, i, { audience: was })) };
+      // Who could not read it as it was first written stays outside, whatever came later.
+      const ended = async (name: string, first: "restricted" | "internal", between: "restricted" | "internal", then: "restricted" | "internal") => {
+        const keys = ["a", "b", "c"].map((x) => name + "." + x), made: Submission = { idempotency_key: name, reason: name, ops: keys.map((key, i) => fact(key, i, { audience: first })) };
         const { got } = await send(made);
-        for (const base of [1, 2, 3, 4]) await kb.submit(boss, { reason: "edit", ops: keys.map((key) => ({ op: "update" as const, key, base, set: { data: { value: base * 10 }, audience: base < 4 ? was : then } })) });
+        for (const base of [1, 2, 3, 4]) await kb.submit(boss, { reason: "edit", ops: keys.map((key) => ({ op: "update" as const, key, base, set: { data: { value: base * 10 }, audience: base < 4 ? between : then } })) });
         await kb.submit(boss, { reason: "end", ops: keys.map((key) => ({ op: "retire" as const, key, base: 5 })) });
         const again = await send(made, mine);
         assert.deepEqual(again.last, [3]);
-        assert.deepEqual(again.got.citations, then === "internal" ? got.citations : []);
+        assert.equal(got.citations.length, 3);
+        assert.deepEqual(again.got.citations, first === "internal" && then === "internal" ? got.citations : []);
         assert.deepEqual((await send(made)).got.citations, got.citations);
       };
-      await ended("shut", "internal", "restricted");
-      await ended("opened", "restricted", "internal");
+      await ended("shut", "internal", "internal", "restricted");
+      await ended("opened", "internal", "restricted", "internal");
+      await ended("begun", "restricted", "restricted", "internal");
     } finally { await kb.close(); }
   });
   test(`byte-bounded context requires visible pins and pages omitted matches on ${name}`, async () => {
