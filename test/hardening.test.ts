@@ -369,6 +369,8 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.equal((await kb.get(bot, "lamp.power", { at: "2099-06-15" }))!.citation, "lamp.power@3"); const had = await said("lamp.power");
     const no = await fails("NOT_FOUND", kb.as(bot).learn({ key: "lamp.power", phrasings: ["new watts"], valid: { from: "2099-06-15" }, source: "memo" })); assert.equal(no.message, "no entry lamp.power in main");
     await refusal(kb.as(bot).write({ key: "lamp.power", asked_as: ["new watts"], from: "2099-06-15" }, how)); assert.deepEqual(await said("lamp.power"), had);
+    // On a day when the one that is edited applies, it is added to, whatever is in force today.
+    assert.equal((await kb.as(bot).learn({ key: "lamp.power", phrasings: ["new watts"], valid: { from: "2098-02-01" }, source: "memo" })).status, "published"); assert.deepEqual(await said("lamp.power"), [["watts as a rule", "new watts"], ...had]);
     // It ends before the change is sent, which makes no new number. What comes back then is the newest text.
     for (const key of ["ferry.toll", "dock.depth"]) { await put(fact(key, 11, says("as a rule"))); await put(change(key, 1, says("from then on"), { valid: { from: "2098-01-01" } })); }
     const ends = (key: string) => () => put({ op: "retire", key, base: 2 });

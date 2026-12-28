@@ -800,8 +800,8 @@ export class AkbAgent<K extends object> {
     // Ended or scheduled entries still own their key, so they are updated rather than created again.
     const past = await this.kb.history(this.actor, was?.key ?? l.key, { space });
     if (!was && past.length) edits ||= await this.kb._edited(this.actor, space, l.key);
-    // What is added goes to that version and to no other. Where the caller may not read it, this ends here, in the words of the engine.
-    const found = edits ? past.find((r) => r.rev === edits?.on?.rev) : was, over = found && !edits || past.some((r) => r.live) ? [] : apartIn(this.#over(edits?.back ?? [], past), l, data, l.phrasings?.length ? ["phrasings"] : []);
+    // What is added goes to that version and to no other. Where one the caller may not read is in force, the history is empty, but the version in force on the day may be the one.
+    const on = edits?.on?.rev, found = edits ? past.find((r) => r.rev === on) ?? (was?.rev === on ? was : undefined) : was, over = found && !edits || past.some((r) => r.live) ? [] : apartIn(this.#over(edits?.back ?? [], past), l, data, l.phrasings?.length ? ["phrasings"] : []);
     const ways = (held?: Json) => { if (l.phrasings?.length) data.phrasings = [...new Set([...textsIn(held?.phrasings), ...l.phrasings])]; };
     if (!was && !past.length) {
       ways();
