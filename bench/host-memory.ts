@@ -1,5 +1,6 @@
 // Times a host's memory carried into an AKB and back, and what one short process pays to use it, on made-up rows. Every step runs in a process of its own.
 // Usage: node --no-warnings bench/host-memory.ts [rows, or several sizes: 1000,10000,50000] [mixed, ties or both]
+// After npm run build, with Python 3 and SQLite dbstat: node --no-warnings bench/host-memory.ts 1000,30000 immutable
 import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
@@ -172,7 +173,7 @@ else if (process.argv[2] === "--step") { const [what = "", to = "", from = ""] =
 else {
   const sizes = (process.argv[2] ?? "1000").split(",").map((n) => Math.max(100, Math.trunc(Number(n)) || 1000)), shape = process.argv[3] ?? "both", self = (...args: string[]) => ["--no-warnings", import.meta.filename, ...args];
   for (const N of sizes) {
-    if (shape !== "ties") {
+    if (shape !== "ties" && shape !== "immutable") {
       console.log("\n" + N + " rows of every kind");
       if (spawnSync(process.execPath, self("--mixed", String(N)), { stdio: "inherit" }).status !== 0) process.exitCode = 1;
     }
@@ -192,6 +193,15 @@ else {
     };
     try {
       fill(from, N, TIES).close();
+      if (shape === "immutable") {
+        if (N < 140) throw new Error("Need at least 14 notes for ten distinct visible keys");
+        const first = run("first carry, whole", to);
+        if (!first) throw new Error(JSON.stringify(shown));
+        console.log(N + " source rows, " + Math.floor(N * TIES.ties) + " ties", first);
+        const { measure } = await import("./immutable.ts");
+        await measure(from, to, worker, loader, SPACE, (i) => keyOf({ ...ROW, id: ["tn" + i] }, "memory_observation"));
+        continue;
+      }
       copyFileSync(from, moved);
       touch(moved);
       console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer. In an open process, ms and rows are of the carry alone");
