@@ -79,17 +79,17 @@ try {
 type Told = { ms: number; peak_mb: number; rows_read?: number; [more: string]: number | string | undefined };
 const ROW = { scope: "demo", table: "demo_notes", id: ["tn1"] }, NOTE = keyOf(ROW, "memory_observation"), QUERY = "refund parcel warranty";
 /** One step, as a host that starts anew for every command pays for it: from the start of the process to the answer. */
-async function step(what: string, to: string, from: string, share: number): Promise<Told> {
+async function step(what: string, to: string, from: string): Promise<Told> {
   const count = counting(sqlite(to)), kb = what === "start only" ? undefined : await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), more: { [name: string]: number | string } = {};
   const need = (ok: unknown) => { if (!ok) throw new Error(what + ": no answer"); }, read = () => readStore(from, "demo", PLAN, /^demo_/, mark), all = { spaces: [SPACE] };
   if (kb && what === "first carry") {
-    const done = await carry(kb, loader, read(), { share });
+    const done = await carry(kb, loader, read());
     Object.assign(more, { made: done.made, held: done.held.length });
   } else if (kb && what === "carry one changed row, whole") {
-    const done = await carry(kb, loader, read(), { share });
+    const done = await carry(kb, loader, read());
     need(done.updated === 1);
   } else if (kb && what === "carry one changed row, by name") {
-    const done = await carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] }, { share });
+    const done = await carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] });
     if (done.whole) throw new Error("the whole scope was carried: " + done.whole);
     need(done.updated === 1 && !done.read.unindexed.length);
     more.source_rows = done.read.rows;
@@ -119,7 +119,7 @@ async function step(what: string, to: string, from: string, share: number): Prom
 }
 
 if (process.argv[2] === "--mixed") await mixed(Number(process.argv[3]));
-else if (process.argv[2] === "--step") { const [what = "", to = "", from = "", share = "0"] = process.argv.slice(3); console.log(JSON.stringify(await step(what, to, from, Number(share)))); }
+else if (process.argv[2] === "--step") { const [what = "", to = "", from = ""] = process.argv.slice(3); console.log(JSON.stringify(await step(what, to, from))); }
 else {
   const sizes = (process.argv[2] ?? "1000").split(",").map((n) => Math.max(100, Math.trunc(Number(n)) || 1000)), shape = process.argv[3] ?? "both", self = (...args: string[]) => ["--no-warnings", import.meta.filename, ...args];
   for (const N of sizes) {
@@ -128,17 +128,17 @@ else {
       if (spawnSync(process.execPath, self("--mixed", String(N)), { stdio: "inherit" }).status !== 0) process.exitCode = 1;
     }
     if (shape === "mixed") continue;
-    const dir = mkdtempSync(join(tmpdir(), "akbh-")), from = join(dir, "source.db"), moved = join(dir, "moved.db"), kb = (share: number) => join(dir, "kb" + share + ".db"), shown: Record<string, Told | { failed: string }> = {};
+    const dir = mkdtempSync(join(tmpdir(), "akbh-")), from = join(dir, "source.db"), moved = join(dir, "moved.db"), to = join(dir, "kb.db"), shown: Record<string, Told | { failed: string }> = {};
     /** The middle time and the highest memory of a few runs. A step that fails is shown as failed, for that is a result too. */
-    const run = (what: string, to: string, source = from, share = 0, times = 1): Told | undefined => {
-      const all: Told[] = [], label = what + (share ? ", " + share + " rows to a ledger part" : "");
+    const run = (what: string, to: string, source = from, times = 1): Told | undefined => {
+      const all: Told[] = [];
       for (let i = 0; i < times; i++) {
-        const p = spawnSync(process.execPath, self("--step", what, to, source, String(share)), { encoding: "utf8", maxBuffer: 1e8 });
-        if (p.status !== 0) { shown[label] = { failed: p.stderr.split("\n").find((l) => /error/i.test(l))?.slice(0, 200) ?? "ended by " + (p.signal ?? p.status) }; process.exitCode = 1; return undefined; }
+        const p = spawnSync(process.execPath, self("--step", what, to, source), { encoding: "utf8", maxBuffer: 1e8 });
+        if (p.status !== 0) { shown[what] = { failed: p.stderr.split("\n").find((l) => /error/i.test(l))?.slice(0, 200) ?? "ended by " + (p.signal ?? p.status) }; process.exitCode = 1; return undefined; }
         all.push(JSON.parse(p.stdout));
       }
       all.sort((a, b) => a.ms - b.ms);
-      return shown[label] = { ...all[Math.floor(all.length / 2)]!, peak_mb: Math.max(...all.map((x) => x.peak_mb)) };
+      return shown[what] = { ...all[Math.floor(all.length / 2)]!, peak_mb: Math.max(...all.map((x) => x.peak_mb)) };
     };
     try {
       fill(from, N, TIES).close();
@@ -147,22 +147,17 @@ else {
       db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'; PRAGMA user_version=1");
       db.close();
       console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer");
-      for (const share of [500, 100]) {
-        const first = run("first carry", kb(share), from, share);
-        if (!first) continue;
-        first.akb_mb = +size(kb(share)).toFixed(1);
+      const first = run("first carry", to);
+      if (first) {
+        first.akb_mb = +size(to).toFixed(1);
         for (const way of ["whole", "by name"]) {
-          const copy = kb(share) + ".moved";
-          copyFileSync(kb(share), copy);
-          const before = size(copy), one = run("carry one changed row, " + way, copy, moved, share);
-          if (one) one.grown_kb = Math.round((size(copy) - before) * 1000);
+          const copy = to + ".moved";
+          copyFileSync(to, copy);
+          run("carry one changed row, " + way, copy, moved);
           rmSync(copy);
         }
-      }
-      const to = kb(500);
-      if (existsSync(to)) {
         run("make a search index", to);
-        for (const what of ["start only", "open and get", "open and list what names a node", "open and take one graph step", "open and search", "open and search with a saved index"]) run(what, to, from, 0, 3);
+        for (const what of ["start only", "open and get", "open and list what names a node", "open and take one graph step", "open and search", "open and search with a saved index"]) run(what, to, from, 3);
       }
       console.table(shown);
     } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -124,7 +124,7 @@ function watched(scope: string, extra?: number) {
     "CREATE TRIGGER log_" + t + on + r + " AFTER " + on + " ON " + t + " BEGIN INSERT INTO host_log (name, id) VALUES ('" + t + "', json_array(" + key.map((k) => r + "." + k).join(",") + ")); END;")).join("\n"));
   const ask = <T,>(f: (db: DatabaseSync) => T) => { const db = new DatabaseSync(path); try { return f(db); } finally { db.close(); } }, from = { path, scope, plan: PLAN, mine: MINE, mark };
   /** Every row that was touched after some state. */
-  const named = (since: string): Named => ask((db) => ({ since, at: mark(db), rows: db.prepare("SELECT name, id FROM host_log WHERE n>?").all(Number(since)).map((r) => ({ scope, table: String(r.name), id: (JSON.parse(String(r.id)) as (string | number)[]).map((x) => (typeof x === "number" ? "i" : "t") + x) })) }));
+  const named = (since: string): Named => ask((db) => ({ since, at: mark(db), rows: db.prepare("SELECT name, id FROM host_log WHERE n>?").all(Number(since)).map((r) => ({ scope, table: String(r.name), id: (JSON.parse(String(r.id)) as (string | number | null)[]).map((x) => x === null ? "n" : (typeof x === "number" ? "i" : "t") + x) })) }));
   return { path, from, named, at: () => ask(mark), read: () => readStore(path, scope, PLAN, MINE, mark) };
 }
 /** All that stands in one space, revision by revision, and the ledger. Not whose changes they were or when they were made, since that differs between two copies. */
@@ -1040,15 +1040,18 @@ if (process.argv[2] === "--carry") {
     ["a new tie between unchanged ends", "INSERT INTO brain_page_edges VALUES ('observation:O-2', 'learning:L-1', 'supports', 0.5, '2026-01-07 00:00:00', 1)"],
     ["a deleted tie between unchanged ends", "DELETE FROM brain_page_edges WHERE from_id='observation:O-1' AND to_id='decision:D003' AND edge_type='supports'"],
     ["a changed tie", "UPDATE brain_page_edges SET weight=0 WHERE from_id='decision:D003'"],
+    ["a tie with an empty part in its key", "INSERT INTO docs_attachment_refs VALUES ('doc-b', 'task', NULL, '2026-01-03 00:00:00', 'someone')"],
     ["what stands gets a successor that is new", "INSERT INTO brain_decisions (id, decision, rationale, created_at) VALUES ('D011', 'Better', 'Because', '2026-03-21 00:00:00'); UPDATE brain_decisions SET superseded_by='D011' WHERE id='D010'"],
     ["what stands gets a successor that stands", "UPDATE brain_decisions SET superseded_by='D999' WHERE id='D009'"],
     ["the end of a chain says something else", "UPDATE brain_decisions SET rationale='Because of more' WHERE id='D003'"],
+    ["a deleted row that was replaced", "DELETE FROM brain_decisions WHERE id='D004'"],
     ["a row for fewer readers, with its ties", "UPDATE brain_learnings SET peer_scope='personal' WHERE id='L-1'"],
     ["a row that is over, with its tie", "UPDATE brain_observations SET invalid_at='2026-02-01 00:00:00' WHERE id='O-2'"],
     ["a deleted row, whose ties stay", "DELETE FROM brain_patterns"],
     ["a closed row that a deleted tie still names", "UPDATE brain_observations SET peer_scope='personal' WHERE id='O-1'", /no longer has/],
     ["a row for more readers", "UPDATE brain_learnings SET peer_scope='project' WHERE id='L-1'", /a person was asked/],
     ["a deleted successor", "DELETE FROM brain_decisions WHERE id='D999'", /no longer has/],
+    ["another successor than the library has", "UPDATE brain_decisions SET superseded_by='D010' WHERE id='D001'", /another successor/],
   ];
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " ends a carry of named rows just as a full one", async (t) => {
     const full = await open(t, make), s = watched("project-a"), tells = (d: Done) => new Set(d.findings.map((f) => f.row + ": " + f.what));
@@ -1074,18 +1077,20 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
-  test("what a named carry reads on either side does not grow with the store", async (t) => {
+  test("in a process that stays open, what a named carry reads on either side does not grow with the store", async (t) => {
     const cost = async (extra: number) => {
       const count = counting(sqlite(join(tmp(), "kb.db"))), kb = await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), s = watched("project-a", extra);
       t.after(() => kb.close());
-      await carry(kb, loader, s.read());
+      // Both sizes have as many parts of the ledger.
+      const limits = { share: 100 };
+      await carry(kb, loader, s.read(), limits);
       const since = s.at();
       change(s.path, "UPDATE brain_sticky_notes SET content='Water them weekly'; INSERT INTO brain_page_edges VALUES ('observation:O-2', 'pattern:P-1', 'supports', 0.5, '2026-01-07 00:00:00', 1)");
-      // A process has everything in memory from its second question on. What that costs, the benchmark says.
+      // A new process loads the whole store at its second question. That is not counted here, and the benchmark says what it costs.
       await kb.warm();
       const names = s.named(since), out: number[] = [];
       for (let i = 0; i < 2; i++) {
-        const start = count.rows(), done = await carryNamed(kb, loader, s.from, names);
+        const start = count.rows(), done = await carryNamed(kb, loader, s.from, names, limits);
         assert.deepEqual([done.whole, done.read.unindexed, done.made, done.updated], [undefined, [], i ? 0 : 1, i ? 0 : 1]);
         out.push(done.read.rows, count.rows() - start);
       }
@@ -1094,6 +1099,21 @@ if (process.argv[2] === "--carry") {
     const [small, large] = [await cost(200), await cost(1000)] as [number[], number[]];
     assert.deepEqual([large[0], large[2]], [small[0], small[2]]);
     for (const i of [1, 3]) assert.ok(large[i]! > 0 && large[i]! <= small[i]! * 1.1, "rows of the AKB: " + small + " and then " + large);
+  });
+
+  test("a successor that only the library still has is not forgotten by a carry of named rows", async (t) => {
+    const kb = await open(t), s = watched("project-a");
+    await carry(kb, loader, s.read());
+    const secret = (await kb.get(loader, SECRET, { spaces: [A.space], kind: "memory_secret" }))!.data.text, tie = tieKey(id("project-a", "brain_page_edges", "decision:D001", "observation:O-1", "derived_from"), secret), level = async () => (await kb.get(loader, tie, { spaces: [A.space], kind: "memory_edge" }))!.data.level;
+    let since = s.at();
+    const next = async (sql: string) => { change(s.path, sql); const done = await carryNamed(kb, loader, s.from, s.named(since)); since = s.at(); return done; };
+    // The library goes on from D001 to D002 and D003. The source still has both, so neither is gone.
+    const moved = await next("UPDATE brain_decisions SET superseded_by='D010' WHERE id='D001'");
+    assert.match(moved.whole!, /another successor/);
+    assert.deepEqual([moved.gone, await level()], [[], "personal"]);
+    // Nothing in the source leads from D003 to that tie any more.
+    assert.match((await next("UPDATE brain_decisions SET invalid_at='2026-04-01 00:00:00' WHERE id='D003'")).whole!, /another state/);
+    assert.equal(await level(), "restricted");
   });
 
   test("a carry of named rows takes the whole scope when it is not sure, and never for what happens in another", async (t) => {
@@ -1140,6 +1160,38 @@ if (process.argv[2] === "--carry") {
     const ledger = (await kb.list(loader, { spaces: [A.space], prefix: "host.ledger" }))[0]!.key;
     await kb.undo(person, (await kb.history(loader, ledger, { space: A.space }))[0]!.changeset, "away with it");
     assert.match((await next())!, /./);
+    water();
+    assert.equal(await next(), undefined);
+    assert.match((await carryNamed(kb, { ...loader, kind: "agent" }, a.from, a.named(since))).whole!, /an agent/);
+    // A row that a named one touches was changed as well, and the host did not say so.
+    change(a.path, "UPDATE brain_learnings SET insight='Not told' WHERE id='L-1'; UPDATE brain_page_edges SET reinforcement_count=3 WHERE from_id='decision:D003'");
+    assert.match((await next({}, (x) => ({ ...x, rows: x.rows.filter((r) => r.table !== "brain_learnings") })))!, /was not named/);
+    assert.match(String((await kb.get(loader, A.learning("L-1"), { spaces: [A.space], kind: "memory_learning" }))!.data.text), /Not told/);
+    // A record of a stranger counts under whatever name, and as long as it stands.
+    const theirs = await kb.submit(person, { reason: "a record", ops: [{ op: "create", space: A.space, kind: "memory_record", key: "note.ledger", title: "Mine", audience: "restricted", data: { text: "{}" } }] });
+    water();
+    const told = await carryNamed(kb, loader, a.from, a.named(since));
+    since = a.at();
+    assert.match(told.whole!, /was changed since/);
+    assert.ok(told.findings.some((f) => f.row === "note.ledger"));
+    await kb.undo(person, theirs.id, "not here");
+    water();
+    assert.match((await next())!, /another state/);
+    water();
+    assert.equal(await next(), undefined);
+    // A person ends a row while it is carried. Its version stays the same, and the next carry must not take the end away.
+    const at = { spaces: [A.space] }, until = "2100-01-01T00:00:00.000Z";
+    kb.submit = (async (who, sub) => {
+      const r = await submit(who, sub);
+      if (sub.reason === "carry what the source says now") await submit(person, { reason: "ends then", ops: [{ op: "retire", space: A.space, key: A.pattern("P-1"), base: (await kb.get(loader, A.pattern("P-1"), at))!.rev, from: until }] });
+      return r;
+    }) as typeof kb.submit;
+    change(a.path, "UPDATE brain_patterns SET context='Slow network'");
+    assert.equal(await next(), undefined);
+    kb.submit = submit;
+    change(a.path, "UPDATE brain_patterns SET context='No network'");
+    assert.match((await next())!, /another state/);
+    assert.equal((await kb.get(loader, A.pattern("P-1"), at))!.valid.to, until);
     // Someone changes a row here, which then stays theirs.
     const [{ rev }] = await kb.history(loader, sn, { space: A.space }) as [{ rev: number }];
     await kb.submit(person, { reason: "said better here", ops: [{ op: "update", space: A.space, key: sn, base: rev, set: { title: "Mine" } }] });
