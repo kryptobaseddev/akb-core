@@ -1,19 +1,24 @@
 // A host's memory and documents, carried from its own SQLite store into an AKB row by row and proved equal afterwards.
 // The host owns this schema and plan. The library knows nothing of them, and the source is only ever read.
+import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { defineSchema, importRecords, type Actor, type Akb, type MigrationRecord } from "../../src/index.ts";
-import { digest as digestOf, sha256 } from "../../src/util.ts";
+import { AkbError, defineSchema, importRecords, type Actor, type Akb, type MigrationRecord, type Op, type Submission } from "../../src/index.ts";
+import { MOST } from "../../src/limits.ts";
+import type { Json } from "../../src/schema.ts";
+import { MAX_TIME, canonical, digest as digestOf, sha256, toTime } from "../../src/util.ts";
 
 export const GLOBAL_SPACE = "shared:host", BATCH = 250;
-/** Leaves room for the rest of an entry under the library's limit of 1,000,000 characters. */
-export const MOST_ORIGIN = 800_000;
+/** What an entry holds beside its text and its source row: a standing, and the keys it names. */
+const ROOM = 1_000;
+/** Where the secret of a space stands, and what the runs of this carrier start with. A closing says only who may read, not what is said, so it never counts as having written a row again. */
+export const SECRET = "host.secret", IMPORTED = "migration-", CARRIED = "carry-", CLOSED = "close-";
 
 /** Proposed and unverified rows are never told as accepted ones. */
 export const STANDINGS = ["proposed", "accepted", "superseded", "invalidated", "unverified"] as const;
-const text = { type: "string" }, origin = { type: "string", "x-akb-audience": "restricted", description: "The source row, cell by cell, with its identity" };
+const text = { type: "string" }, link = { "x-akb-relation": "link" }, origin = { type: "string", "x-akb-audience": "restricted", description: "The source row, cell by cell, with its identity" };
 const row = (description: string) => ({
   description, spaces: ["project", "shared"], required: ["text", "standing", "origin"],
-  fields: { text, standing: { enum: [...STANDINGS] }, origin },
+  fields: { text, standing: { enum: [...STANDINGS] }, origin, replaced_by: { ...link, description: "What replaced this, where the library itself could not tie the two" }, about: { ...link, description: "The entry this repeats something of" } },
 });
 export const HOST_SCHEMA = defineSchema({
   name: "host-memory", version: "1.0.0", extends: "akb-core",
@@ -32,8 +37,9 @@ export const HOST_SCHEMA = defineSchema({
       description: "A directed, typed tie. Each end is an entry here, or the name of something the host keeps elsewhere",
       spaces: ["project", "shared"], required: ["edge", "live", "origin"],
       // The library itself leaves out an end that the reader may not know, also when it was closed after the import.
-      fields: { edge: text, live: { type: "boolean" }, from: { "x-akb-relation": "link" }, to: { "x-akb-relation": "link" }, from_outside: text, to_outside: text, origin },
+      fields: { edge: text, live: { type: "boolean" }, from: link, to: link, from_outside: text, to_outside: text, origin },
     },
+    memory_secret: { description: "What the names of ties are made with, so that nobody can work out from one what it ties", spaces: ["project", "shared"], required: ["text"], fields: { text } },
   },
 });
 
@@ -44,21 +50,26 @@ export type Identity = { scope: string; table: string; id: string[] };
 /** Who may read a row, from most to least open. */
 export const LEVELS = ["internal", "personal", "restricted"] as const;
 export type Level = typeof LEVELS[number];
-const strictest = (...all: Level[]) => LEVELS[Math.max(...all.map((a) => LEVELS.indexOf(a)))]!;
+const rank = (audience: string) => LEVELS.findIndex((l) => l === audience), stricter = (a: string, b: string) => rank(a) > rank(b);
+const strictest = (...all: string[]): Level => LEVELS[Math.max(0, ...all.map(rank))]!;
 /** An end of a tie: a source row by table and id, or something outside with who may know of it. */
 export type End = { table: string; id: string; /** The column the id stands in, when it is not the key. */ by?: string } | { outside: string; level: Level };
 type Kind = "memory_node" | "memory_decision" | "memory_pattern" | "memory_learning" | "memory_observation" | "memory_note" | "memory_document";
 /** The kinds above, as types. */
-export type HostKinds = Record<Kind, { text: string; standing: typeof STANDINGS[number]; origin: string }> &
-  { memory_edge: { edge: string; live: boolean; from?: string[]; to?: string[]; from_outside?: string; to_outside?: string; origin: string } };
+export type HostKinds = Record<Kind, { text: string; standing: typeof STANDINGS[number]; origin: string; replaced_by?: string[]; about?: string[] }> &
+  { memory_secret: { text: string }; memory_edge: { edge: string; live: boolean; from?: string[]; to?: string[]; from_outside?: string; to_outside?: string; origin: string } };
+/** Columns the host knows to be UTC where their text does not say so. Without that, a row with such a date stays with the host. */
+type Utc = { utc?: string[] };
 export type TablePlan =
-  | { as: "entry"; kind: Kind; key: string[]; says: string[]; from: string; to?: string; successor?: string; /** The column a successor is named by, when it is not the key. */ successorBy?: string; standing?: (r: Row) => string | undefined;
+  | Utc & { as: "entry"; kind: Kind; key: string[]; says: string[]; from: string; to?: string; successor?: string; /** The column a successor is named by, when it is not the key. */ successorBy?: string; standing?: (r: Row) => string | undefined;
       level: Level; /** Rows that need more than their table does. */ closed?: (r: Row) => boolean; /** Another row this one repeats something of. It is never more open than that one. */ about?: (r: Row) => End | undefined }
-  | { as: "edge"; key: string[]; from: (r: Row) => End; to: (r: Row) => End; edge: (r: Row) => string; at?: string; level: Level; /** False for a tie the host has ended but keeps. */ live?: (r: Row) => boolean }
+  | Utc & { as: "edge"; key: string[]; from: (r: Row) => End; to: (r: Row) => End; edge: (r: Row) => string; at?: string; level: Level; /** False for a tie the host has ended but keeps. */ live?: (r: Row) => boolean }
   | { as: "held"; key: string[]; why: string };
 export type Plan = Record<string, TablePlan>;
 export type Carried = { identity: Identity; digest: string; origin: string; row: Row; plan: TablePlan };
 export type Finding = { row: string; what: string };
+/** A row that stays with the host, and why. */
+export type Held = { row: Carried; why: string; /** What it would be called here. None for a table that is not carried at all. */ key?: string; /** What it reads as from now on if it was carried before. */ standing: "superseded" | "unverified" };
 export type Snapshot = { scope: string; rows: Carried[]; tables: Record<string, { rows: number; digest: string; as: "entry" | "edge" | "held"; why?: string }>; unplanned: string[]; digest: string };
 
 const name = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -70,6 +81,8 @@ const encoded = (id: Identity, cells: Row) => "{\"scope\":" + quoted(id.scope) +
 const lettered = (s: string) => sha256(s).slice(0, 40).replace(/[0-9]/g, (d) => String.fromCharCode(103 + Number(d)));
 export const identityText = ({ scope, table, id }: Identity) => [scope, table, ...id].map((p) => encodeURIComponent(p.toWellFormed())).join("/");
 export const keyOf = (id: Identity, kind: string) => kind.replace("memory_", "") + "." + lettered(identityText(id));
+/** The name of a tie outlives the closing of its ends, so it needs the secret to be worked out from them. */
+export const tieKey = (id: Identity, secret: string) => "edge." + lettered(secret + "\n" + identityText(id));
 export const spaceOf = (scope: string) => scope === "global" ? GLOBAL_SPACE : "project:" + lettered(scope);
 
 /** A cell keeps its storage class. Integers and reals are text, so none is rounded. Text that is not clean UTF-8 is kept as bytes. */
@@ -118,23 +131,78 @@ export function readStore(path: string, scope: string, plan: Plan, mine: RegExp)
   } finally { db.close(); }
 }
 
-/** A stored moment as an instant: SQLite's own form is UTC without saying so, and integers are milliseconds. Undefined when it is no date. */
-export function instant(c: Cell | undefined): string | undefined {
-  const s = plain(c);
-  if (!s) return undefined;
-  const d = c![0] === "i" ? new Date(Number(s)) : new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s) ? s.replace(" ", "T") + "Z" : s);
-  return Number.isNaN(d.getTime()) || d.getUTCFullYear() < 1970 || d.getUTCFullYear() > 9000 ? undefined : d.toISOString();
+const MOMENT = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?)? ?(?:(Z)|([+-]\d{2}):?(\d{2})?)?$/i;
+/** A moment that does not say in which zone. */
+export const zoneless = (c: Cell | undefined) => { const m = c?.[0] === "i" ? null : MOMENT.exec(plain(c)); return !!m && !m[4] && !m[5]; };
+/** A stored moment as an instant, the same on every machine. Integers are milliseconds. Undefined when it is no date, or says no zone and the host does not vouch for UTC. */
+export function instant(c: Cell | undefined, utc = false): string | undefined {
+  const s = plain(c), m = MOMENT.exec(s), whole = c?.[0] === "i" ? new Date(Number(s)) : undefined;
+  if (whole ? Number.isNaN(whole.getTime()) : !m || zoneless(c) && !utc) return undefined;
+  try {
+    const at = whole ? whole.toISOString() : toTime(m![1] + "T" + (m![2] ?? "00:00") + (m![3] ?? ":00") + (m![5] ? m![5] + ":" + (m![6] ?? "00") : "Z")), year = new Date(at).getUTCFullYear();
+    return year < 1970 || year > 9000 ? undefined : at;
+  } catch (e) { if (e instanceof AkbError) return undefined; throw e; }
 }
 const readable = (s: string) => s.replaceAll("\0", " ").replaceAll("{{", "{ {").replace(/\[(?=unavailable)/g, "(");
 
-export type Prepared = { batches: { name: string; records: MigrationRecord<any>[] }[]; findings: Finding[]; held: Carried[]; expected: Map<string, Carried> };
+type Host = Akb<HostKinds>;
+type Piece = { rev: number; layer: number; from: string; to: string };
+/** Where one entry stands in the AKB, in force or not. */
+export type Stand = { key: string; kind: string; title: string; audience: string; /** No tags, and not pinned. */ bare: boolean; data: Json;
+  /** The revision an edit has to name, and the last one there is. */ base: number; last: number;
+  /** Every period it is published for. None when all of it was undone. */ pieces: Piece[];
+  /** What the library says replaced it. */ successor?: string;
+  /** Someone else changed it after this carrier did. */ foreign: boolean };
+export type Standing = { space: string; secret: string; now: string; person: boolean; all: Map<string, Stand> };
+const inForce = (s: Stand, now: string) => s.pieces.some((p) => p.from <= now && now < p.to);
+/** The library does not edit an entry whose successor has taken over. */
+const frozen = (s: Stand, now: string) => !!s.successor && !s.pieces.some((p) => p.to > now);
 
-/** Turns a snapshot into import batches. Replacements come before what replaced them, in one batch. */
-export function prepare(snap: Snapshot): Prepared {
-  const findings: Finding[] = [], held: Carried[] = [], expected = new Map<string, Carried>();
-  const at = new Map(snap.rows.map((r) => [identityText(r.identity), r]));
-  const records = new Map<string, MigrationRecord<any>>(), space = spaceOf(snap.scope);
-  // A tie is as private as its more private end. An end that should be here and is not may have been private, so only whoever sees everything is told.
+/** What one scope of the AKB holds. Only for whoever may read everything. */
+export async function standing(kb: Host, actor: Actor, scope: string): Promise<Standing> {
+  const space = spaceOf(scope), now = new Date().toISOString();
+  if (!kb.schema.canRead(actor.audience, "restricted")) throw new AkbError("DENIED", "only whoever may read everything carries, proves or closes");
+  const secret = (await kb.history(actor, SECRET, { space })).at(-1)?.data.text, { tables } = await kb.dump(), all = new Map<string, Stand>();
+  const by = <T,>(list: T[] | undefined, key: (x: T) => unknown) => { const m = new Map<unknown, T[]>(); for (const x of list ?? []) { const k = key(x), l = m.get(k); if (l) l.push(x); else m.set(k, [x]); } return m; };
+  const revs = by(tables.akb_revision, (r) => r.entry_id), pubs = by(tables.akb_publication, (p) => p.entry_id), heirs = by(tables.akb_successor, (s) => s.entry_id), sets = by(tables.akb_changeset, (c) => c.published_seq), names = new Map<unknown, string>(tables.akb_entry?.map((e) => [e.id, String(e.key)]));
+  for (const e of tables.akb_entry ?? []) {
+    if (e.space !== space || e.key === SECRET) continue;
+    const mine = (pubs.get(e.id) ?? []), versions = (revs.get(e.id) ?? []).sort((a, b) => Number(a.rev) - Number(b.rev)), last = versions.at(-1);
+    if (!last) continue;
+    // Whoever touched it last, leaving out what was undone since.
+    let ours = 0, theirs = 0;
+    for (const seq of new Set([...mine, ...heirs.get(e.id) ?? []].flatMap((p) => [p.published_seq, p.retired_seq]))) for (const c of seq === null ? [] : sets.get(seq) ?? []) {
+      const run = c.author_kind === "agent" ? "" : String(c.run ?? "");
+      if (c.undone_seq !== null || run.startsWith(CLOSED)) continue;
+      if (run.startsWith(IMPORTED) || run.startsWith(CARRIED)) ours = Math.max(ours, Number(seq)); else theirs = Math.max(theirs, Number(seq));
+    }
+    const rev = new Map<unknown, typeof last>(versions.map((r) => [r.id, r]));
+    const pieces = mine.filter((p) => p.retired_seq === null).map((p): Piece & { id: unknown } => ({ id: p.revision_id, rev: Number(rev.get(p.revision_id)?.rev), layer: Number(p.layer), from: String(p.valid_from), to: String(p.valid_to) })).sort((a, b) => b.layer - a.layer || (a.from < b.from ? -1 : 1));
+    const said = rev.get((pieces.find((p) => p.from <= now && now < p.to) ?? pieces.find((p) => p.from > now) ?? pieces.at(-1))?.id ?? last.id) ?? last, open = pieces.filter((p) => p.to > now).map((p) => p.rev);
+    const heir = names.get((heirs.get(e.id) ?? []).find((s) => s.retired_seq === null)?.successor_id ?? "");
+    all.set(String(e.key), { key: String(e.key), kind: String(e.kind), title: String(said.title), audience: String(said.audience), bare: said.tags === "[]" && Number(said.pinned) === 0, data: JSON.parse(String(said.data)) as Json,
+      base: open.length ? Math.max(...open) : Number(last.rev), last: Number(last.rev), pieces: pieces.map(({ id: _, ...p }) => p), ...(heir ? { successor: heir } : {}), foreign: theirs > ours });
+  }
+  return { space, secret: typeof secret === "string" ? secret : "", now, person: actor.kind === "human", all };
+}
+
+/** How one source row has to stand in the AKB. */
+export type Want = { row: Carried; me: string; key: string; kind: keyof HostKinds & string; title: string; audience: Level; from: string; to: string; data: Json;
+  /** What the library has to say replaced it. */ heir?: string;
+  /** What it replaces the moment it is made. */ over: string[];
+  /** Rows that have to stand before it does. */ after: string[] };
+export type Prepared = { wants: Map<string, Want>; findings: Finding[]; held: Held[] };
+
+/**
+ * Works out what the source implies, given what the AKB holds. The library ties a successor only while it makes it. So a replacement
+ * between two entries that both have a name here already is said by the older one itself: superseded, and by what.
+ * Whatever cannot be told exactly and safely is held: it stays with the host, with the reason.
+ */
+export function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Standing, "secret" | "all" | "now" | "person">): Prepared {
+  const findings: Finding[] = [], stays = new Map<Carried, string>(), wants = new Map<string, Want>(), names = new Map(snap.rows.map((r) => [r, identityText(r.identity)]));
+  const nameOf = (r: Carried) => names.get(r)!, note = (r: Carried, what: string) => { findings.push({ row: nameOf(r), what }); };
+  const at = new Map(snap.rows.map((r) => [nameOf(r), r])), keys = new Map(snap.rows.map((r) => [r, r.plan.as === "edge" ? tieKey(r.identity, secret) : r.plan.as === "entry" ? keyOf(r.identity, r.plan.kind) : ""]));
+  const keyFor = (r: Carried) => keys.get(r)!, rows = new Map(snap.rows.map((r) => [keyFor(r), r])), stand = (r: Carried) => all.get(keyFor(r));
   const others = new Map<string, Map<string, Carried>>();
   const where = (e: End) => {
     if ("outside" in e) return undefined;
@@ -144,114 +212,284 @@ export function prepare(snap: Snapshot): Prepared {
     if (!index) others.set(name, index = new Map(snap.rows.flatMap((r) => { const c = r.row[by]; return r.identity.table === e.table && c != null ? [[c, r] as const] : []; })));
     return index.get(e.id);
   };
-  const audience = (r: Carried, deep = 0): Level => {
-    if (r.plan.as !== "entry") return "restricted";
-    if (r.plan.closed?.(r.row)) return "restricted";
-    const about = r.plan.about?.(r.row);
-    return about && deep < 3 ? strictest(r.plan.level, endLevel(about, deep + 1)) : r.plan.level;
-  };
-  const endLevel = (e: End, deep = 0): Level => { if ("outside" in e) return e.level; const r = where(e); return r ? audience(r, deep) : "restricted"; };
+  const told = (e: End) => readable("outside" in e ? e.outside : identityText({ scope: snap.scope, table: e.table, id: [...e.by ? [e.by] : [], e.id] }));
+  const said = (r: Carried) => r.plan.as === "entry" ? r.plan.says.map((c) => plain(r.row[c])).filter(Boolean).map(readable).join("\n\n") : "";
+  const fits = (r: Carried) => nameOf(r).length <= MOST.evidenceRef && ROOM + JSON.stringify(r.plan.as === "edge" ? [readable(r.plan.edge(r.row)), told(r.plan.from(r.row)), told(r.plan.to(r.row)), r.origin] : [said(r), r.origin]).length <= MOST.data;
+  for (const r of snap.rows) {
+    const p = r.plan, vague = p.as === "held" ? undefined : (p.as === "edge" ? [p.at] : [p.from, p.to]).find((c) => c !== undefined && !p.utc?.includes(c) && zoneless(r.row[c]));
+    if (p.as === "held") stays.set(r, p.why);
+    else if (!fits(r)) stays.set(r, "is too large for one entry");
+    else if (vague !== undefined) stays.set(r, "has a date without a zone in " + vague + ", and the plan does not call that column UTC");
+  }
+  const date = (r: Carried, column: string | undefined) => column === undefined || r.plan.as === "held" ? undefined : instant(r.row[column], r.plan.utc?.includes(column));
+  const began = (r: Carried) => (r.plan.as === "entry" ? date(r, r.plan.from) : undefined), begins = (r: Carried) => began(r) ?? "1970-01-01T00:00:00.000Z";
   /** When the source says a row stopped being true. */
-  const over = (r: Carried) => r.plan.as === "entry" && r.plan.to ? instant(r.row[r.plan.to]) : undefined;
-  const next = new Map<string, string>();
+  const over = (r: Carried) => r.plan.as === "entry" ? date(r, r.plan.to) : undefined;
+
+  // What replaced what. Where that cannot be told exactly the older row is held, since in force it would read as if nothing had replaced it.
+  const replaced = new Set<Carried>(), next = new Map<Carried, Carried>();
   for (const r of snap.rows) {
-    if (r.plan.as !== "entry" || !r.plan.successor) continue;
-    const to = r.row[r.plan.successor];
-    if (to == null) continue;
-    const me = identityText(r.identity), other = where({ table: r.identity.table, id: to, by: r.plan.successorBy });
-    if (!other) findings.push({ row: me, what: "names a successor that does not exist" });
-    else next.set(me, identityText(other.identity));
+    const to = r.plan.as === "entry" && r.plan.successor ? r.row[r.plan.successor] : undefined;
+    if (r.plan.as !== "entry" || !plain(to)) continue;
+    const heir = where({ table: r.identity.table, id: to!, ...(r.plan.successorBy ? { by: r.plan.successorBy } : {}) });
+    replaced.add(r);
+    if (heir) next.set(r, heir);
+    else if (!stays.has(r)) stays.set(r, "names a successor that does not exist");
   }
-  for (const start of [...next.keys()]) {
-    const seen = new Set<string>();
-    for (let k: string | undefined = start; k; k = next.get(k)) {
-      if (seen.has(k)) { for (const one of seen) if (next.delete(one)) findings.push({ row: one, what: "is in a circle of successors, so each stands alone" }); break; }
-      seen.add(k);
-    }
+  for (const start of next.keys()) {
+    const seen = new Set<Carried>();
+    let r: Carried | undefined = start;
+    for (; r && !seen.has(r); r = next.get(r)) seen.add(r);
+    // Only those in the circle itself. What leads to it is held below, for its successor is.
+    for (let one = r; one && !stays.has(one); one = next.get(one)) stays.set(one, "is in a circle of successors");
   }
-  const replaces = new Map<string, string[]>();
-  for (const [old, heir] of next) {
-    const a = at.get(old)!, b = at.get(heir)!;
-    const from = (r: Carried) => r.plan.as === "entry" ? instant(r.row[r.plan.from]) : undefined;
-    if (!from(a) || !from(b) || from(a)! >= from(b)!) { findings.push({ row: old, what: "was replaced by something no newer, so the tie is kept in its source row only" }); next.delete(old); continue; }
-    if (LEVELS.indexOf(audience(a)) > LEVELS.indexOf(audience(b))) { findings.push({ row: old, what: "is more private than its successor, so the tie is kept in its source row only" }); next.delete(old); continue; }
-    replaces.set(heir, [...replaces.get(heir) ?? [], old]);
+
+  /** Who may read a row, as the source says. A tie is as private as its more private end. An end that should be here and is not may have been private. */
+  const level = (r: Carried, deep = 0): Level => {
+    if (r.plan.as !== "entry" || r.plan.closed?.(r.row) || deep > LEVELS.length) return "restricted";
+    const about = r.plan.about?.(r.row), end = about && where(about);
+    return about ? strictest(r.plan.level, "outside" in about ? about.level : end && !stays.has(end) ? known(keyFor(end), deep + 1) : "restricted") : r.plan.level;
+  };
+  /** Opening something to more readers needs a person, so until one agrees it stays as closed as it is. */
+  const waits = (r: Carried, s: Stand | undefined, deep = 0) => !person && !!s && stricter(s.audience, level(r, deep));
+  /** The key of what the library says, or will say, replaced a row. */
+  const heirs = new Map<Carried, string>();
+  const heirOf = (key: string) => all.get(key)?.successor ?? (rows.has(key) ? heirs.get(rows.get(key)!) : undefined);
+  /** Who may know of an entry as it will stand, or of what it leads to. */
+  const known = (key: string, deep = 0): Level => {
+    const r = rows.get(key), s = all.get(key), heir = heirOf(key);
+    return strictest(r ? level(r, deep) : "internal", ...(s && (!r || s.foreign || waits(r, s, deep)) ? [s.audience] : []), ...(heir ? [known(heir, deep)] : []));
+  };
+  for (const [r, heir] of next) {
+    if (stays.has(r)) continue;
+    if (!began(r) || !began(heir) || begins(r) >= begins(heir)) stays.set(r, "was replaced by something no newer");
+    else if (stricter(level(heir), level(r))) stays.set(r, "was replaced by something more private");
+    else if (stricter(level(r), level(heir))) stays.set(r, "is more private than its successor");
   }
+  // What leads to a held row is held as well, however long the way.
+  for (let more = true; more;) { more = false; for (const [r, heir] of next) if (!stays.has(r) && stays.has(heir)) { stays.set(r, "names a successor that stays with the host"); more = true; } }
+  for (const [r, heir] of next) if (!stays.has(r) && !stand(r)?.successor && !stand(r)?.foreign && !stand(heir)) heirs.set(r, keyFor(heir));
+  /** A link needs an end that is in force, or leads to one. */
+  const linkable = (key: string): boolean => {
+    const r = rows.get(key), s = all.get(key), heir = heirOf(key);
+    if (heir) return linkable(heir);
+    if (!r || s?.foreign || waits(r, s)) return !!s && inForce(s, now);
+    return !stays.has(r) && !over(r) && begins(r) <= now;
+  };
+  /** A row with everything it leads to. */
+  const line = (r: Carried): string[] => { const heir = heirOf(keyFor(r)), then = heir === undefined ? undefined : rows.get(heir); return [nameOf(r), ...then ? line(then) : []]; };
+
   for (const r of snap.rows) {
-    const me = identityText(r.identity), p = r.plan;
-    if (p.as === "held") { held.push(r); continue; }
-    if (r.origin.length > MOST_ORIGIN) { held.push(r); findings.push({ row: me, what: "is too large for one entry and stays with the host" }); continue; }
-    const kind = p.as === "edge" ? "memory_edge" : p.kind, key = keyOf(r.identity, kind), evidence = [{ type: "system" as const, ref: me }];
-    expected.set(key, r);
+    const me = nameOf(r), p = r.plan, key = keyFor(r);
+    if (p.as === "held" || stays.has(r)) continue;
     if (p.as === "edge") {
-      const from = p.from(r.row), to = p.to(r.row);
-      // A link needs an end that is in force. What the source ended keeps its name, for whoever sees everything: a name in text cannot be closed later.
-      const past = (e: End) => { const x = where(e); return x !== undefined && over(x) !== undefined && !next.has(identityText(x.identity)); };
-      const side = (e: End) => { const x = where(e); return x && x.plan.as === "entry" && x.origin.length <= MOST_ORIGIN && !past(e) ? keyOf(x.identity, x.plan.kind) : undefined; };
-      const level = (e: End) => "outside" in e || side(e) ? endLevel(e) : "restricted";
-      const told = (e: End) => "outside" in e ? e.outside : identityText({ scope: snap.scope, table: e.table, id: [...e.by ? [e.by] : [], e.id] }), a = side(from), b = side(to);
-      for (const e of [from, to]) if (!("outside" in e) && !side(e)) findings.push({ row: me, what: !where(e) ? "has an end that does not exist" : past(e) ? "has an end that is over, so only its name is kept" : "has an end that stays with the host" });
-      records.set(me, { id: sha256(me), date: (p.at && instant(r.row[p.at])) || "1970-01-01", sources: evidence, entry: { key, space, kind, title: "Tie", audience: strictest(p.level, level(from), level(to)),
-        data: { edge: p.edge(r.row), live: p.live?.(r.row) ?? true, ...(a ? { from: [a] } : { from_outside: readable(told(from)) }), ...(b ? { to: [b] } : { to_outside: readable(told(to)) }), origin: r.origin } } });
+      const from = p.from(r.row), to = p.to(r.row), began = date(r, p.at);
+      const ends = [from, to].map((e) => {
+        if ("outside" in e) return { level: e.level, why: e.level === "restricted" ? "has an end that is hidden" : undefined };
+        const x = where(e), level = x && known(keyFor(x));
+        return { x, level: level ?? "restricted" as const, why: !x ? "has an end that does not exist" : x.plan.as !== "entry" || stays.has(x) ? "has an end that stays with the host" : !linkable(keyFor(x)) ? "has an end that is not in force" : level === "restricted" ? "has an end that is hidden" : undefined };
+      });
+      // A tie with one end named would tell that there is another.
+      const why = ends.find((e) => e.why)?.why, [a, b] = ends.map((e) => e.x);
+      if (why) { stays.set(r, why); continue; }
+      if (p.at && r.row[p.at] != null && !began) note(r, "has a date that is no date");
+      wants.set(me, { row: r, me, key, kind: "memory_edge", title: "Tie", audience: strictest(p.level, ...ends.map((e) => e.level)), from: began ?? "1970-01-01T00:00:00.000Z", to: MAX_TIME, over: [], after: [a, b].flatMap((x) => x ? line(x) : []),
+        data: { edge: readable(p.edge(r.row)), live: p.live?.(r.row) ?? true, ...(a ? { from: [keyFor(a)] } : { from_outside: told(from) }), ...(b ? { to: [keyFor(b)] } : { to_outside: told(to) }), origin: r.origin } });
       continue;
     }
-    const said = p.says.map((c) => plain(r.row[c])).filter(Boolean).map(readable).join("\n\n"), from = instant(r.row[p.from]), ended = over(r);
-    if (!from) findings.push({ row: me, what: "has no readable start date" });
-    if (p.to && r.row[p.to] != null && !ended) findings.push({ row: me, what: "has an end date that is no date" });
-    const starts = from ?? "1970-01-01T00:00:00.000Z", until = ended && !next.has(me) ? ended > starts ? ended : new Date(Date.parse(starts) + 1).toISOString() : undefined;
-    const says = p.standing?.(r.row), known = STANDINGS.find((x) => x === says), standing = next.has(me) ? "superseded" : ended ? "invalidated" : known ?? "unverified";
-    if (says !== undefined && !known) findings.push({ row: me, what: "has a standing nobody knows, so it counts as unverified" });
-    records.set(me, { id: sha256(me), date: starts, sources: evidence, ...(replaces.has(me) ? { replaces: replaces.get(me)!.map((o) => sha256(o)) } : {}),
-      entry: { key, space, kind, title: kind.replace("memory_", "Host "), audience: audience(r), ...(until ? { valid: { to: until } } : {}), data: { text: said || "(empty)", standing, origin: r.origin } } });
+    const from = begins(r), ended = over(r), heir = next.get(r), tied = heirOf(key), audience = level(r), about = p.about?.(r.row), source = about && where(about);
+    if (!began(r)) note(r, "has no readable start date");
+    if (p.to && r.row[p.to] != null && !ended) note(r, "has an end date that is no date");
+    const says = p.standing?.(r.row), known_ = STANDINGS.find((x) => x === says);
+    if (says !== undefined && !known_) note(r, "has a standing nobody knows, so it counts as unverified");
+    const until = ended ? ended > from ? ended : new Date(Date.parse(from) + 1).toISOString() : MAX_TIME, named = heir && !tied && linkable(keyFor(heir)) && !stricter(known(keyFor(heir)), audience) ? heir : undefined;
+    const copied = source && source !== r && source.plan.as === "entry" && !stays.has(source) && linkable(keyFor(source)) ? source : undefined;
+    wants.set(me, { row: r, me, key, kind: p.kind, title: p.kind.replace("memory_", "Host "), audience, from, to: heir && tied === keyFor(heir) && begins(heir) < until ? begins(heir) : until,
+      ...(heir && heirs.has(r) ? { heir: keyFor(heir) } : tied && heir && tied === keyFor(heir) ? { heir: tied } : {}), over: [], after: [named, copied].flatMap((x) => x ? line(x) : []),
+      data: { text: said(r) || "(empty)", standing: replaced.has(r) ? "superseded" : ended ? "invalidated" : known_ ?? "unverified", origin: r.origin, ...(named ? { replaced_by: [keyFor(named)] } : {}), ...(copied ? { about: [keyFor(copied)] } : {}) } });
   }
-  // Chains stay whole. The rest is cut into parts of a fixed order, so the same source always gives the same batches.
-  const root = (k: string): string => next.has(k) ? root(next.get(k)!) : k, groups = new Map<string, string[]>();
-  for (const k of [...records.keys()].sort()) groups.set(root(k), [...groups.get(root(k)) ?? [], k]);
-  const depth = (k: string): number => next.has(k) ? 1 + depth(next.get(k)!) : 0;
-  const batches: Prepared["batches"] = [];
-  let part: MigrationRecord<any>[] = [];
-  const close = () => { if (part.length) batches.push({ name: "host-" + digestOf([snap.scope, snap.digest, batches.length]), records: part }); part = []; };
-  const tie = (group: string[]) => records.get(group[0]!)!.entry.kind === "memory_edge" ? 1 : 0;
-  for (const group of [...groups.values()].sort((a, b) => tie(a) - tie(b))) {
-    if (part.length && part.length + group.length > BATCH) close();
-    part.push(...group.sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1)).map((k) => records.get(k)!));
-  }
-  close();
-  // Ends come before the ties that name them.
-  return { batches, findings, held, expected };
+  for (const [r] of heirs) { const heir = wants.get(nameOf(next.get(r)!)); heir?.over.push(keyFor(r)); heir?.after.push(nameOf(r)); }
+  const held = [...stays].map(([row, why]): Held => ({ row, why, ...(row.plan.as === "held" ? {} : { key: keyFor(row) }), standing: replaced.has(row) ? "superseded" : "unverified" }));
+  for (const { row, why } of held) note(row, why + ", so it stays with the host");
+  return { wants, findings, held };
 }
 
-export type Receipt = { run: string; ids: string[]; repeated: number; pending: number };
-/** Previews and applies every batch. Stopped halfway, the same call again goes on where it stopped. */
-export async function carry(kb: Akb<any>, actor: Actor, snap: Snapshot, stop?: (batch: number) => void): Promise<{ receipts: Receipt[]; findings: Finding[]; held: Carried[] }> {
+/** Everything in which an entry differs from what its source row implies. */
+function differs(w: Want, s: Stand): string[] {
+  const [p] = s.pieces, out: string[] = [];
+  if (s.title !== w.title || !s.bare) out.push("title");
+  if (s.audience !== w.audience) out.push("audience");
+  if (s.pieces.length !== 1 || p?.layer !== 0 || p.from !== w.from || p.to !== w.to) out.push("validity");
+  if (s.successor !== w.heir) out.push("supersession");
+  for (const f of new Set([...Object.keys(w.data), ...Object.keys(s.data)])) if (canonical(w.data[f]) !== canonical(s.data[f])) out.push(f);
+  return out;
+}
+type Origin = { scope: string; table: string; id: string[]; cells: Row };
+/** The source row an entry was made from. Undefined for what the host's people wrote here themselves. */
+function originOf(s: Stand): Origin | undefined {
+  const { origin } = s.data;
+  if (typeof origin !== "string" || !origin.startsWith("{")) return undefined;
+  try { const o = JSON.parse(origin) as Partial<Origin>; return typeof o.scope === "string" && typeof o.table === "string" && Array.isArray(o.id) && o.cells ? o as Origin : undefined; } catch { return undefined; }
+}
+/** What stands here for a row the source no longer has. */
+const gone = (scope: string, wants: Map<string, Want>, held: Held[], all: Map<string, Stand>) => {
+  const here = new Set([...wants.keys(), ...held.map((h) => identityText(h.row.identity))]);
+  return [...all.values()].flatMap((s) => { const o = s.pieces.length ? originOf(s) : undefined, me = o?.scope === scope ? identityText(o) : undefined; return me !== undefined && !here.has(me) ? [me] : []; });
+};
+
+export type Receipt = { run: string; ids: string[]; pending: number };
+type Sent = { ids: string[]; pending: number };
+const REPLACED = "was replaced here, and the library edits nothing that was replaced. Undo what replaced it and carry again: ";
+/** Whether what was carried of a row that is held now is out of everyone's way. */
+const putAway = (h: Held, s: Stand) => s.audience === "restricted" && (s.foreign || s.kind === "memory_edge" || s.data.standing === h.standing);
+/** Closes entries to all but whoever sees everything, each together with every tie that names it and every copy of what it says, in one change. Gives those the library does not let anyone edit. */
+async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys: string[], opts: { run?: string; /** What some of them read as from now on. */ standing?: Map<string, Held["standing"]> } = {}): Promise<Sent & { left: string[]; closed: string[] }> {
+  const naming = new Map<string, Stand[]>(), todo = new Set(keys), ops: Op<HostKinds>[] = [], left: string[] = [], done: Stand[] = [];
+  for (const s of all.values()) for (const f of ["from", "to", "about"]) for (const k of Array.isArray(s.data[f]) ? s.data[f] : []) naming.set(String(k), [...naming.get(String(k)) ?? [], s]);
+  for (const key of todo) {
+    const s = all.get(key);
+    for (const n of naming.get(key) ?? []) todo.add(n.key);
+    const standing = s?.foreign || s?.kind === "memory_edge" ? undefined : opts.standing?.get(key);
+    if (!s?.pieces.length || s.audience === "restricted" && (standing === undefined || s.data.standing === standing)) continue;
+    if (frozen(s, now)) { left.push(key); continue; }
+    // For the whole time it covers, so that one that has ended is not brought back.
+    ops.push({ op: "update", space, key, base: s.base, correct: true, set: { audience: "restricted", ...(standing ? { data: { standing } } : {}) } });
+    done.push(s);
+    if (standing) s.data = { ...s.data, standing };
+  }
+  if (!ops.length) return { ids: [], pending: 0, left, closed: [] };
+  const r = await kb.submit(actor, { reason: "close to all but whoever sees everything", ops, ...(opts.run ? { run: opts.run } : {}) });
+  if (r.status === "published") for (const s of done) { s.audience = "restricted"; s.base = ++s.last; }
+  return { ids: [r.id], pending: r.status === "published" ? 0 : 1, left, closed: done.map((s) => s.key) };
+}
+/** Closes one entry with everything that names it. The carrier leaves it closed, whatever the source says. */
+export async function close(kb: Host, actor: Actor, scope: string, key: string): Promise<{ closed: string[]; left: string[]; pending: number }> {
+  const { closed, left, pending } = await shut(kb, actor, await standing(kb, actor, scope), [key]);
+  return { closed, left, pending };
+}
+
+export type Done = { receipts: Receipt[]; findings: Finding[]; held: Held[]; /** Rows that were changed here since, and were left as they are. */ conflicts: Finding[]; /** Rows the source no longer has, which stay. */ gone: string[]; /** Rows that were undone here and are back. */ again: string[]; made: number; updated: number; closed: number; same: number };
+const OPTIONAL: Partial<Record<string, string[]>> = { memory_edge: ["from", "to", "from_outside", "to_outside"] };
+/**
+ * Makes the AKB say what the source says, row by row, and touches nothing that says it already. So the same call goes on where a
+ * stopped one left off, and carries again what was undone. The secret stays when an import is taken back, or its ties would get new names.
+ */
+export async function carry(kb: Host, actor: Actor, snap: Snapshot, stop?: (step: number) => void): Promise<Done> {
   if (snap.unplanned.length) throw new Error("no plan for " + snap.unplanned.join(", ") + "; nothing was carried");
-  const { batches, findings, held } = prepare(snap), receipts: Receipt[] = [];
-  for (const [i, b] of batches.entries()) {
-    stop?.(i);
-    let r = await importRecords(kb, actor, b.name, b.records);
-    if (!r.results) r = await importRecords(kb, actor, b.name, b.records, { apply: r.digest });
-    receipts.push({ run: r.run, ids: r.results!.map((x) => x.id), repeated: r.results!.filter((x) => x.repeated).length, pending: r.results!.filter((x) => x.status !== "published").length });
+  let is = await standing(kb, actor, snap.scope);
+  const { space } = is, head = await kb.head();
+  if (!is.secret) {
+    await kb.submit(actor, { reason: "a secret for the names of ties", ops: [{ op: "create", space, key: SECRET, kind: "memory_secret", title: "Secret of the carrier", audience: "restricted", data: { text: randomBytes(32).toString("hex") } }] });
+    is = await standing(kb, actor, snap.scope);
+    if (!is.secret) throw new Error("the secret needs someone whose changes count at once; nothing was carried");
   }
-  return { receipts, findings, held };
+  const { all, now, secret } = is, { wants, findings, held } = prepare(snap, is);
+  const out: Done = { receipts: [], findings, held, conflicts: [], gone: gone(snap.scope, wants, held, all), again: [], made: 0, updated: 0, closed: 0, same: 0 };
+  for (const row of out.gone) findings.push({ row, what: "is gone from the source, and stays here" });
+  let step = 0;
+  const run = (start: string) => start + sha256(secret + " " + head + " " + step), receipt = (run: string, { ids, pending }: Sent) => { const last = out.receipts.at(-1); if (last?.run === run) { last.ids.push(...ids); last.pending += pending; } else if (ids.length) out.receipts.push({ run, ids, pending }); };
+
+  // First what fewer may read from now on, also where someone changed the text since. What was carried of a row that is held now is put away with it.
+  const away = new Map(held.flatMap((h) => { const s = h.key === undefined ? undefined : all.get(h.key); return s?.pieces.length && !putAway(h, s) ? [[s.key, h.standing] as const] : []; }));
+  const shutting = [...away.keys(), ...[...wants.values()].filter((w) => { const s = all.get(w.key); return w.audience === "restricted" && !!s?.pieces.length && stricter(w.audience, s.audience); }).map((w) => w.key)];
+  for (let i = 0; i < shutting.length; i += BATCH) {
+    stop?.(step);
+    step++;
+    const name = run(CLOSED), done = await shut(kb, actor, is, shutting.slice(i, i + BATCH), { run: name, standing: away });
+    out.closed += done.closed.length;
+    receipt(name, done);
+    for (const h of held) if (h.key !== undefined && done.left.includes(h.key)) findings.push({ row: identityText(h.row.identity), what: REPLACED + "audience" });
+  }
+
+  const levels = new Map<string, number>();
+  const level = (me: string): number => { let l = levels.get(me); if (l === undefined) { levels.set(me, 0); levels.set(me, l = 1 + Math.max(-1, ...(wants.get(me)?.after ?? []).map(level))); } return l; };
+  const place = (w: Want) => [w.kind === "memory_edge" ? 1 : 0, level(w.me), all.has(w.key) || w.over.length ? 1 : 0] as const;
+  const order = [...wants.values()].map((w) => ({ w, at: place(w) })).sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1] || a.at[2] - b.at[2] || (a.w.me < b.w.me ? -1 : 1)).map((x) => x.w);
+  let part: Want[] = [], name = "";
+  const entry = (w: Want) => ({ key: w.key, space, kind: w.kind, title: w.title, audience: w.audience, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, data: w.data }) as MigrationRecord<HostKinds>["entry"];
+  const evidence = (w: Want) => [{ type: "system" as const, ref: w.me }];
+  const stands = (w: Want, rev: number, successor?: string) => { all.set(w.key, { key: w.key, kind: w.kind, title: w.title, audience: w.audience, bare: true, data: w.data, base: rev, last: rev, pieces: [{ rev, layer: 0, from: w.from, to: w.to }], foreign: false, ...(successor ? { successor } : {}) }); };
+  const flush = async () => {
+    if (!part.length) return;
+    stop?.(step);
+    step++;
+    // The history shows this to every reader: a key they can see, and one date for all. A hash of the row would let someone confirm a guess.
+    const batch = sha256(secret + " " + head + " " + step), records = part.map((w): MigrationRecord<HostKinds> => ({ id: w.key, date: "1970-01-01", sources: evidence(w), entry: entry(w) }));
+    const { digest } = await importRecords(kb, actor, batch, records), r = await importRecords(kb, actor, batch, records, { apply: digest }), results = r.results ?? [];
+    receipt(r.run, { ids: results.map((x) => x.id), pending: results.filter((x) => x.status !== "published").length });
+    for (const w of part) stands(w, 1);
+    out.made += part.length;
+    part = [];
+  };
+  const send = async (w: Want, ops: Op<HostKinds>[], base: number): Promise<boolean> => {
+    await flush();
+    stop?.(step);
+    step++;
+    // One run for changes in a row, so taking them back meets every entry in the order it was touched.
+    if (out.receipts.at(-1)?.run !== name) name = run(CARRIED);
+    const sub: Submission<HostKinds> = { reason: "carry what the source says now", run: name, evidence: evidence(w), ops, idempotency_key: sha256([secret, w.key, base, canonical(JSON.parse(JSON.stringify(ops)))].join(" ")) }, r = await kb.submit(actor, sub), done = r.status === "published";
+    if (!done) findings.push({ row: w.me, what: r.status === "pending" ? "waits for a person to agree" : "was put to a person before, and is " + r.status });
+    if (!r.repeated) receipt(name, { ids: [r.id], pending: done ? 0 : 1 });
+    return done;
+  };
+  for (const w of order) {
+    const s = all.get(w.key);
+    if (!s) {
+      if (!w.over.length) { part.push(w); if (part.length === BATCH) await flush(); continue; }
+      await flush();
+      const replaces = w.over.map((key) => ({ space, key, base: all.get(key)?.base ?? 1 }));
+      if (await send(w, [{ op: "supersede", replaces, ...entry(w) }], 0)) { stands(w, 1); out.made++; }
+      continue;
+    }
+    // A successor that is made later in this same carry is not missing yet.
+    const what = differs(w, s).filter((d) => d !== "supersession" || all.has(w.heir ?? "") || s.successor !== undefined);
+    if (!what.length) { out.same++; continue; }
+    if (s.foreign) { const conflict = { row: w.me, what: "was changed here since, so it stays as it is: " + what.join(", ") }; out.conflicts.push(conflict); findings.push(conflict); continue; }
+    const moved = what.includes("validity");
+    if (frozen(s, now) || s.successor !== w.heir && s.successor !== undefined || s.successor && moved) { findings.push({ row: w.me, what: REPLACED + what.join(", ") }); continue; }
+    const set = { title: w.title, audience: w.audience, tags: [], pinned: false, data: { ...Object.fromEntries((OPTIONAL[w.kind] ?? ["replaced_by", "about"]).map((f) => [f, null])), ...w.data } };
+    const start = s.pieces.map((p) => p.from).sort()[0], back = !s.pieces.length;
+    if (await send(w, moved ? [...(start ? [{ op: "retire" as const, space, key: w.key, base: s.base, from: start }] : []), { op: "update", space, key: w.key, base: s.base, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, set }] : [{ op: "update", space, key: w.key, base: s.base, correct: true, set }], s.last)) {
+      stands(w, s.last + 1);
+      if (back) out.again.push(w.me); else out.updated++;
+    }
+  }
+  await flush();
+  return out;
 }
 
-export type Proof = { tables: Record<string, { source: number; carried: number; held: number; digest: string; equal: boolean }>; missing: string[]; changed: string[]; extra: string[] };
-/** Reads every carried row back out of the AKB and compares it, cell for cell, with a fresh read of the source. */
-export async function prove(kb: Akb<any>, actor: Actor, snap: Snapshot): Promise<Proof> {
-  const { expected, held } = prepare(snap), space = spaceOf(snap.scope), out: Proof = { tables: {}, missing: [], changed: [], extra: [] };
-  const back = new Map<string, string[]>(Object.keys(snap.tables).map((t) => [t, []]));
-  for (const [key, r] of expected) {
-    const first = (await kb.history(actor, key, { space })).at(-1), origin = first?.data.origin;
-    if (typeof origin !== "string") out.missing.push(identityText(r.identity));
-    else { if (origin !== r.origin) out.changed.push(identityText(r.identity)); back.get(r.identity.table)!.push(sha256(origin)); }
+export type Proof = { tables: Record<string, { source: number; /** Rows that stand exactly as the source implies. */ proven: number; /** Rows that stay with the host. Nothing is proven of them. */ held: number; digest: string; equal: boolean }>;
+  /** How many readings were compared: every proven row as each kind of reader is told of it. */ readings: number;
+  missing: string[]; changed: Finding[]; extra: string[]; /** Rows that stay with the host, each with its reason. */ held: Finding[] };
+/** What readers are told of one entry, beside what the source implies: its text, dates, standing, audience and links, and nothing at all for those it is not for. Gives what is wrong, for each kind of reader. */
+async function readings(kb: Host, actor: Actor, space: string, now: string, w: Want): Promise<string[]> {
+  const current = w.from <= now && now < w.to, out: string[] = [];
+  for (const audience of LEVELS) {
+    const e = await kb.get({ ...actor, audience }, w.key, { spaces: [space], ...(current ? {} : { at: w.from }) }), may = !stricter(w.audience, audience);
+    if (!may || !e) { if (may || e) out.push(may ? "not told to " + audience : "told to " + audience); continue; }
+    const links = ["from", "to", "replaced_by", "about"], data = e.data as Json;
+    const same = e.key === w.key && e.title === w.title && e.audience === w.audience && e.valid.from === w.from && (e.valid.to ?? MAX_TIME) === w.to
+      && Object.entries(w.data).every(([f, v]) => f === "origin" ? data[f] === (audience === "restricted" ? v : undefined) : links.includes(f) && !current || canonical(data[f]) === canonical(v))
+      && (!current || links.every((f) => f in w.data || !(f in data)));
+    if (!same) out.push("reads differently to " + audience);
   }
-  const { tables } = await kb.dump();
-  for (const e of tables.akb_entry ?? []) if (e.space === space && !expected.has(String(e.key))) out.extra.push(String(e.key));
-  const kept = new Map<string, number>();
-  for (const r of held) { kept.set(r.identity.table, (kept.get(r.identity.table) ?? 0) + 1); back.get(r.identity.table)!.push(r.digest); }
+  return out;
+}
+/** Compares what is in force, and what readers are told of it, with a fresh read of the source: every cell, and all that follows from them. */
+export async function prove(kb: Host, actor: Actor, snap: Snapshot): Promise<Proof> {
+  const is = await standing(kb, actor, snap.scope), { wants, held } = prepare(snap, is), out: Proof = { tables: {}, readings: 0, missing: [], changed: [], extra: gone(snap.scope, wants, held, is.all), held: held.map((h) => ({ row: identityText(h.row.identity), what: h.why })) };
+  const back = new Map<string, string[]>(Object.keys(snap.tables).map((t) => [t, []]));
+  for (const w of wants.values()) {
+    const s = is.all.get(w.key);
+    if (!s?.pieces.length) { out.missing.push(w.me); continue; }
+    let what = differs(w, s);
+    if (!what.length) { what = await readings(kb, actor, is.space, is.now, w); out.readings += LEVELS.length; }
+    if (what.length) out.changed.push({ row: w.me, what: what.join(", ") }); else back.get(w.row.identity.table)!.push(sha256(String(s.data.origin)));
+  }
+  for (const h of held) { const s = h.key === undefined ? undefined : is.all.get(h.key); if (s?.pieces.length && !putAway(h, s)) out.changed.push({ row: identityText(h.row.identity), what: "stays with the host, and what was carried of it before is still told" }); }
   for (const [t, { rows, digest }] of Object.entries(snap.tables)) {
-    const all = back.get(t)!, now = sha256(all.sort().join("\n")), n = kept.get(t) ?? 0;
-    out.tables[t] = { source: rows, carried: all.length - n, held: n, digest: now, equal: now === digest && all.length === rows };
+    const all = back.get(t)!, now = sha256(all.sort().join("\n"));
+    out.tables[t] = { source: rows, proven: all.length, held: held.filter((h) => h.row.identity.table === t).length, digest: now, equal: now === digest && all.length === rows };
   }
   return out;
 }
@@ -265,13 +503,13 @@ const point = (n: Name) => "key" in n ? "=" + n.key : "~" + n.outside;
  * Every tie one reader may know of, read once and good until the next change. A tie whose other end is hidden from
  * them is left out whole. No tag or index names an end, since that would outlast its closing.
  */
-export async function graph(kb: Akb<any>, actor: Actor, scope: string): Promise<Graph> {
+export async function graph(kb: Host, actor: Actor, scope: string): Promise<Graph> {
   const spaces = [spaceOf(scope)], out: Graph = { from: new Map(), to: new Map() };
   const add = (m: Map<string, Tie[]>, at: Name, t: Tie) => { const k = point(at), list = m.get(k); if (list) list.push(t); else m.set(k, [t]); };
   for (const f of await kb.list(actor, { spaces, kind: "memory_edge", limit: 1_000_000 })) {
     const e = await kb.get(actor, f.key, { spaces, kind: "memory_edge" });
-    const end = (way: string): Name | undefined => { const held = e?.data[way], outside = e?.data[way + "_outside"]; return Array.isArray(held) && held.length ? { key: String(held[0]) } : typeof outside === "string" ? { outside } : undefined; };
-    const a = end("from"), b = end("to");
+    const end = (held?: string[], outside?: string): Name | undefined => held?.[0] !== undefined ? { key: held[0] } : outside === undefined ? undefined : { outside };
+    const a = end(e?.data.from, e?.data.from_outside), b = end(e?.data.to, e?.data.to_outside);
     if (!e || !a || !b) continue;
     const tie = { edge: String(e.data.edge), live: e.data.live === true, citation: e.citation };
     add(out.from, a, { ...tie, other: b });
@@ -305,16 +543,15 @@ function value(c: Cell): string | number | bigint | null | Uint8Array {
     default: return Buffer.from(s, "base64");
   }
 }
-/** The way back: writes every carried row of one scope into empty tables, from what the AKB holds and nothing else. */
-export async function writeBack(kb: Akb<any>, actor: Actor, scope: string, db: DatabaseSync): Promise<number> {
-  const space = spaceOf(scope), { tables } = await kb.dump();
+/** The way back, as old as the last carry: writes every row that stands in one scope into empty tables, from what the AKB holds and nothing else. */
+export async function writeBack(kb: Host, actor: Actor, scope: string, db: DatabaseSync): Promise<number> {
+  const { all } = await standing(kb, actor, scope);
   let n = 0;
   db.exec("BEGIN");
-  for (const e of tables.akb_entry ?? []) {
-    if (e.space !== space) continue;
-    const origin = (await kb.history(actor, String(e.key), { space })).at(-1)?.data.origin;
-    if (typeof origin !== "string" || !origin.startsWith("{")) continue;
-    const { table, cells } = JSON.parse(origin) as { table: string; cells: Row }, columns = Object.keys(cells);
+  for (const s of all.values()) {
+    const o = s.pieces.length ? originOf(s) : undefined;
+    if (o?.scope !== scope) continue;
+    const { table, cells } = o, columns = Object.keys(cells);
     db.prepare("INSERT INTO " + name(table) + " (" + columns.map(name).join(",") + ") VALUES (" + columns.map((c) => cells[c]?.[0] === "x" ? "CAST(? AS TEXT)" : "?").join(",") + ")").run(...columns.map((c) => value(cells[c]!)));
     n++;
   }
@@ -323,7 +560,7 @@ export async function writeBack(kb: Akb<any>, actor: Actor, scope: string, db: D
 }
 
 /** Takes the import back, newest first. Work done on top of it since stays, and is named. */
-export async function takeBack(kb: Akb<any>, person: Actor, receipts: Receipt[]) {
+export async function takeBack(kb: Host, person: Actor, receipts: Receipt[]) {
   const undone: string[] = [], skipped: { id: string; why: string }[] = [];
   for (const r of [...receipts].reverse()) { const got = await kb.undoRun(person, r.run, "take back the import"); undone.push(...got.undone); skipped.push(...got.skipped); }
   return { undone, skipped };
