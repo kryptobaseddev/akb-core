@@ -253,6 +253,8 @@ function overtaken(op: Touch, base: number, s: { max: number; live: Set<number> 
   const read = op.op === "verify" ? reach.cut.length > 0 : base === top || (meets.every((r) => r === base) && (meets.length > 0 || s.live.has(base)));
   return read ? undefined : op.op !== "verify" && meets.length === 1 ? meets[0] ?? top : top;
 }
+/** The refusal of a change whose base has been overtaken. `told` is the newest version that whoever hears it may read. Where they named that one already, there is no other to name. */
+const outdated = (name: string, told: number, base: number) => new AkbError("STALE_BASE", told === base ? `${name} no longer applies for the time this change was based on; read it again and redo the change` : `${name} is at revision ${told}, not ${base}; read it again and redo the change`, { current: told });
 /** Said with every answer of `undoRun`, so its silence about what the caller may not see misleads nobody. */
 export const UNDO_RUN_NOTE = "Undoes the changes in this run that you may see in full. Others are neither undone nor listed, so this cannot confirm that the whole run is undone. To be sure, use access to every audience and space.";
 /** Refuses text that holds a mark, for wherever a mark means nothing. */
@@ -1145,6 +1147,8 @@ export class Akb<K extends object = CoreKinds> {
         }
         return known.get(name);
       };
+      /** May this reader be told that a change would now meet version `top`? */
+      const tells = (s: Stands, top: number) => s.live.every((p) => can(p.audience)) && (top !== s.last?.rev || can(s.last.audience));
       const clear = (s: Stands, x: Stretch, layer?: Layer) => { s.live = cleared(s.live, x, layer); };
       const place = (s: Stands, v: Version, layer: Layer, pieces: Stretch[]) => {
         const rev = (s.last?.rev ?? 0) + 1, made: Step[] = pieces.map(([pf, pt]) => ({ ...v, id: `next ${rev}`, rev, pl: layer, pf, pt }));
@@ -1174,7 +1178,7 @@ export class Akb<K extends object = CoreKinds> {
             const s = await stands(r.space ?? MAIN, r.key), over: Touch = { op: "supersede", from, to };
             if (!s) continue;
             const reach = this.#reach(c, s.live, over, null, undefined), top = s.start ? overtaken(over, r.base, s.start, reach) : undefined;
-            if (top !== undefined && !s.shut && s.last && [...reach.cut, s.last].every((p) => can(p.audience))) g.stale.push({ key: nameOf(r.space ?? MAIN, r.key), base: r.base, now: top });
+            if (top !== undefined && !s.shut && tells(s, top)) g.stale.push({ key: nameOf(r.space ?? MAIN, r.key), base: r.base, now: top });
             clear(s, [from, to]);
           }
           const s: Stands = { kind: op.kind, live: [], last: undefined, text: undefined, start: null, shut: false };
@@ -1188,7 +1192,7 @@ export class Akb<K extends object = CoreKinds> {
         const base = s && (op.op === "update" ? reach?.content : cut) || (s?.last && { ...s.last, data: {} }), top = s?.start && reach ? overtaken(op, op.base, s.start, reach) : undefined;
         if (s && base && !can(base.audience)) s.shut = true;
         const open = s && !s.shut ? base : undefined;
-        if (s && open) { g.kind = s.kind; g.before = await shown(space, s.kind, open, open.pf); if (top !== undefined && s.live.every((p) => can(p.audience))) g.stale.push({ key: nameOf(space, op.key), base: op.base, now: top }); }
+        if (s && open) { g.kind = s.kind; g.before = await shown(space, s.kind, open, open.pf); if (top !== undefined && tells(s, top)) g.stale.push({ key: nameOf(space, op.key), base: op.base, now: top }); }
         if (op.op === "update") {
           const { set } = op, over = (b: Version | undefined): Version => ({ title: set.title ?? b?.title ?? "", audience: set.audience ?? b?.audience ?? DEFAULT_AUDIENCE, tags: set.tags ?? b?.tags ?? [], pinned: set.pinned ?? b?.pinned ?? false, data: patch(b?.data ?? {}, set.data) });
           const next = over(base);
@@ -1244,6 +1248,11 @@ export class Akb<K extends object = CoreKinds> {
       const id = `${space}/${key}`, m = made.get(id), e = await this.#entry(c, space, key);
       if (!e) { if (m) return m; throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`); }
       const live = await this.#lives(c, e.id), newest = await this.#newest(c, e.id, live), { content, cut, under, pieces } = this.#reach(c, live, op, c.schema.kind(e.kind).expiresDays, newest), near: RevisionRow[] = [...(content ? [content] : []), ...cut, ...under];
+      // A confirmation of anything but a version they may read is refused as any other wrong number is.
+      if (op.op === "verify" && !m && !cut.some((p) => c.schema.canRead(actor.audience, p.audience))) {
+        const open = live.filter((p) => p.pt > c.now && c.schema.canRead(actor.audience, p.audience)).map((p) => p.rev);
+        if (open.length) throw outdated(nameOf(space, key), Math.max(...open), op.base);
+      }
       if (!near.length) near.push(await newestOf(c.db, e.id));
       if ([...near, ...(newest ? [newest] : [])].some((r) => !c.schema.canRead(actor.audience, r.audience))) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
       if (e.managed_by && e.managed_by !== options.package && e.managed_by !== options.from) throw new AkbError("MANAGED", `${nameOf(space, key)} is owned by package ${e.managed_by}; change it there and import again`);
@@ -1590,7 +1599,7 @@ export class Akb<K extends object = CoreKinds> {
     // An imported pack is not human-checked just because a person ran the import.
     const trust = options.imported ? "machine" : cs.author_kind === "human" || cs.reviews_needed > 0 ? "human" : "machine";
     /** How each entry stood before this change set: its newest revision, those in force or scheduled, and every period. Null for entries it made. */
-    const start = new Map<string, { max: number; live: Set<number>; periods: Live[] } | null>();
+    const start = new Map<string, { max: number; live: Set<number>; periods: Live[]; last: RevisionRow } | null>();
     const author = must(readers.at(-1), "a reader"), known = (p: { audience: string }) => c.schema.canRead(author.audience, p.audience);
     // The event with which a change that waited was sent.
     const sent = cs.reviews_needed && !filing ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
@@ -1632,13 +1641,17 @@ export class Akb<K extends object = CoreKinds> {
       // Until its successor takes over, an entry can still be changed for the time it has left.
       const its = live.some((p) => p.pt > c.now) && (op.op === "verify" || op.op === "retire" || (op.op === "update" && reach.pieces.every((x) => holds(live, x))));
       if (next && !its) { if (!(await seesEntry(next))) throw new AkbError("NOT_FOUND", `no entry ${op.key} in ${space}`); throw new AkbError("SUPERSEDED", `${nameOf(space, op.key)} was replaced by ${nameOf(next.space, next.key)}; change that instead`, { key: next.key }); }
-      if (!start.has(e.id)) start.set(e.id, { max: (await newest(e.id)).rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)), periods: live });
+      if (!start.has(e.id)) { const last = await newest(e.id); start.set(e.id, { max: last.rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)), periods: live, last }); }
       const s = start.get(e.id);
       if (s) {
         const current = overtaken(op, rev, s, reach);
-        if (current !== undefined) throw new AkbError("STALE_BASE", `${nameOf(space, op.key)} is at revision ${current}, not ${rev}; read it again and redo the change`, { current });
+        if (current !== undefined) {
+          // Every version counts for the guard, and only those that all who hear of it may read for what it says.
+          const open = [...s.periods, s.last].filter((p) => see(e.space, p.audience)).map((p) => p.rev), told = open.includes(current) ? current : Math.max(0, ...open.filter((r) => s.live.has(r)));
+          throw told ? outdated(nameOf(space, op.key), told, rev) : hidden();
+        }
         const then = sent ? await asSent(e, op) : undefined;
-        if ((op.op === "update" || op.op === "supersede") && !lasts(op, reach.pieces, s.periods, then)) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
+        if ((op.op === "update" || op.op === "supersede") && !lasts(op, reach.pieces, s.periods, then)) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? outdated(nameOf(space, op.key), rev, rev) : hidden();
       }
       touched.add(e.id); places.set(e.id, typeOf(e.space));
       return { e, reach };

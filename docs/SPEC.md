@@ -243,7 +243,7 @@ Every change is a change set: one or more operations with a reason and evidence,
 
 ### What happens to a change set
 
-1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again. An entry that has ended comes back with the text that is named: the newest, scheduled and temporary ones included, or what it said last. Where the change leaves the choice between the two open, `write` and `learn` show both with their dates and ask. To take the older one, name it in `write` and put the newer in `replaces`. A text that was undone does not come back.
+1. **Read guard.** Each change names the revision it was based on. That must be the newest one, or the only one the change replaces. Otherwise it is refused and the agent reads again. Every version counts for this, whoever may read it, so none is replaced unnoticed. Whether a change is refused can therefore depend on a version its author may not read. The refusal gives the newest that both the caller and the author may read. An entry that has ended comes back with the text that is named: the newest, scheduled and temporary ones included, or what it said last. Where the change leaves the choice between the two open, `write` and `learn` show both with their dates and ask. To take the older one, name it in `write` and put the newer in `replaces`. A text that was undone does not come back.
 
    Ending an entry makes no revision, so the revision alone does not show that someone ended it. An edit without dates keeps an end still to come, but brings an entry that has already ended back from now on. An edit with dates sets the period anew, so it can also undo an end still to come. To have both refused when they publish at once, give `read` in the `update`: the entry's `valid` as it was read, both `from` and `to`. If no period of the `base` revision that the author may read is still exactly that, the answer is `STALE_BASE`. An entry that was ended before it ever applied has no period left: any `read` is refused, and an edit that means to bring it back leaves `read` out. Whoever may see the change but not the `base` revision is not shown its `read`.
 
@@ -545,7 +545,7 @@ With `maxBytes`, context counts UTF-8 bytes of whole entries and separators. If 
 | `akb_check` | Confirms citations are current, and records what a reply relied on |
 | `akb_worklist` | Lists what needs attention |
 
-Errors come back with a stable code and the way to fix them, such as `CONFLICT` with both texts, or `STALE_BASE` with the current revision. An agent can correct itself without a person.
+Errors come back with a stable code and the way to fix them, such as `CONFLICT` with both texts, or `STALE_BASE` with the newest revision that the caller may read. An agent can correct itself without a person.
 
 ### The maintenance loop
 

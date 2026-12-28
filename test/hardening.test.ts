@@ -303,6 +303,30 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("a refusal names the newest revision that everyone who hears it may read", async () => {
+    const kb = await open(), put = as(kb, olivia), agent = as(kb, bot), v = (value: number, more: object = {}) => ({ data: { value }, ...more }), from = { valid: { from: "2097-01-01" } }, next = { valid: { from: "2098-01-01" } };
+    await put(fact("fuel.cost", 11), fact("route.cost", 11), fact("toll.cost", 11, { audience: "public" })); const waits = await agent(change("toll.cost", 1, v(12), from)); assert.equal(waits.status, "pending");
+    await put(...["fuel.cost", "route.cost", "toll.cost"].map((key) => change(key, 1, v(13), next)));
+    await put(...["fuel.cost", "toll.cost"].map((key) => change(key, 2, v(14, { audience: "restricted" }), { override: true, valid: { from: later, to: end } })));
+    const said = async (p: Promise<unknown>) => { const e = await refusal(p); return [e.code, e.message.replaceAll(/(fuel|route)\.cost/g, "K"), e.detail]; }, is = (told: number, base: number) => ["STALE_BASE", `K is at revision ${told}, not ${base}; read it again and redo the change`, { current: told }];
+    // The same words as for an entry without that version.
+    for (const key of ["fuel.cost", "route.cost"]) {
+      assert.deepEqual(await said(agent(change(key, 1, v(12), from))), is(2, 1), key);
+      for (const base of [3, 9]) assert.deepEqual(await said(agent({ op: "verify", key, base })), is(2, base), key);
+    }
+    assert.deepEqual(await said(agent(change("fuel.cost", 2, v(12), from))), ["STALE_BASE", "K no longer applies for the time this change was based on; read it again and redo the change", { current: 2 }]);
+    for (const p of [kb.as(bot).write({ key: "fuel.cost@2", value: 12, from: "2097-01-01", replaces: ["fuel.cost@1"] }, { source: "document:memo", why: "memo" }), kb.as(bot).learn({ key: "fuel.cost", value: 12, valid: from.valid, source: "memo" })]) {
+      const e = await refusal(p); assert.ok(["STALE_BASE", "CONFLICT"].includes(e.code), e.code); assert.match(e.message, /fuel\.cost/); assert.doesNotMatch(JSON.stringify([e.message, e.detail]), /cost@3|revision 3|"current":3/);
+    }
+    // A reviewer hears what the author may hear too, and the author the same afterwards.
+    const r = await kb.review(omar, waits.id, "approve"), why = "toll.cost is at revision 2, not 1; read it again and redo the change"; assert.deepEqual([r.status, r.why], ["stale", why]);
+    assert.deepEqual((await kb.worklist(bot)).stale_changes.map((s) => s.why), [`STALE_BASE: ${why}`]);
+    // Nothing was replaced. Whoever may read the newest is told its number, and can go on from there.
+    assert.deepEqual((await kb.history(olivia, "fuel.cost")).map((x) => x.data.value), [14, 13, 11]);
+    assert.deepEqual(await said(put(change("fuel.cost", 1, v(12), from))), is(3, 1)); await put(change("fuel.cost", 3, v(12), from));
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
   test("a store restored with changes waiting still knows what was read and when they were sent", async () => {
     let now = spring; const clock = () => new Date(now), kb = await open(undefined, clock), keys = ["promo.fee", "parcel.weight", "opening.hours"];
     await as(kb, olivia)(...keys.map((k) => fact(k, 5, forAll)));
