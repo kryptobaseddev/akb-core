@@ -1,4 +1,4 @@
-import { amount, changed, clip, cost, cut, day, delta, gist, head, marked, news, origin, reported, say, shape, split, tame } from "./brief.ts";
+import { amount, changed, clip, cost, cut, day, delta, gist, head, marked, news, origin, reported, say, shape, split, tame, type Said } from "./brief.ts";
 import type { Actor, Akb, ContentOp, Entry, Evidence, Loose, ReadOptions, Sending, Sent, Submission, SubmitResult } from "./engine.ts";
 import { versionIn } from "./kernel.ts";
 import { JsonObject, checked, isJson, textsIn, type CompiledKind, type Json, type JsonValue } from "./schema.ts";
@@ -67,6 +67,8 @@ type Named = Write & { key: string; space: string; rev: number | undefined };
 /** As much of a version as an edit is compared with, whether it is in force or past. */
 type Version = Pick<Entry, "citation" | "rev" | "kind" | "title" | "audience" | "tags" | "pinned" | "data" | "override" | "flagged">;
 type Planned = { op: ContentOp; /** The version it edits, and whether that was over. */ was?: Version; over?: boolean; /** The versions an end takes away, in words. */ ends?: string[]; /** Did the caller know all of what it builds on? */ read: boolean; /** When it applies, if it takes the place of others then. */ spans?: Span[]; /** Without dates it gives way to one that has them. */ yields?: boolean };
+/** A version with its place and the time it is for, or was. */
+type Stood = Version & Pick<Entry, "space" | "key" | "valid">;
 /** A version that an edit could bring back, and the time it was for. */
 type Over = { v: Version; from: string | null; to: string | null };
 /** Why a change is refused: what the version it should build on says, and the reason with that and without. */
@@ -367,7 +369,8 @@ export class AkbAgent<K extends object> {
           const citation = op.op === "retire" ? undefined : must(cited.shift(), "a citation");
           if (op.op === "retire" || !citation) ended.push(...this.#ends(had.live, op.op === "retire" && op.from ? toTime(op.from) : had.now), ...(op.op === "retire" && op.from ? [`from ${day(op.from)}`] : []));
           else {
-            const was = op.op === "update" ? meantBy(had.live, op.base, op.override === true, had.now, op.valid) : undefined;
+            const on = op.op === "update" && had.live.length ? (await this.kb._edited(this.actor, space, op.key, op, seq)).on : undefined, of = (r: Version) => r.rev === on?.rev;
+            const was = on && (had.live.find(of) ?? (await this.kb.history(this.actor, op.key, { space })).find(of));
             const then = await this.kb._versions(this.actor, space, op.key, { after: seq, at: seq });
             const gone = pastOnly(op, citation, then.live), said = gone ? (await this.kb.history(this.actor, op.key, { space })).find((r) => "base" in op && r.rev === op.base) : was;
             (gone ? past : done).push(this.#worded(op, citation, said, op.op === "update" && !had.live.length && then.live.length > 0 && !ops.some((o) => (o.op === "create" || o.op === "supersede") && nameIn(o) === nameIn(op)), then));
@@ -516,11 +519,14 @@ export class AkbAgent<K extends object> {
       }
       return [{ op: { op: "supersede", ...made, replaces }, read: true, spans, yields }];
     }
-    // The version this is about: the one the caller names, or the one in force on the day it starts. Dates speak of the lasting one, unless it says temporary.
-    const { now: today, live } = await this.kb._versions(this.actor, space, key), start = startOf(today, valid), seen = rev === undefined ? undefined : past.find((r) => r.rev === rev), mine = live.filter((e) => e.rev === rev);
-    const layer = c.temporary ?? (!valid && (seen ?? held)?.override === true), later = (e: Entry) => (e.valid.from ?? "") > start;
-    const own = live.filter((e) => e.override === layer), meant = meantBy(live, rev, layer, today, valid);
-    const ended = meant ? [] : await this.#over(space, key, past, { override: layer, correct: c.correct === true }), chosen = (list: Over[]) => must(list.find(({ v }) => v.rev === c.rev) ?? list[0], "a version").v, kind = this.kb.schema.kind((meant ?? chosen(ended)).kind);
+    // Dates speak of the lasting version, unless the caller says temporary. The number to send is taken before the versions are read, so it is never newer than what is known here of what gives way.
+    const seen = rev === undefined ? undefined : past.find((r) => r.rev === rev), layer = c.temporary ?? (!valid && (seen ?? held)?.override === true), edits = await this.kb._edited(this.actor, space, key, { valid, override: layer, correct: c.correct === true }), { on } = edits;
+    const { now: today, live } = await this.kb._versions(this.actor, space, key), start = startOf(today, valid), mine = live.filter((e) => e.rev === rev), own = live.filter((e) => e.override === layer), later = (e: Pick<Entry, "valid">) => (e.valid.from ?? "") > start;
+    // The version this is about: one still to come that the caller names without dates, which is changed for the time it has, or else the one the engine says. That may have ended while another is in force or to come.
+    const soonest = !valid && mine[0]?.override === layer && !mine.some((e) => covers(e, today)) ? mine[0] : undefined, stands = soonest ?? live.find((e) => e.rev === on?.rev), of = (r: Version) => r.rev === on?.rev;
+    const gone = stands || c.end || !on || !live.length ? undefined : past.find(of) ?? (await this.kb.history(this.actor, key, { space })).find(of);
+    const meant: Stood | undefined = stands ?? (gone && on ? { ...gone, space, key, valid: { from: on.from, to: on.to } } : live[0]);
+    const ended = meant ? [] : this.#over(edits.back, past), chosen = (list: Over[]) => must(list.find(({ v }) => v.rev === c.rev) ?? list[0], "a version").v, kind = this.kb.schema.kind((meant ?? chosen(ended)).kind);
     if (kind.inline) amountIn(data, (meant ?? chosen(ended)).data);
     const over = c.restore === undefined ? apartIn(ended, c, data, lists) : ended.slice(0, 1), now: Version = meant ?? chosen(over);
     // Marks name the version they were read in, so the engine says which fields are the same. Those are carried over to the version of now.
@@ -533,16 +539,16 @@ export class AkbAgent<K extends object> {
       throw new AkbError("EXISTS", `${id} is a ${now.kind}; to make it a ${c.kind}, ${read ? `${read.replace("R", "r")}, then create a new key with every revision in replaces` : `create a new key with replaces: ${JSON.stringify(live.length ? [...new Set(live.map((e) => e.citation))] : [now.citation])}${lines ? `\n${lines}` : ""}`}`);
     }
     if (c.replaces?.some((r) => named(r)?.key !== key)) throw new AkbError("EXISTS", `${id} already exists; a replacement needs a key of its own`);
-    const short = (e: Entry) => `${e.citation}${when(later(e) ? e.valid.from : null, e.valid.to, e.override)} already says: ${textOf(e, kind)}`;
+    const short = (e: Stood) => `${e.citation}${when(later(e) ? e.valid.from : null, e.valid.to, e.override)} ${e.valid.to && e.valid.to <= today ? "said" : "already says"}: ${textOf(e, kind)}`;
     if (c.to && toTime(c.to) <= (c.from ? toTime(c.from) : today)) throw new AkbError("INVALID_TIME", `${id}: the period ends before it starts`);
     if (!meant && c.end) return no(`${id} has already ended.`);
     // Naming a version, here or in `replaces`, is to have read it.
-    const unseen = (list: Entry[]) => [...new Map(list.filter((e) => !named_.has(e.citation) && e.rev !== rev && !this.#shown.has(e.citation)).map((e) => [e.citation, e])).values()];
+    const unseen = (list: Stood[]) => [...new Map(list.filter((e) => !named_.has(e.citation) && e.rev !== rev && !this.#shown.has(e.citation)).map((e) => [e.citation, e])).values()];
     const newest = Math.max(...live.map((e) => e.rev)), wider = (to: string, than: string) => !this.kb.schema.canRead(to, than), readers = c.audience ?? now.audience;
     // Readers see the value of an embedded fact and write it back as words, which would cut the tie. Where they left it alone, it stays.
     const want: Json = { ...data }, cut = await this.#tie(id, want, now.data, space, c.distinct_from, soon, marks);
     /** Refuses with everything the caller has to know, so that the next call can be the last: `lost` is what it would replace unseen. */
-    const refuse = async (lost: Entry[], why?: Why, to = now.citation) => {
+    const refuse = async (lost: Stood[], why?: Why, to = now.citation) => {
       // What it names to write to is told as well, unless the caller knows it.
       if (!why && meant && lost.length && to === meant.citation && rev !== meant.rev && !named_.has(to) && !lost.some((e) => e.citation === to)) lost = [meant, ...lost];
       const more = lost.filter((e) => e.citation !== to), way = `${to}${more.length ? ` with replaces: ${JSON.stringify(more.map((e) => e.citation))}` : ""}`, lines = lost.map(short).join("\n");
@@ -608,7 +614,7 @@ export class AkbAgent<K extends object> {
       return flat(what).length <= BRIEF.clip.comment && !what.includes(UNTOLD);
     };
     let known = rev === now.rev || this.#shown.has(now.citation);
-    if (!differs.length && !valid && meant) {
+    if (!differs.length && !valid && meant && !gone) {
       // What no reader is shown, such as a tag, does not change what is confirmed.
       const holds = behind?.override === now.override && !!theirs && [...theirs].every((f) => f === "tags" || f === "phrasings");
       if (holds) known = keeping() || known;
@@ -623,11 +629,11 @@ export class AkbAgent<K extends object> {
     }
     if (cut.length || lost.length) return refuse(lost);
     // The newest revision stands for all of them, as it does for the engine.
-    const base = meant && valid && (others.length || (c.from && toTime(c.from) < today)) ? newest : now.rev;
+    const base = meant && valid && now.rev === on?.rev ? edits.base ?? now.rev : now.rev;
     if (kind.inline && now.data.display !== undefined && !("display" in want) && ["value", "unit"].some((f) => f in want && !same(want[f], now.data[f]))) want.display = null;
     // Without dates it changes the version it names, a scheduled one where that stands.
-    const times = !valid && meant && meant.rev === rev && !covers(meant, today) ? mine.map((e) => ({ from: e.valid.from ?? undefined, to: e.valid.to ?? undefined })) : [valid];
-    return times.map((t) => ({ op: { op: "update", ...shared, ...(t ? { valid: t } : {}), ...(layer ? { override: true } : {}), base, ...(c.correct ? { correct: true } : {}), set: { ...Object.fromEntries(Object.entries(about).filter(([, v]) => v !== undefined)), data: want } }, was: now, over: !meant, read: known, spans: t ? [[opens(today, t.from), t.to ? toTime(t.to) : undefined]] : meant ? own.filter((e) => e.rev === now.rev).map((e): Span => [opens(today, e.valid.from), e.valid.to ?? undefined]) : [["", undefined]], yields: !t }));
+    const times = !valid && meant && !gone && meant.rev === rev && !covers(meant, today) ? mine.map((e) => ({ from: e.valid.from ?? undefined, to: e.valid.to ?? undefined })) : [valid];
+    return times.map((t) => ({ op: { op: "update", ...shared, ...(t ? { valid: t } : {}), ...(layer ? { override: true } : {}), base, ...(c.correct ? { correct: true } : {}), set: { ...Object.fromEntries(Object.entries(about).filter(([, v]) => v !== undefined)), data: want } }, was: now, over: !meant, read: known, spans: t ? [[opens(today, t.from), t.to ? toTime(t.to) : undefined]] : meant && !gone ? own.filter((e) => e.rev === now.rev).map((e): Span => [opens(today, e.valid.from), e.valid.to ?? undefined]) : [["", undefined]], yields: !t }));
   }
   /** Puts the ties to embedded facts back where the text gives their value in words, and tells which ones it would lose. */
   async #tie(id: string, data: Json, held: Json, space: string, apart: string[] = [], soon = new Map<string, string>(), marks = new Map<string, string>()): Promise<{ name: string; why: string }[]> {
@@ -684,8 +690,8 @@ export class AkbAgent<K extends object> {
   /** All that a version of the past said. */
   #said(v: Version) { const kind = this.kb.schema.kind(v.kind); return kind.inline && v.data.value !== undefined ? amount(v.data) : flat(delta({}, v.data, kind)); }
   /** What an edit of an entry with nothing in force or to come could bring back, the newest text first. Where all of it was taken back, that is a version without text. */
-  async #over(space: string, key: string, past: Version[], how?: { override: boolean; correct: boolean }): Promise<Over[]> {
-    const list = (await this.kb._ended(this.actor, space, key, how)).flatMap(({ rev, from, to }) => { const v = past.find((r) => r.rev === rev); return v ? [{ v, from, to }] : []; });
+  #over(back: { rev: number; from: string | null; to: string | null }[], past: Version[]): Over[] {
+    const list = back.flatMap(({ rev, from, to }) => { const v = past.find((r) => r.rev === rev); return v ? [{ v, from, to }] : []; });
     return list.length ? list : past.slice(0, 1).map((v) => ({ v: { ...v, data: {} }, from: null, to: null }));
   }
   /** Asks which text is to come back. */
@@ -784,26 +790,25 @@ export class AkbAgent<K extends object> {
   /** What `learn` will send, and what it can say already. */
   async #learning(l: Learn): Promise<{ sub: Sub; held?: Version; /** Why it cannot be done unseen. */ wrong: AkbError[] } & Pick<Learned, "key" | "previous" | "unchanged">> {
     const wrong: AkbError[] = [], space = l.space ?? MAIN, evidence = proofOf(l.source);
-    // The number a change with dates builds on is taken from here, before any text is read. Text can then be newer than that number, which the guard refuses, but never older.
-    let stands = l.valid && await this.kb._versions(this.actor, space, l.key);
-    const at = l.valid?.from && stands ? startOf(stands.now, l.valid) : undefined;
+    // What the engine says this builds on, and the number to send, are taken from one read before any text. A revision never changes, so its text can be read later. Without dates, the version in force says it all.
+    let edits = l.valid && await this.kb._edited(this.actor, space, l.key, { valid: l.valid });
+    const at = l.valid?.from && edits ? startOf(edits.now, l.valid) : undefined;
     const data: Json = { ...checked(JsonObject, tidy(l.data ?? {}), "data"), ...(l.value !== undefined ? { value: l.value } : {}), ...(l.unit !== undefined ? { unit: l.unit } : {}) };
     const sub = (op: ContentOp, why: string): Sub => ({ ops: [{ ...op, space }], reason: l.reason ?? why, evidence, ...(l.run ? { run: l.run } : {}) });
     const was = await this.#get(l.key, { spaces: [space], raw: true, ...(at ? { at } : {}) });
-    if (stands && was && was.key !== l.key) return this.#learning({ ...l, key: was.key });
+    if (edits && was && was.key !== l.key) return this.#learning({ ...l, key: was.key });
     // Ended or scheduled entries still own their key, so they are updated rather than created again.
     const past = await this.kb.history(this.actor, was?.key ?? l.key, { space });
-    if (!was && past.length) stands ||= await this.kb._versions(this.actor, space, l.key);
-    // What is added goes to the version that the engine edits. With dates that is the standing one, also under a temporary one. Without, it is the one in force, or else the first to come.
-    const meant: Version | undefined = stands ? meantBy(stands.live, undefined, false, stands.now, l.valid) : was ?? undefined;
-    const over = meant || past.some((r) => r.live) ? [] : apartIn(await this.#over(space, was?.key ?? l.key, past), l, data, l.phrasings?.length ? ["phrasings"] : []), newest = past.find((r) => r.live) ?? over[0]?.v;
+    if (!was && past.length) edits ||= await this.kb._edited(this.actor, space, l.key);
+    // What is added goes to that version. Where the caller may not read it, the engine refuses the change, whatever it is made from.
+    const found = edits ? past.find((r) => r.rev === edits?.on?.rev) : was, over = found && !edits || past.some((r) => r.live) ? [] : apartIn(this.#over(edits?.back ?? [], past), l, data, l.phrasings?.length ? ["phrasings"] : []);
     const ways = (held?: Json) => { if (l.phrasings?.length) data.phrasings = [...new Set([...textsIn(held?.phrasings), ...l.phrasings])]; };
     if (!was && !past.length) {
       ways();
       const kind = l.kind ?? "fact";
       return { sub: sub({ op: "create", key: l.key, kind, title: l.title ?? titleOf(l.key), audience: l.audience, tags: l.tags, pinned: l.pinned, valid: l.valid, distinct_from: l.distinct_from, data }, `Learned ${nameOf(space, l.key)}`), wrong, key: l.key, previous: null, unchanged: false };
     }
-    const held = meant ?? must(newest, "a version"), key = was?.key ?? l.key;
+    const held: Version = over[0]?.v ?? found ?? must(was ?? past.find((r) => r.live), "a version"), key = was?.key ?? l.key;
     if (l.kind && l.kind !== held.kind) throw new AkbError("EXISTS", `${nameOf(space, key)} is already a ${held.kind}; supersede it to change what kind of entry it is`, { existing: held.citation });
     ways(held.data);
     if (over.length > 1) wrong.push(new AkbError("CONFLICT", await this.#which({ space, key }, over)));
@@ -811,7 +816,7 @@ export class AkbAgent<K extends object> {
       // What it leaves as it was would be shown to more people than its author wrote it for.
       const stays = Object.keys(held.data).some((f) => !(f in data)) || (l.title === undefined && wordsOf(held.title) !== wordsOf(key));
       if (stays && !this.#shown.has(held.citation) && !this.kb.schema.canRead(l.audience, held.audience)) {
-        const { live } = stands || await this.kb._versions(this.actor, space, key), says = flat(delta({}, held.data, this.kb.schema.kind(held.kind)));
+        const { live } = await this.kb._versions(this.actor, space, key), says = flat(delta({}, held.data, this.kb.schema.kind(held.kind)));
         const read = await this.#unread([{ e: { ...held, space, key }, says }], [...timesOf(live), ...past.filter((r) => r.rev === held.rev).map((r) => r.at)]);
         wrong.push(new AkbError("CONFLICT", `${read ? `${nameOf(space, key)} is for ${held.audience} readers. ${read}.` : `${held.citation} is for ${held.audience} readers and says: ${says}`}\nIf ${l.audience} readers may see what you leave of that, write it to ${read ? "the revision it gives" : held.citation} with audience.`));
       }
@@ -822,12 +827,8 @@ export class AkbAgent<K extends object> {
     const same = was && !l.valid && !Object.entries(data).some(([f, v]) => differs(f, v)) && (l.title ?? was.title) === was.title && (l.audience ?? was.audience) === was.audience
       && (!l.tags || canonical([...new Set(l.tags)].sort()) === canonical(was.tags)) && (l.pinned ?? was.pinned) === was.pinned;
     // Without dates, this edits the version in force, a temporary one included. With dates, it states the standing rule from then on.
-    // That may replace scheduled versions, so it names the newest, unless the dates are within the time of one version.
-    const replaced = ({ now, live }: { now: string; live: Entry[] }, { from, to }: { from?: string; to?: string }) => {
-      const start = startOf(now, { from }), own = live.filter((e) => !e.override), alone = own.some((e) => e.rev === held.rev && covers(e, start)) && (!from || toTime(from) >= now) && !besides(own, held.rev, start, to).length;
-      return alone ? held.rev : Math.max(...live.map((e) => e.rev));
-    };
-    const base = stands?.live.length && l.valid ? replaced(stands, l.valid) : held.rev;
+    // That may replace scheduled versions, and then the number to send is the newest.
+    const base = held.rev === edits?.on?.rev ? edits?.base ?? held.rev : held.rev;
     if (same) return { sub: sub({ op: "verify", key, base }, `Confirmed ${nameOf(space, key)}`), held, wrong, key, previous: { citation: held.citation, title: held.title, data: held.data }, unchanged: true };
     // `display` is the old value in words, so it goes when the value does.
     if (held.data.display !== undefined && !("display" in data) && ["value", "unit"].some((f) => f in data && differs(f, data[f]))) data.display = null;
@@ -891,11 +892,6 @@ const marksIn = (...said: (JsonValue | undefined)[]) => said.flatMap(strings).fl
 const opens = (now: string, from?: string | null) => from && toTime(from) > now ? toTime(from) : "";
 /** The day an edit takes its text from: its first, unless that is past. */
 const startOf = (now: string, valid?: { from?: string }) => { const from = valid?.from && toTime(valid.from); return from && from > now ? from : now; };
-/** The version an edit builds on: the one it names, or, when it gives dates, the one in force on the first of them. */
-function meantBy(live: Entry[], rev: number | undefined, layer: boolean, now: string, valid?: { from?: string }): Entry | undefined {
-  const start = startOf(now, valid), at = (e: Entry) => covers(e, start), later = (e: Entry) => (e.valid.from ?? "") > start, mine = live.filter((e) => e.rev === rev), own = live.filter((e) => e.override === layer), standing = live.filter((e) => !e.override);
-  return !valid && mine[0]?.override === layer ? mine.find(at) ?? mine[0] : own.find(at) ?? (valid?.from ? undefined : own.find(later)) ?? standing.find(at) ?? standing.find(later) ?? live.filter((e) => e.valid.to && e.valid.to <= start).sort((a, b) => a.valid.to !== b.valid.to ? (a.valid.to! < b.valid.to! ? 1 : -1) : Number(b.override === layer) - Number(a.override === layer) || b.rev - a.rev)[0] ?? live[0];
-}
 /** The texts that could come back, or only the newest where the change says itself all that they differ in. `grows` names the lists it only adds to. */
 function apartIn(over: Over[], given: Pick<Write, (typeof ABOUT)[number]>, data: Json, grows: string[]): Over[] {
   const left = (v: Version) => canonical([ABOUT.map((f) => given[f] === undefined ? v[f] : null), Object.fromEntries(Object.entries(v.data).filter(([f]) => !(f in data) || grows.includes(f)))]);
@@ -909,13 +905,13 @@ const pastOnly = (op: ContentOp, citation: string, live: Entry[]) => op.op === "
 const noted = (r: SubmitResult, space: string) => r.status === "published" ? `Noted in ${space}.` : `Your note in ${space} waits for review.`;
 const flat = (s: string) => s.replace(/\s+/g, " ").trim();
 /** All that a version says, on one line and without its citation. */
-const textOf = (e: Entry, kind: CompiledKind) => flat(say(e, kind).replace(/^\[[^\]]*\] /, ""));
+const textOf = (e: Said, kind: CompiledKind) => flat(say(e, kind).replace(/^\[[^\]]*\] /, ""));
 /** The times at which another version may be in force. */
 const timesOf = (live: Entry[]) => live.flatMap((e) => [e.valid.from, e.valid.to]).filter((t) => t !== null);
 /** The versions other than this one that apply at some time between these two. */
 const besides = (own: Entry[], rev: number, start: string, to?: string) => own.filter((e) => e.rev !== rev && (!e.valid.to || start < e.valid.to) && (!to || (e.valid.from ?? "") < toTime(to)));
 /** Is this version the one for that time? */
-const covers = (e: Entry, at: string) => (e.valid.from ?? "") <= at && (!e.valid.to || at < e.valid.to);
+const covers = (e: Pick<Entry, "valid">, at: string) => (e.valid.from ?? "") <= at && (!e.valid.to || at < e.valid.to);
 /** From when, until when, and whether what stood before comes back. */
 const when = (from?: string | null, to?: string | null, temporary = false) => `${temporary ? " temporarily" : ""}${from ? ` from ${day(from)}` : ""}${to ? ` until ${day(to)}` : ""}`;
 /** Two changes of one call that would hold at the same time, so that one of them would be gone. */

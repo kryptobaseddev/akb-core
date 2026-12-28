@@ -153,6 +153,8 @@ type EntryName = Pick<EntryRow, "id" | "space" | "key" | "kind">;
 type Live = RevisionRow & { pid: string; pl: Layer; pf: string; pt: string };
 /** An entry with who may read what is in force or to come, or its last version when there is nothing. */
 type Standing = { e: EntryRow; lives: Pick<Live, "pl" | "pf" | "pt" | "audience">[]; last: { audience: string }[] };
+/** A version that an edit builds on or could bring back, with the time it was for. */
+type Reached = { rev: number; from: string | null; to: string | null };
 /** What deciding on versions needs to know of each. */
 type Span = Pick<Live, "id" | "rev" | "pl" | "pf" | "pt">;
 /** A version as a reviewer reads it. */
@@ -1118,14 +1120,22 @@ export class Akb<K extends object = CoreKinds> {
     if (live.some((p) => p.pt > c.now)) return undefined;
     return (await c.db.all("SELECT r.id AS pid, r.layer AS pl, r.valid_from AS pf, r.valid_to AS pt, r.* FROM akb_revision r JOIN akb_changeset cs ON cs.id=r.changeset_id WHERE r.entry_id=? AND cs.undone_seq IS NULL ORDER BY r.rev DESC LIMIT 1", [entryId]))[0];
   }
-  /** @internal The versions an edit could bring back of an entry that has ended, as `#reach` says, with the time each was for. */
-  async _ended(actor: Actor, space: string, key: string, how: { override?: boolean; correct?: boolean } = {}): Promise<{ rev: number; from: string | null; to: string | null }[]> {
-    return this.#read(async (c) => {
-      this.#allowed(actor, c.schema, space);
-      const e = await this.#entry(c, space, key), live = e ? await this.#lives(c, e.id) : [];
-      if (!e) return [];
-      return this.#reach(c, live, { op: "update", key, base: 0, set: {}, ...how }, null, await this.#newest(c, e.id, live)).back.filter((p) => c.schema.canRead(actor.audience, p.audience))
-        .map((p) => ({ rev: p.rev, from: p.pf === MIN_TIME ? null : p.pf, to: p.pt === MAX_TIME ? null : p.pt }));
+  /**
+   * @internal Which version an edit with these dates, in this layer, would build on, as `#reach` says, and the number to send with it: its own where the guard asks for no more,
+   * and otherwise the newest this caller may read. `back` holds what could come back of an entry that has ended. With `before`, all of it as things stood just before that change.
+   */
+  async _edited(actor: Actor, space: string, key: string, how: { valid?: Period; override?: boolean; correct?: boolean } = {}, before?: number): Promise<{ now: string; on?: Reached; base?: number; back: Reached[] }> {
+    return this.#read(async (today) => {
+      this.#allowed(actor, today.schema, space);
+      const e = await this.#entry(today, space, key);
+      if (!e) return { now: today.now, back: [] };
+      const c: Ctx = before === undefined ? today : { ...today, now: must((await today.db.all("SELECT at FROM akb_event WHERE seq=?", [before]))[0], "an event").at };
+      const live: Live[] = before === undefined ? await this.#lives(c, e.id) : await c.db.all("SELECT p.id AS pid, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.* FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) ORDER BY p.valid_from", [e.id, before - 1, before - 1]);
+      const op: Touch = { op: "update", key, base: 0, set: {}, valid: how.valid, override: how.override, correct: how.correct }, left = live.filter((p) => p.pt > c.now);
+      const reach = this.#reach(c, live, op, c.schema.kind(e.kind).expiresDays, before === undefined ? await this.#newest(c, e.id, live) : undefined), { content } = reach;
+      const can = (p: Live) => c.schema.canRead(actor.audience, p.audience), told = (p: Live): Reached => ({ rev: p.rev, from: p.pf === MIN_TIME ? null : p.pf, to: p.pt === MAX_TIME ? null : p.pt }), open = left.filter(can).map((p) => p.rev);
+      const more = content && open.length > 0 && overtaken(op, content.rev, { max: Math.max(...live.map((p) => p.rev)), live: new Set(left.map((p) => p.rev)) }, reach) !== undefined;
+      return { now: c.now, ...(content && can(content) ? { on: told(content), base: more ? Math.max(...open) : content.rev } : {}), back: reach.back.filter(can).map(told) };
     });
   }
   /**

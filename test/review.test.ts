@@ -204,7 +204,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what someone may n
         // Someone who has not read an entry gets back what they came with.
         _moved: async (a, x) => (await kb._moved(a, { space, key: x.key, rev: 1, citations: [cited(x), "margin.other@1"] } as unknown as Entry, new Set())).moved,
         _versions: async (a, x) => (await kb._versions(a, space, x.key)).live, "_versions, at a change": async (a, x) => (await kb._versions(a, space, x.key, { after: 1, at: 1 })).live,
-        _ended: (a, x) => kb._ended(a, space, x.key), _waits: (a) => kb._waits(a, "x"),
+        _edited: async (a, x) => { const { now: _, ...what } = await kb._edited(a, space, x.key); return what; }, "_edited, at a change": async (a, x) => { const { now: _, ...what } = await kb._edited(a, space, x.key, {}, 1); return what; }, _waits: (a) => kb._waits(a, "x"),
         _submitAll: (a, x) => kb._submitAll(a, [{ reason: "x", evidence, ops: [{ op: "verify", key: x.key, space, base: 1 }] }]), _sent: (a, x) => kb._sent(a, [{ key: x.run, sent: x.done }]),
         _marks: async (a, x) => [...await kb._marks(a, space, x.key, 1)], _same: (a, x) => kb._same(a, space, x.key, 1, 1),
         _publishRehearsal: (a, x) => kb._publishRehearsal(a, x.waits),
