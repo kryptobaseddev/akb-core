@@ -5,6 +5,7 @@ import { describe, test } from "node:test";
 import { Akb, AkbError, importBundle, sqlite, type Actor, type Bundle, type BundleEntry, type Op } from "../src/index.ts";
 import { bundleDigest } from "../src/bundle.ts";
 import { COLUMNS, type TableName, type Tables } from "../src/ddl.ts";
+import { PART } from "../src/limits.ts";
 import { entryLeft, reportRow, setLeft } from "../src/recheck.ts";
 import { PAST_CORES } from "../src/schema.ts";
 import { canonical, sha256 } from "../src/util.ts";
@@ -69,7 +70,66 @@ test("a dump with any field changed, or a row taken out, is refused, but for the
   assert.deepEqual([...gone].sort(), LOOSE);
 });
 
+// One entry crosses the revision boundary. Each write also advances the event chain.
+async function history() {
+  const kb = await Akb.open(sqlite(":memory:")), entry = { key: "reply.style", space: "user:42" };
+  try {
+    await kb.submit(olivia, { reason: "seed", ops: [{ ...entry, op: "create", kind: "observation", title: "Reply style", data: { text: "original" } }] });
+    for (let base = 1; base <= PART.proof; base++) await kb.submit(olivia, { reason: "revise", ops: [{ ...entry, op: "update", base, set: { data: { text: `change ${base}` } } }] });
+    return await plain(kb);
+  } finally { await kb.close(); }
+}
+let seed: Promise<Dump> | undefined;
+
 for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
+  test("a proof pages both histories in one snapshot and a bad later page rolls back restore", async (t) => {
+    const driver = await make(), good = await (seed ??= history()), n = PART.proof;
+    t.after(() => driver.close());
+    const altered = structuredClone(good), events = altered.tables.akb_event!, revisions = altered.tables.akb_revision!;
+    assert.equal(events.length, n + 1);
+    const end = revisions.find((r) => r.rev === n + 1)!;
+    end.data = "{}";
+    events[n]!.prev_hash = "broken";
+    const rejects = async (copy: Dump, ...issues: string[]) => assert.rejects(Akb.restore(driver, copy), (err) =>
+      err instanceof AkbError && err.code === "BAD_DIGEST" && Array.isArray(err.detail) && issues.every((issue) => (err.detail as string[]).includes(issue)));
+    await rejects(altered, `event ${n + 1}`, `revision ${end.id}`);
+    const gap = structuredClone(good);
+    gap.tables.akb_event!.splice(n - 1, 1);
+    await rejects(gap, `event ${n + 1}`);
+    const swapped = structuredClone(good), pair = swapped.tables.akb_event!;
+    pair[n - 1]!.seq = n + 1; pair[n]!.seq = n;
+    await rejects(swapped, `event ${n}`, `event ${n + 1}`);
+    const extra = structuredClone(good);
+    extra.tables.akb_event!.push({ ...events[0]!, seq: 0 });
+    extra.tables.akb_entry!.push({ ...extra.tables.akb_entry![0]!, id: "", key: "another" });
+    extra.tables.akb_revision!.push({ ...end, id: "", entry_id: "", rev: -1 });
+    await rejects(extra, "event 0", "revision ");
+
+    const sizes = { event: [] as number[], revision: [] as number[] };
+    let reads = 0, checking = false;
+    const kb = await Akb.restore({ ...driver, read: (fn) => driver.read((db) => {
+      if (!checking) return fn(db);
+      reads++;
+      return fn({ ...db, async all(sql, values) {
+        const rows = await db.all(sql, values);
+        if (rows[0] && /FROM akb_(event|revision)\b/.test(sql)) {
+          const kind = "details" in rows[0] ? "event" : "data" in rows[0] ? "revision" : null;
+          if (kind) { assert.match(sql, /LIMIT /); assert.ok(rows.length <= n); sizes[kind].push(rows.length); }
+        }
+        return rows;
+      } });
+    }) }, good);
+    checking = true;
+    assert.deepEqual(await kb.checkIntegrity(), { problems: [], older: null, unvouched: [] });
+    assert.equal(reads, 1);
+    assert.deepEqual(sizes, { event: [n, 1], revision: [n, 1] });
+    checking = false;
+    await kb.forget(olivia, "user:42");
+    checking = true;
+    assert.deepEqual(await kb.verifyChanges(), []);
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+  });
+
   test("a field changed, a row deleted or a row added in the database is found, but for the ones listed", async () => {
     const driver = await make(), kb = await filled(await Akb.open(driver, { embedder })), missed = new Set<string>(), gone = new Set<string>(), added = new Set<string>();
     const run = (sql: string, values: Row[string][] = []) => driver.write((db) => db.all(sql, values)), tables = [...COLUMNS.keys()].filter((t) => t !== "akb_meta");

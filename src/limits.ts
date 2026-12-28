@@ -53,7 +53,7 @@ export const OPEN = { search: 20, browse: { normal: 50, most: 200 }, question: 5
 export const TOOL = { search: 50, list: 500, changes: 50, keys: 200, context: 20_000 } as const;
 
 /** Work done in parts, so no statement, message or index update grows with the store. */
-export const PART = { ids: 256, docs: 2_000, text: 4_000_000, changes: 100, vectors: 64, moments: 64, sorted: 1_000 } as const;
+export const PART = { /** Keep only one page of event or revision bodies during a proof. */ proof: 64, ids: 256, docs: 2_000, text: 4_000_000, changes: 100, vectors: 64, moments: 64, sorted: 1_000 } as const;
 
 /** Letters of a hash that stand for a text in a key. Short, because an agent pays for every character of a citation. Another number gives known topics new keys. */
 export const HASH_LETTERS = 10;

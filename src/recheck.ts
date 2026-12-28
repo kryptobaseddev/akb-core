@@ -5,11 +5,11 @@ import { CORE_SCHEMA } from "./core-schema.ts";
 import { LATEST } from "./limits.ts";
 import { ERASED, ERASED_KEY, KEY, SALT_ITEM, typeOf } from "./names.ts";
 import { PAST_CORES, type Schema } from "./schema.ts";
-import { parsed, type Db, type RowOf } from "./sql.ts";
+import { marks, parsed, type Db, type RowOf } from "./sql.ts";
 import { must, sha256 } from "./util.ts";
 import { View, identityOf, referencesOf } from "./view.ts";
 
-export type Logged = { e: Tables["akb_event"]; d: EventDetails };
+export type Logged = { e: Omit<Tables["akb_event"], "details" | "prev_hash" | "hash">; d: EventDetails };
 /** What the log says less about, because an earlier release wrote it: how many records of each sort, and the last such change. */
 export type OlderCover = { through: number; change_sets: number; reviews: number; reports: number; packages: number; erased: number };
 
@@ -28,10 +28,11 @@ export const reviewRow = (cs: Pick<Of<"akb_changeset">, "options">, r: Of<"akb_r
 export const whyRow = (cs: Pick<Of<"akb_changeset">, "options">, why: string | null) => { const s = saltOf(cs); return s ? hashed(s, why) : undefined; };
 /** What erasing left of a change set, with its reviews, under its new salt. */
 export const setLeft = (cs: Of<"akb_changeset">, reviews: Of<"akb_review">[]) => hashed(saltOf(cs) ?? "", ...filed(cs), ...reviews.map((r) => JSON.stringify(review(r))).sort());
+const revisionLeft = (r: Of<"akb_revision">) => JSON.stringify([r.id, r.rev, r.title, r.audience, r.tags, r.pinned, r.layer, r.valid_from, r.valid_to, r.data, r.schema_digest, r.changeset_id, r.author_id, r.trust, r.recorded_at, r.salt, r.hash, r.erased_at]);
+const leftHash = (e: Of<"akb_entry">, revisions: string[], spans: Omit<Of<"akb_publication">, "id">[]) => sha256(JSON.stringify([e.id, e.space, e.key, e.kind, e.topic, e.created_at, e.managed_by,
+  ...revisions.sort(), ...spans.map((p) => JSON.stringify([p.revision_id, p.layer, p.valid_from, p.valid_to, p.published_seq, p.retired_seq])).sort()]));
 /** What erasing left of an entry. All of it is still there to read, so this needs no salt. */
-export const entryLeft = (e: Of<"akb_entry">, revisions: Of<"akb_revision">[], spans: Omit<Of<"akb_publication">, "id">[]) => hashed("", e.id, e.space, e.key, e.kind, e.topic, e.created_at, e.managed_by,
-  ...revisions.map((r) => JSON.stringify([r.id, r.rev, r.title, r.audience, r.tags, r.pinned, r.layer, r.valid_from, r.valid_to, r.data, r.schema_digest, r.changeset_id, r.author_id, r.trust, r.recorded_at, r.salt, r.hash, r.erased_at])).sort(),
-  ...spans.map((p) => JSON.stringify([p.revision_id, p.layer, p.valid_from, p.valid_to, p.published_seq, p.retired_seq])).sort());
+export const entryLeft = (e: Of<"akb_entry">, revisions: Of<"akb_revision">[], spans: Omit<Of<"akb_publication">, "id">[]) => leftHash(e, revisions.map(revisionLeft), spans);
 /** A report as it was made. The salt is the part of its id after the dot; earlier releases had none, and wrote the id in the log. */
 export const reportRow = (s: Omit<Of<"akb_signal">, "status">) => s.id.includes(".") ? hashed("", s.id, s.at, s.actor_id, s.kind, s.space, s.key, s.note, s.audience) : undefined;
 /** A package with its items, one of which is the salt. */
@@ -57,8 +58,7 @@ type Seqs = { entry_id: string; published_seq: number; retired_seq: number | nul
 /** What the caller has read and checked by hash. */
 type Held = {
   entries: Tables["akb_entry"][];
-  /** `data` holds what each revision says, in the same order. */
-  revisions: Tables["akb_revision"][]; data: Json[];
+  revisions: AsyncIterable<{ r: Tables["akb_revision"]; data: Json }[]>;
   spans: Omit<Tables["akb_publication"], "id">[]; successors: Seqs[];
 };
 /** Reads the rows a list of ids is about, or all of them. */
@@ -111,8 +111,9 @@ export async function recheck(db: Db, schema: Schema, log: Logged[], held: Held,
     // Erasing empties only what wrote to a space that can be erased and, once published, to an entry it erased.
     if (cs.erased) say(!fixed(about.get(cs.id)?.find((x) => x.d.spaces)), what);
     if (cs.erased && done) say([...done.d.entries ?? [], ...Object.keys(done.d.states ?? {})].some((id) => wiped.has(id)), what);
-    const covered = log.findLast((x) => x.d.sets?.[cs.id]) ?? about.get(cs.id)?.findLast((x) => x.d.row);
-    if (covered && cs.erased && !saltOf(cs) && wiped8 > covered.e.seq) unvouched.push(`${what}: erased with its reviews, and the log does not say what was left; ${MAYBE}`);
+    // Only an old erasure could have removed the salt without saying what was left.
+    const covered = cs.erased && wiped8 && !saltOf(cs) ? log.findLast((x) => x.d.sets?.[cs.id]) ?? about.get(cs.id)?.findLast((x) => x.d.row) : undefined;
+    if (covered && wiped8 > covered.e.seq) unvouched.push(`${what}: erased with its reviews, and the log does not say what was left; ${MAYBE}`);
     else if (hash) say(setLeft(cs, reviews.get(cs.id) ?? []) === hash, what);
     else if (rows.length) { const now = filedRow(cs); say(rows.every((r) => r === now), what); }
     else if (cs.erased || first) older.change_sets++;
@@ -132,32 +133,51 @@ export async function recheck(db: Db, schema: Schema, log: Logged[], held: Held,
 
   for (const x of log) if (x.e.object_id && x.e.seq > narrow && /^(changeset|schema)\./.test(x.e.action)) say(sets.has(x.e.object_id), `change set ${x.e.object_id}`);
 
-  const kinds = new Map(held.entries.map((e) => [e.id, e])), view = new View(schema), refs = new Map<string, Set<string>>(), same = new Map<string, string>(), mine = since === undefined ? [] : held.revisions.map((r) => r.id), none = new Set<string>();
+  const kinds = new Map(held.entries.map((e) => [e.id, e])), view = new View(schema), none = new Set<string>();
   /** Who vouches for what each change set wrote. Worked out once: one import can write thousands. */
   const trust = new Map([...sets.values()].map((cs) => [cs.id, !parsed(cs.options).imported && (cs.author_kind === "human" || cs.reviews_needed > 0) ? "human" : "machine"]));
-  for (const r of await those("SELECT revision_id, key, audience FROM akb_reference", "revision_id", mine)) { const l = refs.get(r.revision_id), x = `${r.audience} ${r.key}`; if (l) l.add(x); else refs.set(r.revision_id, new Set([x])); }
-  for (const r of await those("SELECT revision_id, identity FROM akb_identity", "revision_id", mine)) same.set(r.revision_id, r.identity);
   for (const e of held.entries) say(wiped.has(e.id) ? e.topic === "" && e.key === ERASED_KEY + e.id : e.topic === topicOf(e.key), `entry ${e.id}`);
-  for (const [i, r] of held.revisions.entries()) {
-    const what = `revision ${r.id}`, x = wrote.get(r.hash), cs = sets.get(r.changeset_id), e = kinds.get(r.entry_id), kind = e && schema.kinds.get(e.kind);
-    if (narrow && (x?.e.seq ?? 0) <= narrow) continue;
-    if (x) {
-      say(r.changeset_id === x.e.object_id && r.recorded_at === x.e.at && r.schema_digest === x.d.schema, what);
-      if (cs) say(r.author_id === cs.author_id && r.trust === trust.get(cs.id), what);
-      if (r.rev === 1) say(e?.created_at === x.e.at, `entry ${r.entry_id}`);
-    }
-    if (r.erased_at) say(r.tags === "[]" && r.salt === "" && (!!wiped.get(r.entry_id)?.has(r.erased_at) || since !== undefined), what);
-    if (!kind || !e) continue;
-    const data = must(held.data[i], "a text"), want = r.erased_at ? [] : referencesOf(view, kind, data, r.audience).map((f) => `${f.audience} ${f.key}`), got = refs.get(r.id) ?? none;
-    // Older releases also kept what only looks like a key.
-    if (want.length || got.size) say(want.every((f) => got.has(f)) && [...got].every((f) => want.includes(f) || !KEY.test(f.slice(f.indexOf(" ") + 1))), `references of ${r.id}`);
-    say((same.get(r.id) ?? null) === (r.erased_at ? null : identityOf(kind, e.key, data)), `identity of ${r.id}`);
-  }
 
-  if (wiped.size) {
-    for (const id of wiped.keys()) { const e = kinds.get(id); if (e) say(may.has(typeOf(e.space)), `entry ${id}`); }
-    const group = <R extends { entry_id: string }>(list: R[]) => { const m = new Map<string, R[]>(); for (const r of list) if (wiped.has(r.entry_id)) m.set(r.entry_id, [...m.get(r.entry_id) ?? [], r]); return m; }, revisions = group(held.revisions), spans = group(held.spans);
-    for (const id of wiped.keys()) { const e = kinds.get(id), hash = left.get(id); if (hash) say(!!e && entryLeft(e, revisions.get(id) ?? [], spans.get(id) ?? []) === hash, `entry ${id}`); else older.erased++; }
+  // Erasure hashes sort the remaining fields of one entry, even if its revisions span pages.
+  const spans = new Map<string, Held["spans"]>(), remains = new Map<string, string>();
+  for (const p of held.spans) if (wiped.has(p.entry_id)) {
+    const list = spans.get(p.entry_id); if (list) list.push(p); else spans.set(p.entry_id, [p]);
+  }
+  let wiping: Tables["akb_entry"] | undefined;
+  const kept: string[] = [], finish = () => {
+    if (wiping) remains.set(wiping.id, leftHash(wiping, kept, spans.get(wiping.id) ?? []));
+    kept.length = 0;
+  };
+  for await (const page of held.revisions) {
+    const mine = page.map(({ r }) => r.id), refs = new Map<string, Set<string>>(), same = new Map<string, string>();
+    for (const r of await db.all(`SELECT revision_id, key, audience FROM akb_reference WHERE revision_id IN (${marks(mine.length)})`, mine)) { const l = refs.get(r.revision_id), x = `${r.audience} ${r.key}`; if (l) l.add(x); else refs.set(r.revision_id, new Set([x])); }
+    for (const r of await db.all(`SELECT revision_id, identity FROM akb_identity WHERE revision_id IN (${marks(mine.length)})`, mine)) same.set(r.revision_id, r.identity);
+    for (const { r, data } of page) {
+      if (wiping && wiping.id !== r.entry_id) { finish(); wiping = undefined; }
+      if (wiped.has(r.entry_id) && left.has(r.entry_id)) { wiping = kinds.get(r.entry_id); if (wiping) kept.push(revisionLeft(r)); }
+      const what = `revision ${r.id}`, x = wrote.get(r.hash), cs = sets.get(r.changeset_id), e = kinds.get(r.entry_id), kind = e && schema.kinds.get(e.kind);
+      if (narrow && (x?.e.seq ?? 0) <= narrow) continue;
+      if (x) {
+        say(r.changeset_id === x.e.object_id && r.recorded_at === x.e.at && r.schema_digest === x.d.schema, what);
+        if (cs) say(r.author_id === cs.author_id && r.trust === trust.get(cs.id), what);
+        if (r.rev === 1) say(e?.created_at === x.e.at, `entry ${r.entry_id}`);
+      }
+      if (r.erased_at) say(r.tags === "[]" && r.salt === "" && (!!wiped.get(r.entry_id)?.has(r.erased_at) || since !== undefined), what);
+      if (!kind || !e) continue;
+      must(data, "a text");
+      const want = r.erased_at ? [] : referencesOf(view, kind, data, r.audience).map((f) => `${f.audience} ${f.key}`), got = refs.get(r.id) ?? none;
+      // Older releases also kept what only looks like a key.
+      if (want.length || got.size) say(want.every((f) => got.has(f)) && [...got].every((f) => want.includes(f) || !KEY.test(f.slice(f.indexOf(" ") + 1))), `references of ${r.id}`);
+      say((same.get(r.id) ?? null) === (r.erased_at ? null : identityOf(kind, e.key, data)), `identity of ${r.id}`);
+    }
+  }
+  finish();
+
+  for (const id of wiped.keys()) {
+    const e = kinds.get(id), hash = left.get(id);
+    if (e) say(may.has(typeOf(e.space)), `entry ${id}`);
+    if (hash) say(!!e && (remains.get(id) ?? leftHash(e, [], spans.get(id) ?? [])) === hash, `entry ${id}`);
+    else older.erased++;
   }
 
   // A version starts and ends with a change that names its entry.

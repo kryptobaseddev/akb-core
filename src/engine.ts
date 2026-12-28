@@ -13,7 +13,7 @@ import { AkbError, MAX_TIME, MIN_TIME, allOf, canonical, errorOf, hidden, must, 
 import { z } from "zod";
 import { ALIKE, BRIEF, ENDING_DAYS, LACKS_NAMED, LATEST, LIKENESS_PARTS, MOST, PAGE, PART, UNUSED_DAYS, count } from "./limits.ts";
 import { CALLERS, DEFAULT_AUDIENCE, ERASED, ERASED_KEY, EVIDENCE, HELD_UNSEEN, KEY, LAYERS, MAIN, MARKLIKE, OVERRIDE, PUBLIC, REF, REPORTS, SALT_ITEM, STANDING, UNAVAILABLE, UNNAMED, UNSEEN, around, cite, erasedKey, holding, keyOf, named, nameOf, typeOf, unseen, type Caller, type Decision, type EvidenceType, type Layer, type ReportKind, type Status } from "./names.ts";
-import { began, entryLeft, erasable, filedRow, packageRow, recheck, reportRow, reviewRow, setLeft, whyRow, wronglyErased, type OlderCover } from "./recheck.ts";
+import { began, entryLeft, erasable, filedRow, packageRow, recheck, reportRow, reviewRow, setLeft, whyRow, wronglyErased, type Logged, type OlderCover } from "./recheck.ts";
 import { highest, insert, marks, parsed, rows, stored, tally, typed, type Db, type RowOf } from "./sql.ts";
 import { Snapshot, View, addDays, chunks, claimOf, cutoff, ends, identityOf, loadEntries, loadFlags, mapStrings, mayEnter, mayKnow, pack, placesIn, referencesOf, refsIn, snippet, strings, type Ahead, type Found, type Held } from "./view.ts";
 
@@ -2227,13 +2227,62 @@ export class Akb<K extends object = CoreKinds> {
   async #integrity(db: Db, schema: Schema, since?: Proof): Promise<{ problems: string[]; older: OlderCover | null; unvouched: string[] }> {
     const bad = new Set<string>(), known = new Set<string>(), erased = new Set<string>(), rules = new Set<string>(), content = new Map<string, string>();
     const group = <R extends { entry_id: string }>(list: R[]) => { const m = new Map<string, R[]>(); for (const r of list) { const l = m.get(r.entry_id); if (l) l.push(r); else m.set(r.entry_id, [r]); } return m; };
-    const events = since ? await db.all("SELECT * FROM akb_event WHERE seq>? ORDER BY seq", [since.seq]) : await db.all("SELECT * FROM akb_event ORDER BY seq"), log = events.map((e) => ({ e, d: parsed(e.details) })), said = log.map((x) => x.d);
+    const log: Logged[] = [], damaged = new Set<number>(), made = new Set<string | null>();
+    // Earlier or extended logs can carry free text. Keep only the fields used to cross-check other tables.
+    const fields = new Set(["entries", "states", "revisions", "verified", "rules", "digest", "reviews_needed", "review_by", "row", "review", "why", "empty", "spaces", "left", "sets", "packages", "gone", "reports", "began", "code", "name", "schema", "version"]);
+    let cursor = since?.seq, prev = since?.hash ?? "", older = false;
+    // Hash the original text before dropping it. Keep the chain across pages, including gaps and a nonpositive first key.
+    for (;;) {
+      const page: Tables["akb_event"][] = cursor === undefined ? await db.all("SELECT * FROM akb_event ORDER BY seq LIMIT ?", [PART.proof])
+        : await db.all("SELECT * FROM akb_event WHERE seq>? ORDER BY seq LIMIT ?", [cursor, PART.proof]);
+      for (const { details, hash, prev_hash, ...e } of page) {
+        const actual = sha256(prev + canonical({ seq: e.seq, at: e.at, actor: e.actor_id, kind: e.actor_kind, action: e.action, object: e.object_id, details }));
+        if (e.seq !== (cursor ?? 0) + 1 || prev_hash !== prev || hash !== actual) damaged.add(e.seq);
+        prev = hash; cursor = e.seq;
+        const d = parsed(details), metadata: EventDetails = {};
+        for (const field of Object.keys(d)) if (fields.has(field)) metadata[field] = d[field];
+        if (d.reason !== undefined) metadata.reason = true;
+        log.push({ e, d: metadata });
+        if (e.action === "space.erased") for (const id of d.entries ?? []) erased.add(id);
+        for (const h of d.revisions ?? []) known.add(h);
+        for (const r of [d.rules, d.replaced]) if (r) rules.add(r);
+        if (e.action === "changeset.submitted" && e.object_id && d.content) content.set(e.object_id, d.content);
+        // Format 1 logged less, so what it wrote is checked by revision only.
+        if (e.action === "changeset.published") { made.add(e.object_id); if (!d.states) older = true; }
+      }
+      if (page.length < PART.proof) break;
+    }
     // Every change names the entries it touched, so those are all that can differ.
-    const near = since ? [...new Set(said.flatMap((d) => [...d.entries ?? [], ...Object.keys(d.states ?? {})]))] : [];
+    const near = since ? [...new Set(log.flatMap(({ d }) => [...d.entries ?? [], ...Object.keys(d.states ?? {})]))] : [];
     const those = async <const Q extends string>(select: Q, by: string, ids: string[]): Promise<RowOf<Q>[]> => { if (!since) return db.all(select); const out: RowOf<Q>[] = []; for (const part of chunks(ids)) out.push(...await rows<RowOf<Q>>(db, `${select} WHERE ${by} IN (${marks(part.length)})`, part)); return out; };
-    const entries = await those("SELECT id, space, key, kind, topic, created_at, managed_by FROM akb_entry", "id", near), revisions = await those("SELECT id, entry_id, rev, title, audience, tags, pinned, layer, valid_from, valid_to, data, salt, hash, erased_at, changeset_id, schema_digest, author_id, trust, recorded_at FROM akb_revision", "entry_id", near), made = new Set(events.filter((e) => e.action === "changeset.published").map((e) => e.object_id));
-    const pubs = group(await those("SELECT entry_id, revision_id, layer, valid_from, valid_to, published_seq, retired_seq FROM akb_publication", "entry_id", near)), after = group(await those("SELECT * FROM akb_successor", "entry_id", near)), first = new Map(revisions.filter((r) => r.rev === 1).map((r) => [r.entry_id, r.salt])), byId = new Map(entries.map((e) => [e.id, e]));
-    for (const { e, d } of log) if (e.action === "space.erased") for (const id of d.entries ?? []) erased.add(id);
+    const entries = await those("SELECT id, space, key, kind, topic, created_at, managed_by FROM akb_entry", "id", near);
+    const pubs = group(await those("SELECT entry_id, revision_id, layer, valid_from, valid_to, published_seq, retired_seq FROM akb_publication", "entry_id", near)), after = group(await those("SELECT * FROM akb_successor", "entry_id", near)), byId = new Map(entries.map((e) => [e.id, e]));
+    const first = new Map<string, string>(), broken: string[] = [];
+    // One entry may have more than a page of history. (entry_id, rev) is unique on both databases.
+    async function* revisions(): AsyncGenerator<{ r: RevisionRow; data: Json }[], void, void> {
+      for (const part of since ? chunks(near) : [[]]) {
+        const where = part.length ? `entry_id IN (${marks(part.length)})` : "1=1";
+        let key: SqlValue[] = [];
+        for (;;) {
+          const page: RevisionRow[] = await db.all(`SELECT * FROM akb_revision WHERE ${where}${key.length ? " AND (entry_id, rev)>(?,?)" : ""} ORDER BY entry_id, rev LIMIT ?`, [...part, ...key, PART.proof]);
+          if (!page.length) break;
+          yield page.map((r) => {
+            if (r.rev === 1) first.set(r.entry_id, r.salt);
+            const data = parsed(r.data);
+            const hash = sha256(r.salt + revisionText({ entry: r.entry_id, rev: r.rev, title: r.title, audience: r.audience, tags: r.tags === "[]" ? [] : parsed(r.tags), pinned: r.pinned === 1, layer: r.layer, from: r.valid_from, to: r.valid_to, data }));
+            const intact = r.erased_at ? erased.has(r.entry_id) && r.data === "{}" && r.title === ERASED : hash === r.hash;
+            // What was there at the last check was in the log then.
+            if (!intact || !(known.has(r.hash) || (since && !made.has(r.changeset_id)))) broken.push(`revision ${r.id}`);
+            return { r, data };
+          });
+          if (page.length < PART.proof) break;
+          const end = must(page.at(-1), "the last revision on a full page");
+          if (key[0] === end.entry_id && key[1] === end.rev) { broken.push(`revision ${end.id}`); break; }
+          key = [end.entry_id, end.rev];
+        }
+      }
+    }
+    const more = await recheck(db, schema, log, { entries, revisions: revisions(), spans: [...pubs.values()].flat(), successors: [...after.values()].flat() }, those, since?.seq);
     // An entry nobody touched after change `s` still stands as it did then, and is hashed once.
     const now = new Map<string, { hash: string; from: number }>();
     const standing = (id: string, s: number) => {
@@ -2243,40 +2292,24 @@ export class Akb<K extends object = CoreKinds> {
     };
     const stood = (id: string, s: number) => { const at = (r: { published_seq: number; retired_seq: number | null }) => r.published_seq <= s && (r.retired_seq === null || r.retired_seq > s); return stateHash(must(byId.get(id), "an entry"), (after.get(id) ?? []).find(at)?.successor_id ?? null, first.get(id) ?? "", (pubs.get(id) ?? []).filter(at)); };
     const last = new Map<string, string>();
-    let prev = since?.hash ?? "", older = false;
     for (const { e, d } of log) {
-      const hash = sha256(prev + canonical({ seq: e.seq, at: e.at, actor: e.actor_id, kind: e.actor_kind, action: e.action, object: e.object_id, details: e.details }));
-      if (e.prev_hash !== prev || e.hash !== hash) bad.add(`event ${e.seq}`);
-      prev = e.hash;
-      for (const h of d.revisions ?? []) known.add(h);
-      for (const r of [d.rules, d.replaced]) if (r) rules.add(r);
-      if (e.action === "changeset.submitted" && e.object_id && d.content) content.set(e.object_id, d.content);
-      // Format 1 logged less, so what it wrote is checked by revision only.
-      if (e.action === "changeset.published" && !d.states) older = true;
+      if (damaged.has(e.seq)) bad.add(`event ${e.seq}`);
       for (const [id, h] of Object.entries(d.states ?? {})) {
         last.set(id, h);
         if (!erased.has(id) && (!byId.has(id) || standing(id, e.seq) !== h)) bad.add(`entry ${id} at change ${e.seq}`);
       }
     }
-    const data: Json[] = [];
-    for (const r of revisions) {
-      const says = parsed(r.data); data.push(says);
-      const hash = sha256(r.salt + revisionText({ entry: r.entry_id, rev: r.rev, title: r.title, audience: r.audience, tags: r.tags === "[]" ? [] : parsed(r.tags), pinned: r.pinned === 1, layer: r.layer, from: r.valid_from, to: r.valid_to, data: says }));
-      const intact = r.erased_at ? erased.has(r.entry_id) && r.data === "{}" && r.title === ERASED : hash === r.hash;
-      // What was there at the last check was in the log then.
-      if (!intact || !(known.has(r.hash) || (since && !made.has(r.changeset_id)))) bad.add(`revision ${r.id}`);
-    }
+    for (const problem of broken) bad.add(problem);
     for (const e of entries) if (!erased.has(e.id) && (last.has(e.id) ? standing(e.id, LATEST) !== last.get(e.id) : !older && !since)) bad.add(`entry ${e.id}`);
     if (!older) {
       // The body of an old core is not used once a later release has put its own in place, and that release logs its own.
-      if (rules.size) for (const s of await db.all(`SELECT seq, digest, body FROM akb_schema${since ? " ORDER BY seq DESC LIMIT 1" : ""}`)) if (!rules.has(sha256(s.body)) && !(PAST_CORES.has(s.digest) && !said.some((d) => d.schema === s.digest))) bad.add(`schema ${s.seq}`);
+      if (rules.size) for (const s of await db.all(`SELECT seq, digest, body FROM akb_schema${since ? " ORDER BY seq DESC LIMIT 1" : ""}`)) if (!rules.has(sha256(s.body)) && !(PAST_CORES.has(s.digest) && !log.some(({ d }) => d.schema === s.digest))) bad.add(`schema ${s.seq}`);
       for (const cs of await db.all("SELECT * FROM akb_changeset WHERE erased=0 AND (status='pending' OR reviews_needed>0)")) {
         // Filed before the last check, and an approval since then says nothing about its text.
         if (since && !content.has(cs.id)) continue;
         if (content.get(cs.id) !== contentHash(parsed(cs.options).salt ?? "", { ops: parsed(cs.ops), reason: cs.reason, evidence: parsed(cs.evidence) })) bad.add(`change set ${cs.id}`);
       }
     }
-    const more = await recheck(db, schema, log, { entries, revisions, data, spans: [...pubs.values()].flat(), successors: [...after.values()].flat() }, those, since?.seq);
     for (const b of more.bad) bad.add(b);
     return { problems: [...bad], older: Object.values(more.older).some((n) => n > 0) ? more.older : null, unvouched: more.unvouched };
   }
