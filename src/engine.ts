@@ -930,7 +930,11 @@ export class Akb<K extends object = CoreKinds> {
   async #receipt(c: Ctx, old: ChangeRow, ops: ContentOp[]): Promise<SubmitResult> {
     const result = again(old);
     if (old.published_seq === null || old.erased) return result;
-    const made = await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
+    // No index leads from a change set to what it wrote. One entry is found by its name, and more are found together in one pass.
+    const wrote = ops.filter((o) => o.op !== "retire" && o.op !== "verify"), [one] = wrote, single = one && wrote.every((o) => o.key === one.key && (o.space ?? MAIN) === (one.space ?? MAIN));
+    const made = !one ? [] : single
+      ? await c.db.all("SELECT e.space, e.key, r.rev FROM akb_entry e JOIN akb_revision r ON r.entry_id=e.id WHERE e.space=? AND e.key=? AND r.changeset_id=? ORDER BY r.rev", [one.space ?? MAIN, one.key, old.id])
+      : await c.db.all("SELECT e.space, e.key, r.rev FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE r.changeset_id=? ORDER BY r.rev", [old.id]);
     for (const o of ops) {
       if (o.op === "retire") continue;
       const space = o.space ?? MAIN;

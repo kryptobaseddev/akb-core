@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Akb, AkbError, sqlite, type Actor, type Submission } from "../src/index.ts";
 import { BRIEF } from "../src/limits.ts";
+import type { Driver, Sql } from "../src/driver.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 
 const owner: Actor = { id: "editor", kind: "human", roles: ["owner"], audience: "restricted" };
@@ -29,6 +30,54 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       assert.equal(original?.sources?.[0]?.ref, "letter");
       assert.equal((await kb.get(owner, "shop.fee"))?.citation, "shop.fee@2");
       assert.deepEqual((await kb.submit({ ...owner, audience: "public" }, first)).citations, []);
+    } finally { await kb.close(); }
+  });
+  test(`a retry of one entry reads only its versions, and of many asks once, on ${name}`, async () => {
+    const boss: Actor = { ...owner, spaces: ["main", "market:eu"] }, inner = await open(), asked: { sql: string; params: Parameters<Sql["all"]>[1] }[] = [];
+    const spy = (s: Sql): Sql => ({ all: (sql, params) => { asked.push({ sql, params }); return s.all(sql, params); }, script: (sql) => s.script(sql) });
+    const driver: Driver = { ...inner, write: (fn) => inner.write((s) => fn(spy(s))), read: (fn) => inner.read((s) => fn(spy(s))) };
+    const kb = await Akb.open(driver);
+    const send = async (sub: Submission, by = boss) => { asked.length = 0; const got = await kb.submit(by, sub); return { got, looks: asked.filter((q) => q.sql.includes("akb_revision r") && q.sql.includes("r.changeset_id=?")) }; };
+    const letters = (i: number) => String(i).replace(/\d/g, (d) => "abcdefghij"[Number(d)]!);
+    const fact = (key: string, value: number, more = {}) => ({ op: "create" as const, kind: "fact" as const, key, title: "Item " + key, data: { value }, ...more });
+    try {
+      const one: Submission = { idempotency_key: "one", reason: "one", ops: [fact("shop.fee", 1)] };
+      const many: Submission = { idempotency_key: "many", reason: "many", ops: Array.from({ length: 200 }, (_, i) => fact("stock.x" + letters(i), i)) };
+      const two: Submission = { idempotency_key: "two", reason: "two", ops: [fact("stock.first", 1), fact("stock.second", 2)] };
+      // One name in two spaces, and one entry written twice: its usual text and what holds for a while.
+      const spaces: Submission = { idempotency_key: "spaces", reason: "spaces", ops: [fact("shop.tax", 2, { space: "market:eu" }), fact("shop.tax", 1)] };
+      const twice: Submission = { idempotency_key: "twice", reason: "twice", ops: [
+        { op: "update", key: "shop.fee", base: 1, set: { data: { value: 2 } } },
+        { op: "update", key: "shop.fee", base: 1, override: true, valid: { from: "2020-01-01", to: "2020-02-01" }, set: { data: { value: 3 } } },
+      ] };
+      const mixed: Submission = { idempotency_key: "mixed", reason: "mixed", ops: [{ op: "verify", key: "stock.second", base: 1 }, { op: "retire", key: "stock.first", base: 1 }, fact("stock.third", 3)] };
+      const checks: Submission = { idempotency_key: "checks", reason: "checks", ops: [{ op: "verify", key: "stock.second", base: 1 }] };
+      const sent = [one, many, two, spaces, twice, mixed, checks], first = [];
+      for (const s of sent) first.push((await send(s)).got);
+      assert.deepEqual(first[3]!.citations, ["market:eu/shop.tax@1", "shop.tax@1"]);
+      assert.deepEqual(first[4]!.citations, ["shop.fee@2", "shop.fee@3"]);
+      const same = async () => { for (const [i, s] of sent.entries()) { const { got } = await send(s); assert.equal(got.repeated, true); assert.deepEqual([got.id, got.seq, got.citations], [first[i]!.id, first[i]!.seq, first[i]!.citations]); } };
+      await same();
+      // The versions of two hundred entries are one question, and a change that wrote nothing asks none. Who may see it is asked apart.
+      const wide = await send(many), narrow = await send(two), single = await send(one);
+      assert.deepEqual([wide, narrow, single, await send(checks)].map((x) => x.looks.length), [1, 1, 1, 0]);
+      // The versions of one entry are reached by an index, not by reading them all.
+      const { sql, params } = single.looks[0]!;
+      const plan = JSON.stringify(await inner.read(async (s) => {
+        if (inner.dialect === "sqlite") return s.all("EXPLAIN QUERY PLAN " + sql, params);
+        await s.all("SET LOCAL enable_seqscan=off");
+        return s.all("EXPLAIN " + sql, params);
+      }));
+      assert.doesNotMatch(plan, /SCAN [re]\b|Seq Scan/);
+      for (const found of inner.dialect === "sqlite" ? [/e USING.*\(space=\? AND key=\?\)/, /r USING.*\(entry_id=\?/] : [/Index Cond: [^"]*space = [^"]*key = /, /Index Cond: [^"]*entry_id = /]) assert.match(plan, found);
+      // Later edits, an undo and a closing change what stands now, not what was written then.
+      await kb.submit({ ...boss, id: "second" }, { reason: "later", ops: [{ op: "update", key: "stock.third", base: 1, set: { data: { value: 9 } } }] });
+      await kb.undo(boss, first[4]!.id, "undo it");
+      await same();
+      const mine: Actor = { ...boss, audience: "internal" };
+      await kb.submit(boss, { reason: "close", ops: [{ op: "update", key: "stock.xa", base: 1, set: { audience: "restricted" } }] });
+      assert.deepEqual((await send(many, mine)).got.citations, []);
+      assert.deepEqual((await send(two, mine)).got.citations, first[2]!.citations);
     } finally { await kb.close(); }
   });
   test(`byte-bounded context requires visible pins and pages omitted matches on ${name}`, async () => {
