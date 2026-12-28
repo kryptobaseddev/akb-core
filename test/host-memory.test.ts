@@ -1077,6 +1077,101 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " keeps the end that a person sets between the moment a carry reads a row and the moment it writes it", async (t) => {
+    const key = A.pattern("P-1"), row = identityText(id("project-a", "brain_patterns", "P-1"));
+    // A new text alone is one update. New dates are a retire and an update in one change.
+    for (const named of [false, true]) for (const [sql, from] of [["UPDATE brain_patterns SET context='Slow network'", "2100-01-01T00:00:00.000Z"], ["UPDATE brain_patterns SET context='Slow network'", undefined], ["UPDATE brain_patterns SET invalid_at='2150-01-01 00:00:00'", "2100-01-01T00:00:00.000Z"], ["UPDATE brain_patterns SET invalid_at='2150-01-01 00:00:00'", undefined]] as const) {
+      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = [named ? "named" : "full", sql, from ?? "now"].join(", ");
+      await carry(kb, loader, s.read());
+      const since = s.at(), stands = async () => (await kept(kb))[key];
+      let left: Awaited<ReturnType<typeof stands>>;
+      kb.submit = (async (who, sub) => {
+        if (sub.reason === "carry what the source says now" && !left) {
+          await submit(person, { reason: "ends then", ops: [{ op: "retire", space: A.space, key, base: 1, ...(from ? { from } : {}) }] });
+          left = await stands();
+        }
+        return submit(who, sub);
+      }) as typeof kb.submit;
+      change(s.path, sql);
+      const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
+      // The first meets the end only when it writes, so its two ties still follow the source, where an end in whatever year closes them. The second reads the end,
+      // and they follow the row as the person left it: open again while it is in force, closed once it is over.
+      const ends = sql.includes("invalid_at"), ties = { "at once": [0, ends ? 2 : 0], again: [ends && from ? 2 : 0, !ends && !from ? 2 : 0], "a third time": [0, 0] };
+      let head: Awaited<ReturnType<typeof kb.head>> | undefined;
+      for (const [time, moved] of Object.entries(ties)) {
+        head = await kb.head();
+        const done = await next();
+        assert.ok(left, what);
+        assert.deepEqual([done.updated, done.closed, done.conflicts.map((c) => c.row)], [...moved, [row]], what + ", " + time);
+        assert.deepEqual(await stands(), left, what + ", " + time);
+      }
+      // Then all is said, and a repeat writes nothing at all, not even a record of the carrier.
+      assert.deepEqual(await kb.head(), head, what);
+      assert.equal(await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }), null, what);
+      assert.deepEqual(await kb.verifyIntegrity(), []);
+    }
+  });
+
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " does not replace a row that a person ended while its new successor was carried", async (t) => {
+    const key = A.decision("D010"), heir = A.decision("D011"), row = identityText(id("project-a", "brain_decisions", "D010"));
+    // The person comes before the row is told that it was replaced, or after that and before its successor is made. By then the row ends the day its successor
+    // begins, so only an earlier end changes it. A later one ends nothing, and the row is replaced as the source says.
+    for (const named of [false, true]) for (const [after, from, ends] of [[false, "2100-01-01T00:00:00.000Z", true], [false, undefined, true], [true, "2026-03-15T00:00:00.000Z", true], [true, "2100-01-01T00:00:00.000Z", false], [true, undefined, false]] as const) {
+      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = [named ? "named" : "full", after ? "after" : "before", from ?? "now"].join(", "), told = ends ? [row] : [], tied = ends ? undefined : heir;
+      await carry(kb, loader, s.read());
+      const since = s.at(), stands = async () => Object.fromEntries(Object.entries(await kept(kb)).filter(([k]) => !k.startsWith("host.")));
+      let left: Awaited<ReturnType<typeof stands>> | undefined;
+      const end = async () => { await submit(person, { reason: "ends then", ops: [{ op: "retire", space: A.space, key, base: after ? 2 : 1, ...(from ? { from } : {}) }] }); left = await stands(); };
+      kb.submit = (async (who, sub) => {
+        const now = !left && sub.reason === "carry what the source says now";
+        if (now && !after) await end();
+        const r = await submit(who, sub);
+        if (now && after) await end();
+        return r;
+      }) as typeof kb.submit;
+      change(s.path, "INSERT INTO brain_decisions (id, decision, rationale, created_at) VALUES ('D011', 'Better', 'Because', '2026-03-21 00:00:00'); UPDATE brain_decisions SET superseded_by='D011' WHERE id='D010'");
+      const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
+      const done = await next(), then = await stands();
+      assert.ok(left, what);
+      assert.deepEqual([done.made, done.updated, done.conflicts.map((c) => c.row)], [1, after ? 1 : 0, told], what);
+      // The successor stands by itself, and everything else is as the person left it. The library ties the two only if the person ended nothing.
+      const { [heir]: made, ...others } = then;
+      assert.deepEqual([made?.live.length, made?.heir, others], [1, undefined, { ...left, [key]: { ...left[key], heir: tied } }], what);
+      assert.equal((await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }))?.key, tied, what);
+      const again = await next();
+      assert.deepEqual([again.made, again.updated, again.closed, again.conflicts.map((c) => c.row)], [0, 0, 0, told], what);
+      assert.deepEqual(await stands(), then, what);
+      const head = await kb.head();
+      assert.deepEqual([(await next()).receipts, await kb.head()], [[], head], what);
+      const proof = await prove(kb, loader, s.read());
+      assert.deepEqual([proof.ok, proof.missing, proof.changed.map((c) => c.row)], [!ends, [], told], what);
+      assert.deepEqual(await kb.verifyIntegrity(), []);
+    }
+  });
+
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " refuses a new tie to a row that a person ended while it was carried", async (t) => {
+    const tie = id("project-a", "brain_page_edges", "observation:O-2", "pattern:P-1", "supports");
+    for (const named of [false, true]) {
+      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = named ? "named" : "full";
+      await carry(kb, loader, s.read());
+      const since = s.at();
+      let ended = false;
+      // The first record is written after everything was read and before the first tie is made.
+      kb.submit = (async (who, sub) => {
+        if (!ended) { ended = true; await submit(person, { reason: "ends now", ops: [{ op: "retire", space: A.space, key: A.pattern("P-1"), base: 1 }] }); }
+        return submit(who, sub);
+      }) as typeof kb.submit;
+      change(s.path, "INSERT INTO brain_page_edges VALUES ('observation:O-2', 'pattern:P-1', 'supports', 0.5, '2026-01-07 00:00:00', 1)");
+      const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
+      await assert.rejects(next(), { code: "BROKEN_REFERENCE" }, what);
+      // The next carry reads the end first, and keeps the tie with the host.
+      const done = await next();
+      assert.equal(done.made, 0, what);
+      assert.match(found(done, tie), /end that is not in force/, what);
+      assert.deepEqual(await kb.verifyIntegrity(), []);
+    }
+  });
+
   test("in a process that stays open, what a named carry reads on either side does not grow with the store", async (t) => {
     const cost = async (extra: number) => {
       const count = counting(sqlite(join(tmp(), "kb.db"))), kb = await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), s = watched("project-a", extra);

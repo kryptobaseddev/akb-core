@@ -40,6 +40,8 @@ async function branch<K extends object>(kb: Akb<K>, actor: Actor, base: Checkpoi
       // A publication may have kept references the author could not see in their submitted patch.
       const changed = new Set(applied.filter(o => o.op === "update").map(o => nameOf(o.space ?? MAIN, o.key)));
       for (const op of applied) {
+        // Replayed, every period starts at another moment. What clashes is found by name, below.
+        if (op.op === "update") delete op.read;
         if (op.op === "verify" || op.op === "retire") continue;
         const space = op.space ?? MAIN, key = nameOf(space, op.key);
         if (!changed.has(key)) continue;

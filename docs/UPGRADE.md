@@ -1,3 +1,15 @@
+# From 0.13 to 0.14
+
+Existing programs can keep their imports and calls. Database format 2 needs no migration.
+
+- A change that waited for review now goes stale when it would put back time that was taken from an entry while it waited, for example because someone ended the entry. Before, approving it made the ended entry apply again. `review` answers `stale` with the reason. This also covers a waiting `supersede` when an entry it replaces was ended, now or for a later day. An edit without dates also goes stale when the entry has run out while it waited, or when an end it had was taken back: before, approving it after the end made the entry apply again without one. An edit with dates, or of an entry that had already ended when the edit was sent, can still bring the entry back. To go ahead on purpose, submit a new change.
+- `update` takes an optional `read`, the entry's `valid` as it was read: `{ op: "update", key, base: entry.rev, read: entry.valid, valid: { to: "2027-07-01" }, set }`. If that period has changed, the edit is refused with `STALE_BASE`. A host that plans an edit with dates from an earlier read should always give it. To extend an ended entry on purpose, pass the ended period, or leave `read` out. Leave it out as well for an entry that was ended before it ever applied, because no period is left to read.
+- Without `read`, an edit that publishes at once behaves as before: with or without dates it can bring back an entry that someone ended after the author read it, and with dates it can also undo an end still to come. `read` catches both.
+- `submit`, the command line, the review screen and dumps carry `read`. `published`, `pending` and the review screen leave it out for a reader who may see the change but not the `base` revision. The agent tools do not: `akb_submit` refuses it as `INVALID`, so a host that needs the check calls `submit`. `reconcile` leaves `read` out of what it replays, because it compares both histories itself.
+- `read` is part of the change. Adding it to a change that is sent again under the same `idempotency_key` gives `IDEMPOTENCY_CONFLICT`.
+
+To roll back, stop sending `read` first: 0.13 refuses it as `INVALID`. A change already waiting is published there without either check.
+
 # From 0.12 to 0.13
 
 Existing programs can keep their imports. Pin `npm install --save-exact @cleocode/akb-core@0.13.0`. Database format 2 and reference format 1 need no migration.

@@ -284,6 +284,13 @@ type Standing = { space: string; secret: string; /** The first name for a secret
   /** Entries the carrier made in any space, that no ledger there knows. */ made: { space: string; key: string }[];
   /** The last event this knows of. */ seen: number; /** The record of where the last carry ended, if there is one. */ mark?: Base & { says?: Mark } };
 const inForce = (s: Stand, now: string) => s.pieces.some((p) => p.from <= now && now < p.to);
+/**
+ * The period an edit builds on, as it was read. Ending an entry makes no revision, so only this lets the library refuse an edit that did not know of the end. An entry
+ * may have several periods, and only this one is compared. There is none for a row of which nothing stands, and then nothing is.
+ */
+const periodOf = (s: Stand, now: string) => { const its = s.pieces.filter((p) => p.rev === s.base), p = its.find((p) => p.from <= now && now < p.to) ?? its[0]; return p ? { read: { from: p.from, to: p.to } } : {}; };
+/** The library refused to edit what someone changed, ended or replaced since it was read. */
+const wasLate = (e: unknown) => e instanceof AkbError && (e.code === "STALE_BASE" || e.code === "SUPERSEDED");
 /** The library does not edit an entry whose successor has taken over. */
 const frozen = (s: Stand, now: string) => !!s.successor && !s.pieces.some((p) => p.to > now);
 
@@ -618,7 +625,7 @@ async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys:
     const standing = s?.foreign || s?.kind === "memory_edge" ? undefined : opts.standing?.get(key);
     if (!s?.pieces.length || openTo(s) === "restricted" && (standing === undefined || s.data.standing === standing)) continue;
     if (frozen(s, now)) { left.push(key); continue; }
-    // For the whole time it covers, so that one that has ended is not brought back.
+    // For the whole time it covers, so that one that has ended is not brought back. No period is named, for it is closed also if someone ended it meanwhile.
     ops.push({ op: "update", space, key, base: s.base, correct: true, set: { audience: "restricted", ...(s.kind === "memory_edge" ? { data: { level: "restricted" as const } } : standing ? { data: { standing } } : {}) } });
     done.push(s);
     if (standing) s.data = { ...s.data, standing };
@@ -762,8 +769,8 @@ export async function carryNamed(kb: Host, actor: Actor, from: Source, named: Na
     if (within(path, mark) !== named.at) throw new Unsure("the source moved while it was read");
     return { ...await bring(kb, actor, is, snap, opts, [], is.mark.says), read };
   } catch (e) {
-    // The library refuses an edit of what someone changed or replaced since it was read. A full carry goes on from there.
-    const whole = e instanceof Unsure ? e.message : e instanceof AkbError && (e.code === "STALE_BASE" || e.code === "SUPERSEDED") ? "a row was changed or replaced here while it was carried" : undefined;
+    // What closes or replaces something cannot be left out as one row can. A full carry goes on from there.
+    const whole = e instanceof Unsure ? e.message : wasLate(e) ? "a row was changed or replaced here while it was carried" : undefined;
     if (whole === undefined) throw e;
     const snap = readStore(path, scope, plan, mine, mark);
     return { ...await carry(kb, actor, snap, opts), whole, read: { rows: read.rows + snap.rows.length, unindexed: read.unindexed } };
@@ -781,6 +788,7 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
   // A receipt is begun before the first change and gets the ids after the last, so one that was never finished tells that a carry was stopped.
   let step = 0, imports = 0, begun = false;
   const seed = randomBytes(32).toString("hex"), name = runOf(seed), book: Book = { seed, done: false, ids: [] };
+  // One that is not in force was ended or undone, and is written again whatever its period was.
   const record = (key: string, says: Book | Ledger | Mark, at?: Base): Op<HostKinds> => { const data = { text: canonical(says) }; return at ? { op: "update", space, key, base: at.rev, ...(at.live ? {} : { valid: { from: now } }), set: { data } } : { op: "create", space, key, kind: "memory_record", title: "Record of the carrier", audience: "restricted", data }; };
   // Every change of this carry is one event.
   let events = 0;
@@ -838,11 +846,23 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
     receipt("w", name, { ids: [r.id], pending: done ? 0 : 1 });
     return done;
   };
+  /** Someone else was first, so the row stays as they left it. What follows it is made beside it and does not replace it. */
+  const leave = (w: Want, what: string) => {
+    const conflict = { row: w.me, what: "was changed, ended or replaced here while it was carried, so it stays as it is: " + what }, next = byKey.get(w.heir ?? "");
+    out.conflicts.push(conflict); findings.push(conflict);
+    if (next) next.over = next.over.filter((key) => key !== w.key);
+  };
+  /** Whether an entry still stands as this carry read or wrote it last. */
+  const still = async (s: Stand) => { for (const p of s.pieces) { const e = await kb.get(actor, s.key, { spaces: [space], at: p.from, raw: true }); if (!e || e.key !== s.key || e.rev !== p.rev || e.valid.from !== p.from || (e.valid.to ?? MAX_TIME) !== p.to) return false; } return true; };
   for (const w of order) {
     const s = all.get(w.key);
     if (!s) {
+      if (w.over.length) {
+        await flush();
+        // The library lets what has ended be replaced, and replacing names no period. So each is looked at once more, also one that needed no change or was changed a moment ago. Only an end set between this look and the change goes unseen.
+        for (const key of w.over) { const old = byKey.get(key), o = all.get(key); if (old && o && !await still(o)) leave(old, "supersession"); }
+      }
       if (!w.over.length) { part.push(w); if (part.length === BATCH) await flush(); continue; }
-      await flush();
       const replaces = w.over.map((key) => ({ space, key, base: all.get(key)?.base ?? 1 }));
       if (await send(w, [{ op: "supersede", replaces, ...entry(w) }], 0)) {
         stands(w, 1);
@@ -863,8 +883,16 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
     const moved = what.includes("validity");
     if (frozen(s, now) || s.successor !== w.heir && s.successor !== undefined || s.successor && moved) { findings.push({ row: w.me, what: REPLACED + what.join(", ") }); continue; }
     const set = { title: w.title, audience: w.audience, tags: [], pinned: false, data: { ...Object.fromEntries(Object.keys(s.data).map((f) => [f, null])), ...w.data } };
-    const start = s.pieces.map((p) => p.from).sort()[0];
-    if (await send(w, moved ? [...(start ? [{ op: "retire" as const, space, key: w.key, base: s.base, from: start }] : []), { op: "update", space, key: w.key, base: s.base, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, set }] : [{ op: "update", space, key: w.key, base: s.base, correct: true, set }], s.last)) {
+    // Both parts of a change are judged by how the row stood before it, so the period is the one from before the first part ends it.
+    const start = s.pieces.map((p) => p.from).sort()[0], on = { space, key: w.key, base: s.base }, read = periodOf(s, now);
+    const ops: Op<HostKinds>[] = moved ? [...(start ? [{ op: "retire" as const, ...on, from: start }] : []), { op: "update", ...on, ...read, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, set }] : [{ op: "update", ...on, ...read, correct: true, set }];
+    let done: boolean;
+    try { done = await send(w, ops, s.last); } catch (e) {
+      if (!wasLate(e)) throw e;
+      leave(w, what.join(", "));
+      continue;
+    }
+    if (done) {
       stands(w, s.last + 1, s.successor);
       if (wanted.has(s)) out.again.push(w.me); else out.updated++;
     }
