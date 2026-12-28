@@ -1077,6 +1077,35 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual(await kb.verifyIntegrity(), []);
   });
 
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " keeps the end that a person sets between the moment a carry reads a row and the moment it writes it", async (t) => {
+    const key = A.pattern("P-1"), row = identityText(id("project-a", "brain_patterns", "P-1"));
+    // A new text alone is one update. New dates are a retire and an update in one change.
+    for (const named of [false, true]) for (const [sql, from] of [["UPDATE brain_patterns SET context='Slow network'", "2100-01-01T00:00:00.000Z"], ["UPDATE brain_patterns SET context='Slow network'", undefined], ["UPDATE brain_patterns SET invalid_at='2150-01-01 00:00:00'", "2100-01-01T00:00:00.000Z"], ["UPDATE brain_patterns SET invalid_at='2150-01-01 00:00:00'", undefined]] as const) {
+      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = [named ? "named" : "full", sql, from ?? "now"].join(", ");
+      await carry(kb, loader, s.read());
+      const since = s.at(), stands = async () => (await kept(kb))[key];
+      let left: Awaited<ReturnType<typeof stands>>;
+      kb.submit = (async (who, sub) => {
+        if (sub.reason === "carry what the source says now" && !left) {
+          await submit(person, { reason: "ends then", ops: [{ op: "retire", space: A.space, key, base: 1, ...(from ? { from } : {}) }] });
+          left = await stands();
+        }
+        return submit(who, sub);
+      }) as typeof kb.submit;
+      change(s.path, sql);
+      const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
+      // The first meets the end only when it writes, the second when it reads.
+      for (const time of ["at once", "again"]) {
+        const done = await next();
+        assert.ok(left, what);
+        assert.deepEqual([done.updated, done.conflicts.map((c) => c.row)], [0, [row]], what + ", " + time);
+        assert.deepEqual(await stands(), left, what + ", " + time);
+      }
+      assert.equal(await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }), null, what);
+      assert.deepEqual(await kb.verifyIntegrity(), []);
+    }
+  });
+
   test("in a process that stays open, what a named carry reads on either side does not grow with the store", async (t) => {
     const cost = async (extra: number) => {
       const count = counting(sqlite(join(tmp(), "kb.db"))), kb = await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), s = watched("project-a", extra);
