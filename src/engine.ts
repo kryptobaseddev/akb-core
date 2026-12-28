@@ -151,6 +151,8 @@ type PublicationRow = Tables["akb_publication"];
 type EntryName = Pick<EntryRow, "id" | "space" | "key" | "kind">;
 /** A revision while it is published: from when (pf) to when (pt), and in which layer (pl). */
 type Live = RevisionRow & { pid: string; pl: Layer; pf: string; pt: string };
+/** An entry with who may read what is in force or to come, or its last version when there is nothing. */
+type Standing = { e: EntryRow; lives: Pick<Live, "pl" | "pf" | "pt" | "audience">[]; last: { audience: string }[] };
 /** What deciding on versions needs to know of each. */
 type Span = Pick<Live, "id" | "rev" | "pl" | "pf" | "pt">;
 /** A version as a reviewer reads it. */
@@ -1283,23 +1285,28 @@ export class Akb<K extends object = CoreKinds> {
   async #sees(c: Ctx, actor: Actor, cs: ChangeRow): Promise<boolean> {
     const view = new View(c.schema), can = (a: string) => c.schema.canRead(actor.audience, a), made = new Map<string, { kind: string; audience?: string }>();
     // An erased part has lost its name, but not what the change did to it. Whoever could not read all that was erased, or where nobody can tell, does not hear of it.
-    const erased = async (space: string) => {
+    const gone = new Map<string, boolean>(), erased = async (space: string) => {
+      const known = gone.get(space);
+      if (known !== undefined) return known;
       const was = await c.db.all("SELECT r.audience FROM akb_revision r JOIN akb_entry e ON e.id=r.entry_id WHERE e.space=? AND r.erased_at IS NOT NULL AND e.id IN (SELECT entry_id FROM akb_publication WHERE published_seq=? OR retired_seq=? UNION SELECT v.entry_id FROM akb_revision v JOIN akb_verification x ON x.revision_id=v.id WHERE x.seq=?)", [space, cs.published_seq, cs.published_seq, cs.published_seq]);
-      return was.length > 0 && was.every((r) => can(r.audience));
+      const open = was.length > 0 && was.every((r) => can(r.audience));
+      gone.set(space, open);
+      return open;
     };
-    for (const o of parsed(cs.ops)) {
+    // What was erased names no kind and no replacements any more. What was published may have been hidden since.
+    const all = parsed(cs.ops), about = (o: ContentOp) => [...((o.op === "create" || o.op === "supersede") && o.kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])];
+    const standing = await this.#standing(c, all.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(o)));
+    for (const o of all) {
       // The rules themselves are for those who decide on them.
       if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
       const first = o.op === "create" || o.op === "supersede" ? o : undefined, set = o.op === "update" ? o.set : undefined;
       if (!this.#may(actor, c.schema, o.space ?? MAIN)) return false;
       let kind = first?.kind, audience = first?.audience ?? DEFAULT_AUDIENCE;
-      // What was erased names no kind and no replacements any more. What was published may have been hidden since.
-      for (const r of [...(kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])]) {
-        const e = await this.#entry(c, r.space ?? MAIN, r.key);
+      for (const r of about(o)) {
+        const found = standing.get(nameOf(r.space ?? MAIN, r.key));
         // Perhaps an entry made earlier in this same change set.
-        if (!e) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audience = set?.audience ?? m.audience ?? DEFAULT_AUDIENCE; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(r.space ?? MAIN))) return false; continue; }
-        const lives = (await this.#lives(c, e.id)).filter((p) => p.pt > c.now); let held: { audience: string }[] = lives;
-        if (!held.length) held = await c.db.all("SELECT audience FROM akb_revision WHERE entry_id=? ORDER BY rev DESC LIMIT 1", [e.id]);
+        if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audience = set?.audience ?? m.audience ?? DEFAULT_AUDIENCE; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(r.space ?? MAIN))) return false; continue; }
+        const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
         // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
         if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
         if (held.some((p) => !can(p.audience))) return false;
@@ -1313,6 +1320,22 @@ export class Akb<K extends object = CoreKinds> {
       if (kind && data && cs.author_id !== actor.id && (await this.#unknown(c, actor, o.space ?? MAIN, [...refsIn(data), ...view.related(c.schema.kind(kind), data)])).size) return false;
     }
     return true;
+  }
+  /**
+   * The entries under these names, each with who may read what is in force or to come, or else its last version.
+   * Asked for together, in parts, and good only inside the transaction that asked.
+   */
+  async #standing(c: Ctx, names: { space?: string; key: string }[]) {
+    const out = new Map<string, Standing>(), byId = new Map<string, Standing>();
+    const spaces = new Map<string, Set<string>>();
+    for (const { space = MAIN, key } of names) spaces.set(space, (spaces.get(space) ?? new Set()).add(key));
+    for (const [space, keys] of spaces) for (const part of chunks([...keys]))
+      for (const e of await c.db.all(`SELECT * FROM akb_entry WHERE space=? AND key IN (${marks(part.length)})`, [space, ...part])) { const one: Standing = { e, lives: [], last: [] }; out.set(nameOf(space, e.key), one); byId.set(e.id, one); }
+    for (const part of chunks([...byId.keys()]))
+      for (const p of await c.db.all(`SELECT p.entry_id, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id IN (${marks(part.length)}) AND p.retired_seq IS NULL AND p.valid_to>? ORDER BY p.valid_from`, [...part, c.now])) byId.get(p.entry_id)?.lives.push(p);
+    for (const part of chunks([...byId].flatMap(([id, x]) => x.lives.length ? [] : [id])))
+      for (const r of await c.db.all(`SELECT entry_id, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) ORDER BY rev`, part)) { const one = byId.get(r.entry_id); if (one) one.last = [r]; }
+    return out;
   }
   /** Those of these names that lead to something this caller may not know of, or did before it was replaced. */
   async #unknown(c: Ctx, actor: Pick<Actor, "audience" | "spaces">, space: string, keys: string[]): Promise<Set<string>> {

@@ -37,7 +37,7 @@ for (const [name, open] of Object.entries(DRIVERS)) {
     const spy = (s: Sql): Sql => ({ all: (sql, params) => { asked.push({ sql, params }); return s.all(sql, params); }, script: (sql) => s.script(sql) });
     const driver: Driver = { ...inner, write: (fn) => inner.write((s) => fn(spy(s))), read: (fn) => inner.read((s) => fn(spy(s))) };
     const kb = await Akb.open(driver);
-    const send = async (sub: Submission, by = boss) => { asked.length = 0; const got = await kb.submit(by, sub); return { got, looks: asked.filter((q) => q.sql.includes("akb_revision r") && q.sql.includes("r.changeset_id=?")) }; };
+    const send = async (sub: Submission, by = boss) => { asked.length = 0; const got = await kb.submit(by, sub); return { got, all: asked.length, looks: asked.filter((q) => q.sql.includes("akb_revision r") && q.sql.includes("r.changeset_id=?")) }; };
     const letters = (i: number) => String(i).replace(/\d/g, (d) => "abcdefghij"[Number(d)]!);
     const fact = (key: string, value: number, more = {}) => ({ op: "create" as const, kind: "fact" as const, key, title: "Item " + key, data: { value }, ...more });
     try {
@@ -58,8 +58,9 @@ for (const [name, open] of Object.entries(DRIVERS)) {
       assert.deepEqual(first[4]!.citations, ["shop.fee@2", "shop.fee@3"]);
       const same = async () => { for (const [i, s] of sent.entries()) { const { got } = await send(s); assert.equal(got.repeated, true); assert.deepEqual([got.id, got.seq, got.citations], [first[i]!.id, first[i]!.seq, first[i]!.citations]); } };
       await same();
-      // The versions of two hundred entries are one question, and a change that wrote nothing asks none. Who may see it is asked apart.
+      // Two hundred entries are asked about in parts and not one by one, and so is who may see them. A change that wrote nothing asks for no versions.
       const wide = await send(many), narrow = await send(two), single = await send(one);
+      assert.ok(wide.all <= narrow.all + 2, `${wide.all} questions for 200 entries, ${narrow.all} for two`);
       assert.deepEqual([wide, narrow, single, await send(checks)].map((x) => x.looks.length), [1, 1, 1, 0]);
       // The versions of one entry are reached by an index, not by reading them all.
       const { sql, params } = single.looks[0]!;
