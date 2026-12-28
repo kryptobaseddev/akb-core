@@ -19,6 +19,17 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   assert.ok(index);
   assert.doesNotMatch(index.content, /private\.rate/);
   assert.ok(!Buffer.from(JSON.parse(index.content).data, "base64").includes("voucher"));
+  const check = async (query: string, opts: Parameters<typeof kb.search>[2], status: string) => {
+    const calls: string[][] = [];
+    const hits = await kb.search(desk, query, opts, (...args) => { calls.push(args); });
+    assert.deepEqual(calls, [[status]]);
+    assert.deepEqual(hits, await kb.search(desk, query, { ...opts, index: null }));
+    return hits;
+  };
+  await check("overnight", { index }, "used");
+  for (const query of ["voucher", "nothing"]) assert.deepEqual(await check(query, { index }, "used"), []);
+  await check("east", {}, "bypassed");
+  assert.deepEqual(await kb.search(desk, "east", { index }, async () => { throw new Error("offline"); }), await kb.search(desk, "east"));
   const load = t.mock.method(Kernel.prototype, "loadSearch");
   for (const query of ["overnight", "overnigt", "east", "voucher", "nothing"]) {
     assert.deepEqual(await kb.as(desk).search(query, { index, limit: 1 }), await kb.search(desk, query, { limit: 1 }));
@@ -26,15 +37,15 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " checks a saved
   assert.equal(load.mock.callCount(), 5);
   assert.ok(load.mock.calls.every(call => call.result === true));
   for (const damaged of [{ ...index, content: index.content.slice(1) }, { ...index, digest: "" }, await kb.searchIndex(owner)]) {
-    assert.deepEqual(await kb.search(desk, "overnight", { index: damaged }), await kb.search(desk, "overnight"));
+    await check("overnight", { index: damaged }, "rejected");
   }
   assert.deepEqual(await kb.search(owner, "voucher", { index }), await kb.search(owner, "voucher"));
-  assert.deepEqual(await kb.search(desk, "east", { index, kind: "rule" }), []);
+  assert.deepEqual(await check("east", { index, kind: "rule" }, "bypassed"), []);
   ms -= 1000;
   assert.deepEqual(await kb.search(desk, "east", { index }), await kb.search(desk, "east"));
   ms += 2000;
   await kb.submit(owner, { reason: "edit", ops: [{ op: "update", key: "east.rate", base: 1, set: { title: "Morning delivery" } }] });
-  assert.equal((await kb.search(desk, "morning", { index }))[0]?.citation, "east.rate@2");
+  assert.equal((await check("morning", { index }, "rejected"))[0]?.citation, "east.rate@2");
   assert.equal(load.mock.callCount(), 5);
   await kb.submit(owner, { reason: "schedule", ops: [{ op: "create", kind: "fact", key: "future.rate", title: "Holiday", valid: { from: "2027-01-01", to: "2027-02-01" }, data: { value: 10 } }] });
   ms += 86400000;
@@ -136,7 +147,9 @@ for (const [name, make] of Object.entries(DRIVERS)) test(name + " puts a project
   assert.equal(context.omitted_count, shared.length + 1);
   assert.equal(context.left_out[0], hits[0]?.citation);
   assert.doesNotMatch(JSON.stringify(context), /depot/);
-  await assert.rejects(kb.search(caller, query, { index, spaces: [other] }), { code: "DENIED" });
+  const reports: string[] = [];
+  await assert.rejects(kb.search(caller, query, { index, spaces: [other] }, status => reports.push(status)), { code: "DENIED" });
+  assert.deepEqual(reports, []);
   await kb.submit(staff, { reason: "fix", ops: [
     { op: "update", key: "shop.fee", space: local, base: 1, correct: true, set: { title: "Parcel correction" } },
   ] });

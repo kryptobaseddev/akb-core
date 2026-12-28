@@ -577,7 +577,7 @@ export class Akb<K extends object = CoreKinds> {
   async #indexed(actor: Actor, query: string, index: SearchIndex, limit: number, spaceFirst: boolean) {
     return this.#read(async c => {
       const spaces = this.#indexSpaces(c, actor);
-      if (!spaces) return null;
+      if (!spaces) return undefined;
       const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
       const hits = lookup(index, actor, c.schema.digest, head?.hash ?? "", c.now, query, limit, spaceFirst);
       if (!hits?.length) return hits ? [] : null;
@@ -594,15 +594,23 @@ export class Akb<K extends object = CoreKinds> {
   /**
    * Keyword, typo and (if an embedder is set) meaning search, over versions in force only. `also` holds other ways the
    * entry might be worded. Whoever asks is usually a language model, and its rewordings find what one phrasing misses.
+   * Only a trusted host may observe the saved index outcome. Keep it separate from options forwarded by readers.
    */
-  async search(actor: Actor, query: string, opts: { index?: SearchIndex | null; /** Group by the caller’s space order, main last, before limiting results. */ spaceFirst?: boolean; spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {}): Promise<SearchHit[]> {
+  async search(actor: Actor, query: string, opts: { index?: SearchIndex | null; /** Group by the caller’s space order, main last, before limiting results. */ spaceFirst?: boolean; spaces?: string[]; kind?: string; at?: string; limit?: number; /** Up to eight other wordings: a likely title, technical terms, the cause or the fix. */ also?: string[]; /** What the caller is doing. Entries whose trigger fits it are found even without a query. */ situation?: Situation } = {},
+    onIndex?: (status: "used" | "bypassed" | "rejected") => void): Promise<SearchHit[]> {
     const situation = checked(SituationShape.optional(), opts.situation, "situation"), also = checked(Wordings, opts.also, "also"), vectors = await this.#meanings([query || situation?.task || "", ...also ?? []]);
-    if (opts.index && !this.#opts.embedder && !opts.spaces && !opts.at && !opts.kind && !also?.length && !situation && count(opts.limit, PAGE.search) <= PART.ids) {
-      const hits = await this.#indexed(actor, query, opts.index, count(opts.limit, PAGE.search), !!opts.spaceFirst);
-      if (hits) return hits;
+    const indexed = opts.index && !this.#opts.embedder && !opts.spaces && !opts.at && !opts.kind && !also?.length && !situation && count(opts.limit, PAGE.search) <= PART.ids
+      ? await this.#indexed(actor, query, opts.index, count(opts.limit, PAGE.search), !!opts.spaceFirst) : undefined;
+    let hits = indexed;
+    if (!hits) {
+      const { v, at, now } = await this.#moment(opts.at);
+      hits = v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation, spaceFirst: opts.spaceFirst });
     }
-    const { v, at, now } = await this.#moment(opts.at);
-    return v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation, spaceFirst: opts.spaceFirst });
+    if (onIndex) {
+      try { await onIndex(indexed ? "used" : indexed === null ? "rejected" : "bypassed"); }
+      catch { /* A failed diagnostic cannot discard results. */ }
+    }
+    return hits;
   }
   /** Vectors for a question and its other wordings. A model that fails costs the meaning, never the answer. */
   async #meanings(texts: string[]): Promise<Float32Array[] | undefined> {
