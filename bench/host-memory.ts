@@ -78,12 +78,21 @@ try {
 /** What one process reports. */
 type Told = { ms: number; peak_mb: number; /** Of the AKB. */ akb_rows?: number; /** Of the source. */ source_rows?: number; [more: string]: number | string | undefined };
 const ROW = { scope: "demo", table: "demo_notes", id: ["tn1"] }, NOTE = keyOf(ROW, "memory_observation"), QUERY = "refund parcel warranty";
-const OPEN = "carry one changed row, by name, in an open process", NEW = "carry one changed row, by name, in a new process", CRASH = "crash while one changed row is carried";
+const OPEN = "carry one changed row, by name, in an open process", NEW = "carry one changed row, by name, in a new process", AGE = "carry one row again and again, until its versions are ", CRASH = "crash while one changed row is carried";
+/** The host changes that row once more, and counts it. */
+function touch(path: string) {
+  const db = new DatabaseSync(path);
+  try { db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'; PRAGMA user_version=" + (Number(mark(db)) + 1)); } finally { db.close(); }
+}
 /** One step, as a host that starts anew for every command pays for it: from the start of the process to the answer. */
 async function step(what: string, to: string, from: string): Promise<Told> {
   const count = counting(sqlite(to)), kb = what === "start only" ? undefined : await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), more: { [name: string]: number | string } = {};
   const need = (ok: unknown) => { if (!ok) throw new Error(what + ": no answer"); }, read = () => readStore(from, "demo", PLAN, /^demo_/, mark), all = { spaces: [SPACE] };
-  const byName = (kb: Akb<HostKinds>) => carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] });
+  const byName = (kb: Akb<HostKinds>) => {
+    const db = new DatabaseSync(from, { readOnly: true }), at = mark(db);
+    db.close();
+    return carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: String(Number(at) - 1), at, rows: [ROW] });
+  };
   if (kb && what === "first carry, whole") {
     const snap = read(), done = await carry(kb, loader, snap);
     Object.assign(more, { source_rows: snap.rows.length, made: done.made, held: done.held.length });
@@ -91,14 +100,18 @@ async function step(what: string, to: string, from: string): Promise<Told> {
     const snap = read(), done = await carry(kb, loader, snap);
     need(done.updated === 1);
     more.source_rows = snap.rows.length;
-  } else if (kb && (what === OPEN || what === NEW)) {
+  } else if (kb && what.startsWith(AGE)) {
+    for (let n = Number(what.slice(AGE.length)); n > 1; n--) { touch(from); const done = await byName(kb); need(!done.whole && done.updated === 1); }
+    more.versions = (await kb.history(loader, NOTE, { space: SPACE })).length;
+  } else if (kb && (what.startsWith(OPEN) || what.startsWith(NEW))) {
+    const open = what.startsWith(OPEN);
     // A process that stays open has loaded the AKB long before, so there only the carry itself counts.
-    if (what === OPEN) await kb.warm();
+    if (open) await kb.warm();
     const rows = count.rows(), start = performance.now(), done = await byName(kb);
     if (done.whole) throw new Error("the whole scope was carried: " + done.whole);
     need(done.updated === 1 && !done.read.unindexed.length);
     more.source_rows = done.read.rows;
-    if (what === OPEN) Object.assign(more, { ms: Math.round(performance.now() - start), akb_rows: count.rows() - rows });
+    if (open) Object.assign(more, { ms: Math.round(performance.now() - start), akb_rows: count.rows() - rows });
   } else if (kb && what === CRASH) {
     // It ends after the row was written and before the ledger was.
     const submit = kb.submit.bind(kb);
@@ -159,18 +172,30 @@ else {
     try {
       fill(from, N, TIES).close();
       copyFileSync(from, moved);
-      const db = new DatabaseSync(moved);
-      db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'; PRAGMA user_version=1");
-      db.close();
+      touch(moved);
       console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer. In an open process, ms and rows are of the carry alone");
       const first = run("first carry, whole", to);
       if (first) {
         first.akb_mb = +size(to).toFixed(1);
-        for (const steps of [["carry one changed row, whole"], [OPEN], [NEW], [CRASH, "go on after a crash, whole"]]) {
+        const onCopy = (kb: string, source: string, ...steps: string[]) => {
           const copy = to + ".moved";
-          copyFileSync(to, copy);
-          for (const what of steps) if (!run(what, copy, moved)) break;
+          copyFileSync(kb, copy);
+          for (const what of steps) if (!run(what, copy, source)) break;
           rmSync(copy);
+        };
+        onCopy(to, moved, "carry one changed row, whole");
+        onCopy(to, moved, CRASH, "go on after a crash, whole");
+        // The carry asks for every version of each row it touches.
+        for (const n of [1, 10, 100]) {
+          const aged = to + ".aged", source = from + ".aged";
+          copyFileSync(to, aged);
+          copyFileSync(from, source);
+          if (n === 1 || run(AGE + n, aged, source)) {
+            touch(source);
+            for (const way of [OPEN, NEW]) onCopy(aged, source, way + ", versions before: " + n);
+          }
+          rmSync(aged);
+          rmSync(source);
         }
         run("make a search index", to);
         for (const what of ["start only", "open and get", "open and list what names a node", "open and take one graph step", "open and search", "open and search with a saved index"]) run(what, to, from, 3);

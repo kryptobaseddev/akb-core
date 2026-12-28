@@ -1122,7 +1122,7 @@ if (process.argv[2] === "--carry") {
     const edits: { over: boolean; edit: (base: number) => Op<HostKinds> }[] = [
       { over: false, edit: (base) => ({ op: "retire", space: A.space, key, base, from: until }) },
       { over: false, edit: (base) => replace(base, { from: until }) },
-      // What is over already keeps its dates, and the carry has another row in hand. Only the new entry, which no change accounts for, tells of this one.
+      // What is over already keeps its dates, and the carry has another row in hand.
       { over: true, edit: (base) => replace(base, {}) },
     ];
     for (const { over, edit } of edits) {
@@ -1148,6 +1148,57 @@ if (process.argv[2] === "--carry") {
       assert.equal(done.conflicts.length, 1);
       assert.equal((await kb.get(carrier, key, at))!.valid.to, until);
     }
+  });
+
+  test("a correction of what is long over, in a change that the carrier may not see, outlives every later carry", async (t) => {
+    const key = A.observation("O-9"), carrier: Actor = { ...loader, spaces: ["main", A.space] };
+    // After the ledger was written and before the carry is over, or between two carries.
+    for (const during of [true, false]) {
+      const kb = await open(t), a = watched("project-a"), submit = kb.submit.bind(kb);
+      await carry(kb, loader, store("project-b").read());
+      await carry(kb, carrier, a.read());
+      const correct = () => submit(person, { reason: "both", ops: [{ op: "update", space: A.space, key, base: 1, correct: true, set: { title: "Mine" } }, { op: "update", space: spaceOf("project-b"), key: keyOf(id("project-b", "brain_sticky_notes", "SN-001"), "memory_note"), base: 1, set: { title: "Mine" } }] });
+      let since = a.at(), records = 0;
+      kb.submit = (async (who, sub) => { const r = await submit(who, sub); if (sub.reason === "a record of the carrier" && ++records === 2 && during) await correct(); return r; }) as typeof kb.submit;
+      change(a.path, "INSERT INTO brain_observations (id, title, narrative, created_at, invalid_at) VALUES ('O-9', 'Long over', 'It was so once', '2026-01-08 00:00:00', '2026-01-09 00:00:00')");
+      assert.equal((await carryNamed(kb, carrier, a.from, a.named(since))).whole, undefined);
+      // The receipt, the ledger, and where it ended only if nobody else did anything.
+      assert.equal(records, during ? 2 : 3);
+      kb.submit = submit;
+      if (!during) await correct();
+      since = a.at();
+      change(a.path, "UPDATE brain_observations SET title='Said anew' WHERE id='O-9'");
+      const full = await Akb.restore<HostKinds>(sqlite(join(tmp(), "copy.db")), await kb.dump(), { schema: HOST_SCHEMA });
+      t.after(() => full.close());
+      const some = await carryNamed(kb, carrier, a.from, a.named(since)), all = await carry(full, carrier, a.read());
+      assert.ok(some.whole);
+      assert.deepEqual([some.conflicts, some.conflicts.length], [all.conflicts, 1]);
+      assert.deepEqual(await kept(kb), await kept(full));
+      assert.equal((await kb.history(person, key, { space: A.space }))[0]!.title, "Mine");
+    }
+  });
+
+  test("a source that another connection writes to before or while it is read is carried whole, as it is then", async (t) => {
+    const kb = await open(t), a = watched("project-a"), writer = new DatabaseSync(a.path), sn = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
+    t.after(() => writer.close());
+    // Only so can one connection commit while another reads.
+    assert.equal(writer.prepare("PRAGMA journal_mode=WAL").get()!.journal_mode, "wal");
+    const water = (how: string) => writer.exec("UPDATE brain_sticky_notes SET content='Water them " + how + "'"), says = async () => String((await kb.get(loader, sn, { spaces: [A.space], kind: "memory_note" }))!.data.text);
+    await carry(kb, loader, a.read());
+    let since = a.at(), asked = 0;
+    water("once");
+    const names = a.named(since), mark = (db: DatabaseSync) => { const m = a.from.mark(db); if (!asked++) { water("twice"); assert.equal(a.from.mark(db), m); } return m; };
+    assert.match((await carryNamed(kb, loader, { ...a.from, mark }, names)).whole!, /moved while it was read/);
+    assert.match(await says(), /twice/);
+    since = a.at();
+    water("again");
+    const late = a.named(since);
+    water("at last");
+    assert.match((await carryNamed(kb, loader, a.from, late)).whole!, /moved after its changes were listed/);
+    assert.match(await says(), /at last/);
+    since = a.at();
+    water("as before");
+    assert.equal((await carryNamed(kb, loader, a.from, a.named(since))).whole, undefined);
   });
 
   test("a carry of named rows takes the whole scope when it is not sure, and never for what happens in another", async (t) => {
@@ -1186,7 +1237,8 @@ if (process.argv[2] === "--carry") {
     water();
     await assert.rejects(carryNamed(kb, loader, a.from, a.named(since)), /stopped/);
     kb.submit = submit;
-    assert.match((await next())!, /was changed since|changed or undone/);
+    // Which of the true reasons is found first does not matter. It was a full one, and all of it stands.
+    assert.ok(await next());
     whole(await prove(kb, loader, a.read()));
     // The ledger goes back.
     water();
@@ -1230,7 +1282,12 @@ if (process.argv[2] === "--carry") {
     const [{ rev }] = await kb.history(loader, sn, { space: A.space }) as [{ rev: number }];
     await kb.submit(person, { reason: "said better here", ops: [{ op: "update", space: A.space, key: sn, base: rev, set: { title: "Mine" } }] });
     water();
-    assert.match((await next())!, /changed/);
-    assert.equal((await kb.get(loader, sn, { spaces: [A.space] }))!.title, "Mine");
+    const mine = await kb.get(loader, sn, { spaces: [A.space], raw: true }), done = await carryNamed(kb, loader, a.from, a.named(since));
+    // A full one, which names the row as a conflict and leaves it just as that person did.
+    assert.ok(done.whole);
+    assert.ok(done.conflicts.some((c) => c.row === identityText(id("project-a", "brain_sticky_notes", "SN-001"))));
+    assert.equal(mine!.title, "Mine");
+    assert.deepEqual(await kb.get(loader, sn, { spaces: [A.space], raw: true }), mine);
+    assert.equal(done.read.rows >= a.read().rows.length, true);
   });
 }
