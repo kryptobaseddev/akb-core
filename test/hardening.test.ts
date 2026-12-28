@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import Database from "better-sqlite3";
-import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
+import { Akb, AkbError, Schema, akbTools, betterSqlite3, exportBundle, importBundle, openAkb, sqlite, type Actor, type Op, type SchemaFile } from "../src/index.ts";
 import type { Driver } from "../src/driver.ts";
 import { canonical, sha256 } from "../src/util.ts";
 import { akbPublic } from "../src/public.ts";
@@ -314,17 +314,36 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
       assert.deepEqual(await said(agent(change(key, 1, v(12), from))), is(2, 1), key);
       for (const base of [3, 9]) assert.deepEqual(await said(agent({ op: "verify", key, base })), is(2, base), key);
     }
-    assert.deepEqual(await said(agent(change("fuel.cost", 2, v(12), from))), ["STALE_BASE", "K no longer applies for the time this change was based on; read it again and redo the change", { current: 2 }]);
+    assert.deepEqual(await said(agent(change("fuel.cost", 2, v(12), from))), ["STALE_BASE", "K no longer applies for the time this change was based on; read it again and redo the change, or limit the change to the time of one version, with from and to", { current: 2 }]);
     for (const p of [kb.as(bot).write({ key: "fuel.cost@2", value: 12, from: "2097-01-01", replaces: ["fuel.cost@1"] }, { source: "document:memo", why: "memo" }), kb.as(bot).learn({ key: "fuel.cost", value: 12, valid: from.valid, source: "memo" })]) {
-      const e = await refusal(p); assert.ok(["STALE_BASE", "CONFLICT"].includes(e.code), e.code); assert.match(e.message, /fuel\.cost/); assert.doesNotMatch(JSON.stringify([e.message, e.detail]), /cost@3|revision 3|"current":3/);
+      const e = await refusal(p); assert.equal(e.code, "STALE_BASE", e.message); assert.match(e.message, /^fuel\.cost .*limit the change to the time of one version, with from and to$/); assert.doesNotMatch(JSON.stringify([e.message, e.detail]), /cost@3|revision 3|"current":3/);
     }
     // A reviewer hears what the author may hear too, and the author the same afterwards.
     const r = await kb.review(omar, waits.id, "approve"), why = "toll.cost is at revision 2, not 1; read it again and redo the change"; assert.deepEqual([r.status, r.why], ["stale", why]);
     assert.deepEqual((await kb.worklist(bot)).stale_changes.map((s) => s.why), [`STALE_BASE: ${why}`]);
     // Nothing was replaced. Whoever may read the newest is told its number, and can go on from there.
     assert.deepEqual((await kb.history(olivia, "fuel.cost")).map((x) => x.data.value), [14, 13, 11]);
-    assert.deepEqual(await said(put(change("fuel.cost", 1, v(12), from))), is(3, 1)); await put(change("fuel.cost", 3, v(12), from));
+    assert.deepEqual(await said(put(change("fuel.cost", 1, v(12), from))), is(3, 1)); await put(change("toll.cost", 3, v(12), from));
+    // Doing what the refusal says gets everyone else on, with the time of each version in turn. The other version stays.
+    assert.equal((await kb.as(bot).learn({ key: "fuel.cost", value: 16, valid: { from: "2097-01-01", to: "2098-01-01" }, source: "memo" })).status, "published");
+    await kb.as(bot).write({ key: "fuel.cost@2", value: 15, from: "2098-01-01" }, { source: "document:memo", why: "memo" });
+    assert.deepEqual([await value(kb, bot, "fuel.cost", { at: "2097-06-01" }), await value(kb, bot, "fuel.cost", { at: "2098-06-01" }), await value(kb, olivia, "fuel.cost", { at: "2099-06-15" })], [16, 15, 14]);
+    // Where they may not read what is in force, the entry is missing to them, whatever number they name.
+    await put(fact("dock.cost", 11, { audience: "public" })); await put(change("dock.cost", 1, v(14, { audience: "restricted" }), { override: true, valid: { to: later } })); assert.equal(await kb.get(bot, "dock.cost"), null);
+    for (const base of [2, 9]) { const [there, none] = [await refusal(agent({ op: "verify", key: "dock.cost", base })), await refusal(agent({ op: "verify", key: "none.cost", base }))]; assert.deepEqual([there.code, there.message.replace("dock", "none"), there.detail], ["NOT_FOUND", none.message, none.detail]); }
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
+  test("a knowledge set that waits is filed once, whatever its change builds on", async () => {
+    const store = await make(), db: Driver = Object.create(store, { close: { value: async () => {} } }), told: string[] = [], partner = (id: string): Actor => ({ ...person(id, "owner"), audience: "partner" }), partners = [partner("pam"), partner("paul"), partner("pia")];
+    const start = (version: string, statement: string) => openAkb<any>({ db, schema: project({ approval: "team", audiences: { partner: { includes: ["internal"] } } }), onSet: (_, __, status) => told.push(status), sets: [{ akb: "1.0", package: { name: "yard", version }, entries: [{ key: "yard.badge", kind: "policy", title: "Visitor badges", audience: "public", data: { statement } }] }] });
+    const kb = await start("1.0.0", "Everyone wears one."), agreed = async (id: string, by: Actor[]) => { for (const who of by) { const { status } = await kb.review(who, id, "approve"); if (status !== "pending") return status; } return "pending"; };
+    assert.equal(await agreed((await kb.pending(olivia))[0]!.id, [olivia, omar, ona]), "published"); await start("1.0.0", "Everyone wears one.");
+    const plan = await as(kb, partner("pat"))(change("yard.badge", 1, { audience: "partner", data: { statement: "Partners wear two." } }, { override: true, valid: { from: later, to: end } })); assert.equal(await agreed(plan.id, partners), "published");
+    for (let i = 0; i < 3; i++) await start("1.1.0", "Everyone wears a red one.");
+    assert.deepEqual(told, ["pending", "unchanged", "pending"]); assert.deepEqual(await kb.pending(olivia), []);
+    const waits = await kb.pending(partners[0]!); assert.equal(waits.length, 1); assert.equal(await agreed(waits[0]!.id, partners), "published");
+    await start("1.1.0", "Everyone wears a red one."); assert.equal(told.at(-1), "unchanged"); await store.close();
   });
 
   test("a store restored with changes waiting still knows what was read and when they were sent", async () => {

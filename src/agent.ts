@@ -589,7 +589,7 @@ export class AkbAgent<K extends object> {
     const set = { ...about, tags: about.tags && [...new Set(about.tags)].sort() }, mineToo = ABOUT.filter((f) => set[f] !== undefined && !same(set[f], now[f]));
     const differs = [...new Set([...Object.keys(want).filter((f) => !same(want[f], now.data[f])).map(part), ...mineToo])], yours = [delta(now.data, { ...now.data, ...want }, kind), ...mineToo.map((f) => `${f}: ${now[f]} → ${set[f]}`)].filter(Boolean).join("; ");
     // Changing what it says without having read it is how one agent undoes the work of another.
-    const others = valid ? own.filter((e) => e.rev !== now.rev && (!e.valid.to || start < e.valid.to) && (!c.to || (e.valid.from ?? "") < toTime(c.to))) : [];
+    const others = valid ? besides(own, now.rev, start, c.to) : [];
     // One that says all the same loses nothing.
     const whole = (e: Pick<Version, "title" | "audience" | "tags" | "pinned" | "data">) => canonical([e.title, e.audience, e.tags, e.pinned, e.data]);
     const says = whole({ title: set.title ?? now.title, audience: readers, tags: set.tags ?? now.tags, pinned: set.pinned ?? now.pinned, data: Object.fromEntries(Object.entries({ ...now.data, ...want }).filter(([, v]) => v !== null)) });
@@ -805,8 +805,12 @@ export class AkbAgent<K extends object> {
     const same = was && !l.valid && !Object.entries(data).some(([f, v]) => differs(f, v)) && (l.title ?? was.title) === was.title && (l.audience ?? was.audience) === was.audience
       && (!l.tags || canonical([...new Set(l.tags)].sort()) === canonical(was.tags)) && (l.pinned ?? was.pinned) === was.pinned;
     // Without dates, this edits the version in force, a temporary one included. With dates, it states the standing rule from then on.
-    // That may replace scheduled versions, so it names the newest.
-    const base = was && !(l.valid && newest) ? was.rev : must(newest, "a version").rev;
+    // That may replace scheduled versions, so it names the newest, unless the dates are within the time of one version.
+    const alone = async ({ from, to }: { from?: string; to?: string }) => {
+      const { now, live } = await this.kb._versions(this.actor, space, key), start = startOf(now, { from }), own = live.filter((e) => !e.override), meant = own.find((e) => covers(e, start));
+      return meant && (!from || toTime(from) >= now) && !besides(own, meant.rev, start, to).length ? meant.rev : undefined;
+    };
+    const base = was && !(l.valid && newest) ? was.rev : (l.valid && await alone(l.valid)) ?? must(newest, "a version").rev;
     if (same) return { sub: sub({ op: "verify", key, base }, `Confirmed ${nameOf(space, key)}`), held, wrong, key, previous: { citation: held.citation, title: held.title, data: held.data }, unchanged: true };
     // `display` is the old value in words, so it goes when the value does.
     if (held.data.display !== undefined && !("display" in data) && ["value", "unit"].some((f) => f in data && differs(f, data[f]))) data.display = null;
@@ -891,6 +895,8 @@ const flat = (s: string) => s.replace(/\s+/g, " ").trim();
 const textOf = (e: Entry, kind: CompiledKind) => flat(say(e, kind).replace(/^\[[^\]]*\] /, ""));
 /** The times at which another version may be in force. */
 const timesOf = (live: Entry[]) => live.flatMap((e) => [e.valid.from, e.valid.to]).filter((t) => t !== null);
+/** The versions other than this one that apply at some time between these two. */
+const besides = (own: Entry[], rev: number, start: string, to?: string) => own.filter((e) => e.rev !== rev && (!e.valid.to || start < e.valid.to) && (!to || (e.valid.from ?? "") < toTime(to)));
 /** Is this version the one for that time? */
 const covers = (e: Entry, at: string) => (e.valid.from ?? "") <= at && (!e.valid.to || at < e.valid.to);
 /** From when, until when, and whether what stood before comes back. */

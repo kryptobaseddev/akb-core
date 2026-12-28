@@ -253,8 +253,8 @@ function overtaken(op: Touch, base: number, s: { max: number; live: Set<number> 
   const read = op.op === "verify" ? reach.cut.length > 0 : base === top || (meets.every((r) => r === base) && (meets.length > 0 || s.live.has(base)));
   return read ? undefined : op.op !== "verify" && meets.length === 1 ? meets[0] ?? top : top;
 }
-/** The refusal of a change whose base has been overtaken. `told` is the newest version that whoever hears it may read. Where they named that one already, there is no other to name. */
-const outdated = (name: string, told: number, base: number) => new AkbError("STALE_BASE", told === base ? `${name} no longer applies for the time this change was based on; read it again and redo the change` : `${name} is at revision ${told}, not ${base}; read it again and redo the change`, { current: told });
+/** The refusal of a change whose base has been overtaken. `told` is the newest version that whoever hears it may read. Where they named that one already, there is no other to name, and what gets them on is a change to the time of one version. */
+const outdated = (name: string, told: number, base: number) => new AkbError("STALE_BASE", told === base ? `${name} no longer applies for the time this change was based on; read it again and redo the change, or limit the change to the time of one version, with from and to` : `${name} is at revision ${told}, not ${base}; read it again and redo the change`, { current: told });
 /** Said with every answer of `undoRun`, so its silence about what the caller may not see misleads nobody. */
 export const UNDO_RUN_NOTE = "Undoes the changes in this run that you may see in full. Others are neither undone nor listed, so this cannot confirm that the whole run is undone. To be sure, use access to every audience and space.";
 /** Refuses text that holds a mark, for wherever a mark means nothing. */
@@ -1250,13 +1250,14 @@ export class Akb<K extends object = CoreKinds> {
       const id = `${space}/${key}`, m = made.get(id), e = await this.#entry(c, space, key);
       if (!e) { if (m) return m; throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`); }
       const live = await this.#lives(c, e.id), newest = await this.#newest(c, e.id, live), { content, cut, under, pieces } = this.#reach(c, live, op, c.schema.kind(e.kind).expiresDays, newest), near: RevisionRow[] = [...(content ? [content] : []), ...cut, ...under];
-      // A confirmation of anything but a version they may read is refused as any other wrong number is.
-      if (op.op === "verify" && !m && !cut.some((p) => c.schema.canRead(actor.audience, p.audience))) {
-        const open = live.filter((p) => p.pt > c.now && c.schema.canRead(actor.audience, p.audience)).map((p) => p.rev);
-        if (open.length) throw outdated(nameOf(space, key), Math.max(...open), op.base);
+      const can = (p: { audience: string }) => c.schema.canRead(actor.audience, p.audience), left = live.filter((p) => p.pt > c.now);
+      // A confirmation of anything but a version they may read is refused as any other wrong number is, or as a missing entry where they may not read what is in force.
+      if (op.op === "verify" && !m && left.length && !cut.some(can)) {
+        const open = left.filter(can).map((p) => p.rev), on = left.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0] ?? await newestOf(c.db, e.id);
+        throw open.length && can(on) ? outdated(nameOf(space, key), Math.max(...open), op.base) : new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
       }
       if (!near.length) near.push(await newestOf(c.db, e.id));
-      if ([...near, ...(newest ? [newest] : [])].some((r) => !c.schema.canRead(actor.audience, r.audience))) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
+      if (![...near, ...(newest ? [newest] : [])].every(can)) throw new AkbError("NOT_FOUND", `no entry ${key} in ${space}`);
       if (e.managed_by && e.managed_by !== options.package && e.managed_by !== options.from) throw new AkbError("MANAGED", `${nameOf(space, key)} is owned by package ${e.managed_by}; change it there and import again`);
       if (op.op !== "verify" && await this.#governs(c, e)) floor("policy");
       if (op.op === "update") for (const x of pieces) if (!holds(live, x)) await hides(space, key, x);
@@ -1524,6 +1525,8 @@ export class Akb<K extends object = CoreKinds> {
     return result;
   }
 
+  /** @internal Whether a change set that this caller sent for this reason still waits. Nothing of what it says is told, so this also holds for one they may no longer see. */
+  async _waits(actor: Actor, reason: string): Promise<boolean> { return this.#read(async (c) => (await c.db.all("SELECT 1 FROM akb_changeset WHERE status='pending' AND author_id=? AND reason=?", [actor.id, reason])).length > 0); }
   /** Change sets waiting for people. Only those whose every part the caller may see; agents see only their own. */
   async pending(actor: Actor) {
     return this.#read(async (c) => {

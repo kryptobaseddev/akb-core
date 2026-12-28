@@ -78,7 +78,7 @@ export async function openAkb<K extends object = CoreKinds>(config: AkbConfig = 
       for (const s of sets) {
         const b = typeof s === "string" ? readBundle(findSet(s), kb.schema) : s, reason = `Import ${b.package.name}@${b.package.version}`;
         // With approvals switched on, a set waits like any other change. Do not file it again on every start.
-        if ((await kb.pending(actor)).some((p) => p.author === actor.id && p.reason === reason)) continue;
+        if (await kb._waits(actor, reason)) continue;
         const { plan, result } = await importBundle(kb, actor, b, { conflicts: "ours", reason });
         onSet?.(b.package.name, plan, result?.status ?? "unchanged");
       }
