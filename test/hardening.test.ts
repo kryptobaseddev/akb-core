@@ -179,32 +179,41 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
-  test("a change that waited for review does not undo an end set meanwhile", async () => {
-    let now = "2026-03-01T09:00:00.000Z";
-    const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia), july = "2026-07-01T00:00:00.000Z", december = "2026-12-01T00:00:00.000Z", keys = ["promo.fee", "parcel.weight", "opening.hours", "refund.limit", "gift.wrapping"];
-    await put(...keys.map((k) => fact(k, 5, { audience: "public" })));
-    now = "2026-03-01T10:00:00.000Z"; await put({ op: "retire", key: "gift.wrapping", base: 1 });
-    now = "2026-03-01T11:00:00.000Z";
-    const wait = async (key: string, more: object) => { const r = await as(kb, bot)(change(key, 1, { data: { value: 6 } }, more)); assert.equal(r.status, "pending", key); return r.id; }, until = { valid: { to: july } };
-    const dated = await wait("promo.fee", until), undated = await wait("parcel.weight", {}), within = await wait("opening.hours", until), strict = await wait("refund.limit", { ...until, read: { from: null, to: null } }), known = await wait("gift.wrapping", until);
-    now = "2026-03-01T12:00:00.000Z"; await put({ op: "retire", key: "promo.fee", base: 1 }, { op: "retire", key: "parcel.weight", base: 1 }, { op: "retire", key: "opening.hours", base: 1, from: december }, { op: "retire", key: "refund.limit", base: 1, from: december });
-    now = "2026-03-01T13:00:00.000Z";
-    const approve = (id: string) => kb.review(omar, id, "approve");
-    // Neither author nor base could tell of the end, but the log can.
-    for (const [id, key] of [[dated, "promo.fee"], [undated, "parcel.weight"]] as const) {
-      const r = await approve(id); assert.equal(r.status, "stale", key); assert.match(r.why!, new RegExp(`^${key.replace(".", "\\.")} `)); assert.equal(await kb.get(olivia, key), null);
-    }
-    // One that ends before that end puts nothing back, unless its author asked for the period to be the same.
-    assert.equal((await approve(within)).status, "published"); assert.equal(await value(kb, visitor, "opening.hours"), 6);
-    assert.equal(await value(kb, visitor, "opening.hours", { at: "2026-08-01" }), 5); assert.equal(await value(kb, visitor, "opening.hours", { at: "2027-01-01" }), undefined);
-    assert.equal((await approve(strict)).status, "stale"); assert.equal(await value(kb, visitor, "refund.limit"), 5);
-    // An end that was there when it was sent is one its author could read.
-    assert.equal((await approve(known)).status, "published"); assert.equal(await value(kb, visitor, "gift.wrapping"), 6);
-    assert.deepEqual((await kb.worklist(bot)).stale_changes.map((s) => s.id).sort(), [dated, undated, strict].sort());
+  const spring = "2026-03-01T09:00:00.000Z", june = "2026-06-01T00:00:00.000Z", july = "2026-07-01T00:00:00.000Z", autumn = "2026-09-01T00:00:00.000Z", december = "2026-12-01T00:00:00.000Z", always = { from: null, to: null }, forAll = { audience: "public" }, six = { data: { value: 6 } };
+
+  // None of the tests called "comes back" says what was read, so a release that does not know of that can run them too.
+  const april = "2026-04-01T00:00:00.000Z", late = "2026-07-10T00:00:00.000Z", bounded = { ...forAll, valid: { to: july } };
+  for (const [what, made, dates, ended, approved] of [
+    ["with dates, of an entry that was ended meanwhile", forAll, { valid: { to: december } }, april, june], ["without dates, of an entry that was ended meanwhile", forAll, {}, april, june],
+    ["without dates, once the end it was to have has passed as well", bounded, {}, april, late], ["without dates, of an entry that ran out by itself", bounded, {}, undefined, late],
+  ] as const) test(`nothing comes back by approving an edit ${what}`, async () => {
+    let now: string = spring; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia);
+    await put(fact("promo.fee", 5, made)); const sent = await as(kb, bot)(change("promo.fee", 1, six, dates)); assert.equal(sent.status, "pending");
+    if (ended) { now = ended; await put({ op: "retire", key: "promo.fee", base: 1 }); }
+    now = approved; assert.equal(await kb.get(visitor, "promo.fee"), null);
+    const r = await kb.review(omar, sent.id, "approve"); assert.equal(await value(kb, visitor, "promo.fee"), undefined, "the ended entry stands again");
+    assert.equal(r.status, "stale"); assert.match(r.why!, /^promo\.fee /); assert.deepEqual((await kb.worklist(bot)).stale_changes.map((x) => x.id), [sent.id]);
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
-  const spring = "2026-03-01T09:00:00.000Z", june = "2026-06-01T00:00:00.000Z", july = "2026-07-01T00:00:00.000Z", autumn = "2026-09-01T00:00:00.000Z", always = { from: null, to: null }, forAll = { audience: "public" }, six = { data: { value: 6 } };
+  test("an entry that had ended before the edit was sent comes back when that is approved", async () => {
+    let now: string = spring; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia), agent = as(kb, bot);
+    await put(fact("promo.fee", 5, forAll), fact("gift.wrapping", 5, forAll)); now = april; await put({ op: "retire", key: "promo.fee", base: 1 }, { op: "retire", key: "gift.wrapping", base: 1 });
+    now = june; const dated = await agent(change("promo.fee", 1, six, { valid: { to: december } })), undated = await agent(change("gift.wrapping", 1, six)); assert.deepEqual([dated.status, undated.status], ["pending", "pending"]);
+    now = late; for (const { id } of [dated, undated]) assert.equal((await kb.review(omar, id, "approve")).status, "published");
+    // From the approval on, and without dates also without an end.
+    assert.deepEqual((await kb.get(visitor, "promo.fee"))!.valid, { from: late, to: december }); assert.deepEqual((await kb.get(visitor, "gift.wrapping"))!.valid, { from: late, to: null });
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
+  test("a waiting edit that ends before a new end passes, unless its author gave the period that was read", async () => {
+    let now = spring; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia), agent = as(kb, bot), until = { valid: { to: july } };
+    await put(fact("opening.hours", 5, forAll), fact("refund.limit", 5, forAll)); const within = await agent(change("opening.hours", 1, six, until)), strict = await agent(change("refund.limit", 1, six, { ...until, read: always }));
+    now = april; await put({ op: "retire", key: "opening.hours", base: 1, from: december }, { op: "retire", key: "refund.limit", base: 1, from: december }); now = june;
+    assert.equal((await kb.review(omar, within.id, "approve")).status, "published"); const at = async (day?: string) => value(kb, visitor, "opening.hours", day ? { at: day } : {}); assert.deepEqual([await at(), await at("2026-08-01"), await at("2027-01-01")], [6, 5, undefined]);
+    assert.equal((await kb.review(omar, strict.id, "approve")).status, "stale"); assert.equal(await value(kb, visitor, "refund.limit"), 5);
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
 
   test("a replacement that waited does not answer for an entry that was ended meanwhile", async () => {
     let now = spring; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia);
@@ -242,6 +251,24 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     now = "2026-06-10T00:00:00.000Z"; const { rev, valid } = await see("sale.discount"), short = "2026-06-20T00:00:00.000Z"; assert.deepEqual([rev, valid], [2, { from: june, to: july }]);
     await put(end("sale.discount", 2, short)); const longer = (read: object) => put(change("sale.discount", 2, six, { override: true, valid: { to: july }, read }));
     await fails("STALE_BASE", longer(valid)); await longer({ from: june, to: short }); assert.equal((await see("sale.discount", "2026-06-25")).data.value, 6);
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
+  test("an edit without dates that waited applies for no time the entry did not have when it was sent", async () => {
+    let now = spring; const kb = await open(undefined, () => new Date(now)), put = as(kb, olivia), reads = (key: string, at?: string) => kb.get(visitor, key, at ? { at } : {});
+    await put(...["kept.fee", "longer.fee", "mixed.fee", "later.fee"].map((k) => fact(k, 5, bounded)), fact("undone.fee", 5, forAll));
+    const early = await put({ op: "retire", key: "undone.fee", base: 1, from: july });
+    const wait = async (key: string, ...more: object[]) => { const r = await as(kb, bot)(...(more.length ? more : [{}]).map((m) => change(key, 1, six, m))); assert.equal(r.status, "pending", key); return r.id; };
+    const kept = await wait("kept.fee"), longer = await wait("longer.fee", { valid: { to: december } }), mixed = await wait("mixed.fee", { valid: { to: december } }, {}), undone = await wait("undone.fee");
+    // An end that the change itself sets for later does not make up for the one that has passed.
+    const both = await as(kb, bot)({ op: "retire", key: "later.fee", base: 1, from: autumn }, change("later.fee", 1, six)); assert.equal(both.status, "pending");
+    now = april; await kb.undo(olivia, early.id, "no end after all");
+    const approve = async (id: string) => (await kb.review(omar, id, "approve")).status;
+    now = "2026-05-01T00:00:00.000Z"; assert.equal(await approve(kept), "published"); assert.deepEqual([(await reads("kept.fee"))!.valid.to, await reads("kept.fee", "2026-08-01")], [july, null]);
+    assert.equal(await approve(undone), "stale"); assert.deepEqual([(await reads("undone.fee"))!.data.value, (await reads("undone.fee"))!.valid.to], [5, null]);
+    now = late; assert.equal(await approve(both.id), "stale"); assert.equal(await reads("later.fee"), null);
+    // Dates say what is meant, for the parts that come after them as well.
+    for (const [id, key] of [[longer, "longer.fee"], [mixed, "mixed.fee"]] as const) { assert.equal(await approve(id), "published", key); const e = (await reads(key))!; assert.deepEqual([e.data.value, e.valid.to], [6, december], key); }
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 

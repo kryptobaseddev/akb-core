@@ -244,7 +244,9 @@ const stateHash = (e: Pick<EntryRow, "space" | "key" | "kind" | "managed_by">, s
 const rounded = (score: number) => Math.round(score * LIKENESS_PARTS) / LIKENESS_PARTS;
 /** Is something published for the whole of this stretch? */
 const layerOf = (o: { override?: boolean }): Layer => o.override ? OVERRIDE : STANDING;
-const holds = (live: Span[], [from, to]: Stretch) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
+const holds = (live: Pick<Span, "pf" | "pt">[], [from, to]: Stretch) => { let t = from; for (const p of live) if (p.pf <= t && t < p.pt) t = p.pt; return t >= to; };
+/** What is left of these versions once a stretch of one layer is cleared, or of both. */
+const cleared = <L extends Span>(live: L[], [a, b]: Stretch, layer?: Layer): L[] => live.flatMap((p) => (layer !== undefined && p.pl !== layer) || p.pf >= b || p.pt <= a ? [p] : [...(p.pf < a ? [{ ...p, pt: a }] : []), ...(b < p.pt ? [{ ...p, pf: b }] : [])]);
 /** The caller must have read what it changes. Naming the newest version always does; so does naming the only one touched. Gives the version it should have read, or undefined when it did. */
 function overtaken(op: Touch, base: number, s: { max: number; live: Set<number> }, reach: Reach<Span>): number | undefined {
   const top = s.live.size ? Math.max(...s.live) : s.max, meets = [...new Set([...(reach.content ? [reach.content] : []), ...reach.cut].map((p) => p.rev))].filter((r) => r <= s.max);
@@ -985,7 +987,7 @@ export class Akb<K extends object = CoreKinds> {
     }
     // Rehearse it now, so a broken proposal fails for its author and not for the reviewer.
     await c.db.all("SAVEPOINT rehearse");
-    await this.#publish(c, cs, actor);
+    await this.#publish(c, cs, actor, true);
     await c.db.all("ROLLBACK TO SAVEPOINT rehearse");
     await c.db.all("RELEASE SAVEPOINT rehearse");
     await this.#event(c, actor, "changeset.submitted", id, { ops: sub.ops.length, reviews_needed: need.reviews, review_by: need.by, content: contentHash(secret, sub), row: filedRow(cs), spaces: [...new Set(sub.ops.map((o) => typeOf(o.op === "schema" ? MAIN : o.space ?? MAIN)))] });
@@ -1143,7 +1145,7 @@ export class Akb<K extends object = CoreKinds> {
         }
         return known.get(name);
       };
-      const clear = (s: Stands, [a, b]: Stretch, layer?: Layer) => { s.live = s.live.flatMap((p) => (layer !== undefined && p.pl !== layer) || p.pf >= b || p.pt <= a ? [p] : [...(p.pf < a ? [{ ...p, pt: a }] : []), ...(b < p.pt ? [{ ...p, pf: b }] : [])]); };
+      const clear = (s: Stands, x: Stretch, layer?: Layer) => { s.live = cleared(s.live, x, layer); };
       const place = (s: Stands, v: Version, layer: Layer, pieces: Stretch[]) => {
         const rev = (s.last?.rev ?? 0) + 1, made: Step[] = pieces.map(([pf, pt]) => ({ ...v, id: `next ${rev}`, rev, pl: layer, pf, pt }));
         for (const x of pieces) clear(s, x, layer);
@@ -1364,6 +1366,11 @@ export class Akb<K extends object = CoreKinds> {
       }
       const left = apart?.filter((k) => !no.has(k) && !lost.has(k));
       if ("distinct_from" in op) { if (left?.length) op.distinct_from = left; else delete op.distinct_from; }
+      // When a version applied is for those who may read that version, not for all who may read what this change made of it.
+      if (op.op === "update" && op.read) {
+        const e = await this.#entry(c, space, op.key), [was] = e ? await c.db.all("SELECT audience FROM akb_revision WHERE entry_id=? AND rev=?", [e.id, op.base]) : [];
+        if (!was || !c.schema.canRead(actor.audience, was.audience)) delete op.read;
+      }
       ops.push(op);
     }
     return { ops, evidence };
@@ -1523,7 +1530,7 @@ export class Akb<K extends object = CoreKinds> {
   }
 
   // ---------------------------------------------------------------- publishing
-  async #publish(c: Ctx, cs: ChangeRow, actor: Actor): Promise<{ seq: number; citations: string[] }> {
+  async #publish(c: Ctx, cs: ChangeRow, actor: Actor, /** It is being submitted, so the log does not have it yet. */ filing = false): Promise<{ seq: number; citations: string[] }> {
     const seq = await this.#nextSeq(c), all = parsed(cs.ops), options = parsed(cs.options), schema = all.find((o) => o.op === "schema");
     await attempt(c, undefined, () => unmarked(cs.reason, cs.run ?? undefined, cs.idempotency_key ?? undefined, schema && canonical(schema.schema), ...parsed(cs.evidence).flatMap((e) => Object.values(e))));
     // A schema is always proposed on its own.
@@ -1545,22 +1552,37 @@ export class Akb<K extends object = CoreKinds> {
     /** How each entry stood before this change set: its newest revision, those in force or scheduled, and every period. Null for entries it made. */
     const start = new Map<string, { max: number; live: Set<number>; periods: Live[] } | null>();
     const author = must(readers.at(-1), "a reader"), known = (p: { audience: string }) => c.schema.canRead(author.audience, p.audience);
+    // The event with which a change that waited was sent.
+    const sent = cs.reviews_needed && !filing ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
+    type Then = { /** How the entry stood when this was sent. */ before: (Span & { audience: string })[]; /** The same after the parts of this change so far, had it been published then. */ next: Span[] };
+    const stood = new Map<string, Then>();
+    /** What one part of a change that waited would have done when it was sent. `most` is all that an edit without dates may apply for, unless the entry had ended by then. */
+    const asSent = async (e: EntryRow, op: Touch): Promise<{ before: Then["before"]; most: Stretch[] | undefined }> => {
+      let was = stood.get(e.id);
+      if (!was) {
+        const before = await c.db.all("SELECT r.id, r.rev, p.layer AS pl, p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?) ORDER BY p.valid_from", [e.id, sent, sent]);
+        stood.set(e.id, was = { before, next: before });
+      }
+      const { before, next } = was, at = cs.created_at, { pieces } = this.#reach({ ...c, now: at }, next, op, c.schema.kind(e.kind).expiresDays, undefined);
+      if (op.op !== "update") { was.next = pieces.reduce((l, x) => cleared(l, x), next); return { before, most: undefined }; }
+      const pl = layerOf(op), id = uuidv7(Date.parse(at));
+      was.next = [...pieces.reduce((l, x) => cleared(l, x, pl), next), ...pieces.map(([pf, pt]): Span => ({ id, rev: op.base, pl, pf, pt }))].sort((a, b) => a.pf < b.pf ? -1 : 1);
+      return { before, most: !op.valid?.from && !op.valid?.to && next.some((p) => p.pl === pl && p.pt > at) ? pieces : undefined };
+    };
     /**
      * Does the entry still apply as the author of this change could know? Ending it makes no revision, so only the period they read tells, or
      * for a change that waited, the log. What they may not read counts for nothing, so no answer here tells of it, and no guess can test it.
      */
-    const lasts = async (id: string, op: Touch, pieces: Stretch[], all: Live[]): Promise<boolean> => {
+    const lasts = (op: Touch, pieces: Stretch[], all: Live[], then: Awaited<ReturnType<typeof asSent>> | undefined): boolean => {
       const periods = all.filter(known);
       if (op.op === "update" && op.read) {
         const from = op.read.from === null ? MIN_TIME : toTime(op.read.from), to = op.read.to === null ? MAX_TIME : toTime(op.read.to);
         if (!periods.some((p) => p.rev === op.base && p.pf === from && p.pt === to)) return false;
       }
-      const open = pieces.filter((x) => !holds(periods, x));
-      // Nothing is logged yet for a change that is being submitted.
-      const sent = open.length && cs.reviews_needed ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
-      if (!sent) return true;
-      const then = await c.db.all("SELECT p.valid_from AS pf, p.valid_to AS pt, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id=? AND p.published_seq<=? AND (p.retired_seq IS NULL OR p.retired_seq>?)", [id, sent, sent]);
-      return open.every(([a, b]) => then.filter(known).every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
+      if (!then) return true;
+      const most = then.most?.map(([pf, pt]) => ({ pf, pt }));
+      if (most && !pieces.every((x) => holds(most, x))) return false;
+      return pieces.every(([a, b]) => holds(periods, [a, b]) || then.before.filter(known).every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
     };
     const base = async (space: string, op: Touch & { key: string }, rev: number): Promise<{ e: EntryRow; reach: Reach }> => {
       const e = await this.#entry(c, space, op.key);
@@ -1575,7 +1597,8 @@ export class Akb<K extends object = CoreKinds> {
       if (s) {
         const current = overtaken(op, rev, s, reach);
         if (current !== undefined) throw new AkbError("STALE_BASE", `${nameOf(space, op.key)} is at revision ${current}, not ${rev}; read it again and redo the change`, { current });
-        if ((op.op === "update" || op.op === "supersede") && !(await lasts(e.id, op, reach.pieces, s.periods))) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
+        const then = sent ? await asSent(e, op) : undefined;
+        if ((op.op === "update" || op.op === "supersede") && !lasts(op, reach.pieces, s.periods, then)) throw [...s.periods, await newest(e.id)].some((p) => see(e.space, p.audience)) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
       }
       touched.add(e.id); places.set(e.id, typeOf(e.space));
       return { e, reach };

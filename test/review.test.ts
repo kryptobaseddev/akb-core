@@ -66,6 +66,20 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`the review screen 
     await kb.close();
   });
 
+  test("the period that was read is shown only to those who may read that version", async () => {
+    const { kb, get } = await setup(), day = "2026-02-03", say = (op: object) => kb.submit(who.olivia!, { reason: "Opened", evidence, ops: [op as never] });
+    await say({ op: "create", key: "office.address", kind: "fact", title: "Office address", audience: "restricted", valid: { from: day }, data: { value: "9 Mill Lane" } });
+    const old = (await kb.get(who.olivia!, "office.address"))!; assert.match(old.valid.from!, /^2026-02-03/);
+    const { id } = await say({ op: "update", key: "office.address", base: 1, read: old.valid, set: { audience: "internal", data: { value: "2 High Street" } } });
+    const own = (await kb.published(who.nina!)).find((c) => c.id === id)!, op = own.ops[0]!; assert.deepEqual([op.op, op.op === "update" && op.base, "read" in op], ["update", 1, false]);
+    const seen = [await kb.published(who.nina!), await kb.pending(who.nina!), await kb.history(who.nina!, "office.address"), await kb.trace(who.nina!, "office.address"), await kb.get(who.nina!, "office.address"), await kb.worklist(who.nina!), (await get("nina", "/api/published")).body, (await get("nina", "/api/entry?key=office.address")).body];
+    for (const [i, x] of seen.entries()) assert.doesNotMatch(JSON.stringify(x), /2026-02-03|Mill Lane/, String(i));
+    // It is stored as it was sent, and whoever may read the version sees it.
+    const full = (await kb.published(who.omar!)).find((c) => c.id === id)!.ops[0]!; assert.deepEqual(full.op === "update" && full.read, old.valid);
+    assert.match(JSON.stringify((await get("omar", "/api/published")).body), /2026-02-03/); assert.deepEqual(await kb.verifyIntegrity(), []);
+    await kb.close();
+  });
+
   test("a rejection reaches its author with the reason", async () => {
     const { kb, post } = await setup(), { id } = await kb.submit(who.bot!, { reason: "Points memo", evidence, ops: [{ op: "retire", key: "points.rule", base: 1 }] });
     assert.equal((await post("olivia", "/review", { id, decision: "reject", comment: "The memo is about gift cards" })).body.status, "rejected");
