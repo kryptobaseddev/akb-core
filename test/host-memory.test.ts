@@ -10,7 +10,7 @@ import { Akb, sqlite, type Actor, type Op } from "../src/index.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 import { MOST } from "../src/limits.ts";
 import { digest, sha256 } from "../src/util.ts";
-import { BATCH, GLOBAL_SPACE, HOST_SCHEMA, LEVELS, SECRETS, carry, close, graph, identityText, instant, keyOf, plain, prove, reach, readStore, spaceOf, takeBack, tieKey, ties, writeBack, type End, type Finding, type HostKinds, type Name, type Plan, type Row } from "./fixtures/host-memory.ts";
+import { BATCH, GLOBAL_SPACE, HOST_SCHEMA, LEVELS, SECRETS, carry, carryNamed, close, counting, graph, identityText, instant, keyOf, plain, prove, reach, readStore, spaceOf, takeBack, tieKey, ties, writeBack, type End, type Done, type Finding, type HostKinds, type Identity, type Name, type Named, type Plan, type Row } from "./fixtures/host-memory.ts";
 
 const loader: Actor = { id: "host", kind: "system", audience: "restricted", spaces: ["main", "project:*", "shared:*"] };
 const SECRET = SECRETS[0]!;
@@ -21,6 +21,8 @@ const reader = (...scopes: string[]): Actor => ({ id: "worker", kind: "agent", a
 const TABLES: Record<string, string> = { observation: "brain_observations", decision: "brain_decisions", learning: "brain_learnings", pattern: "brain_patterns" };
 /** Tasks and code are the host's to show. Anything else that is not here may be something private that is gone. */
 const node = (c: string | null | undefined): End => { const text = plain(c), [type, ...id] = text.split(":"); return TABLES[type!] ? { table: TABLES[type!]!, id: "t" + id.join(":") } : { outside: text, level: type === "task" || type === "symbol" ? "personal" : "restricted" }; };
+/** The same the other way round: what a graph id of this row reads like, by its type and its cell. */
+const called = ({ table, id: [id = null] }: Identity) => { const type = Object.keys(TABLES).find((x) => TABLES[x] === table); return type && id?.[0] === "t" ? [{ type: "t" + type, id, node: "t" + type + ":" + id.slice(1) }] : []; };
 const closed = (r: Row) => plain(r.peer_id) !== "global" || !["project", "global"].includes(plain(r.peer_scope));
 const task = (c: string | null | undefined): End => ({ outside: "task:" + plain(c), level: "internal" });
 /** This host writes UTC into all of these, and its plan says so. */
@@ -33,10 +35,10 @@ const PLAN: Plan = {
   brain_sticky_notes: { as: "entry", kind: "memory_note", key: ["id"], says: ["content"], from: "created_at", utc: UTC, level: "personal" },
   brain_attention: { as: "entry", kind: "memory_note", key: ["id"], says: ["content"], from: "created_at", to: "expires_at", level: "personal" },
   docs_attachments: { as: "entry", kind: "memory_document", key: ["id"], says: ["slug", "summary", "keywords"], from: "created_at", utc: UTC, successor: "superseded_by", bytes: { body: "body", digest: "sha256" }, level: "internal" },
-  brain_page_nodes: { as: "entry", kind: "memory_node", key: ["id"], says: ["label"], from: "created_at", utc: UTC, level: "personal", about: (r) => node(r.id) },
-  brain_page_edges: { as: "edge", key: ["from_id", "to_id", "edge_type"], from: (r) => node(r.from_id), to: (r) => node(r.to_id), edge: (r) => plain(r.edge_type), at: "created_at", utc: UTC, level: "personal", live: (r) => Number(plain(r.weight)) > 0 },
-  brain_memory_links: { as: "edge", key: ["memory_type", "memory_id", "task_id", "link_type"], from: (r) => node("t" + plain(r.memory_type) + ":" + plain(r.memory_id)), to: (r) => task(r.task_id), edge: (r) => plain(r.link_type), at: "created_at", utc: UTC, level: "personal" },
-  docs_attachment_refs: { as: "edge", key: ["attachment_id", "owner_type", "owner_id"], from: (r) => ({ table: "docs_attachments", id: r.attachment_id! }), to: (r) => task(r.owner_id), edge: () => "attached", at: "attached_at", utc: UTC, level: "internal" },
+  brain_page_nodes: { as: "entry", kind: "memory_node", key: ["id"], says: ["label"], from: "created_at", utc: UTC, level: "personal", about: (r) => node(r.id), names: (q) => called(q).map((x) => ({ id: x.node })) },
+  brain_page_edges: { as: "edge", key: ["from_id", "to_id", "edge_type"], from: (r) => node(r.from_id), to: (r) => node(r.to_id), edge: (r) => plain(r.edge_type), at: "created_at", utc: UTC, level: "personal", live: (r) => Number(plain(r.weight)) > 0, names: (q) => called(q).flatMap((x) => [{ from_id: x.node }, { to_id: x.node }]) },
+  brain_memory_links: { as: "edge", key: ["memory_type", "memory_id", "task_id", "link_type"], from: (r) => node("t" + plain(r.memory_type) + ":" + plain(r.memory_id)), to: (r) => task(r.task_id), edge: (r) => plain(r.link_type), at: "created_at", utc: UTC, level: "personal", names: (q) => called(q).map((x) => ({ memory_type: x.type, memory_id: x.id })) },
+  docs_attachment_refs: { as: "edge", key: ["attachment_id", "owner_type", "owner_id"], from: (r) => ({ table: "docs_attachments", id: r.attachment_id! }), to: (r) => task(r.owner_id), edge: () => "attached", at: "attached_at", utc: UTC, level: "internal", names: ({ table, id: [id = null] }) => table === "docs_attachments" ? [{ attachment_id: id }] : [] },
   brain_retrieval_log: { as: "held", key: ["id"], why: "what was looked up is telemetry, which ranks but does not say anything" },
 };
 const MINE = /^(brain|docs)_/;
@@ -59,7 +61,8 @@ function source(path: string, scope: string, extra = 0) {
     CREATE TABLE brain_page_nodes (id TEXT PRIMARY KEY, label TEXT, created_at TEXT);
     CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL, created_at TEXT, reinforcement_count INTEGER, PRIMARY KEY (from_id, to_id, edge_type));
     CREATE TABLE brain_memory_links (memory_type TEXT, memory_id TEXT, task_id TEXT, link_type TEXT, created_at TEXT, PRIMARY KEY (memory_type, memory_id, task_id, link_type));
-    CREATE TABLE brain_retrieval_log (id INTEGER PRIMARY KEY AUTOINCREMENT, query TEXT, entry_ids TEXT);`);
+    CREATE TABLE brain_retrieval_log (id INTEGER PRIMARY KEY AUTOINCREMENT, query TEXT, entry_ids TEXT);
+    CREATE INDEX edges_to ON brain_page_edges (to_id); CREATE INDEX decisions_next ON brain_decisions (superseded_by); CREATE INDEX observations_next ON brain_observations (superseded_by); CREATE INDEX documents_next ON docs_attachments (superseded_by);`);
   const add = (table: string, r: Record<string, string | number | bigint | null | Uint8Array>) => db.prepare("INSERT INTO " + table + " (" + Object.keys(r).join(",") + ") VALUES (" + Object.keys(r).map(() => "?").join(",") + ")").run(...Object.values(r));
   // The same id in every store, saying something else in each.
   add("brain_observations", { id: "O-1", title: "Port of " + scope, narrative: "The relay of " + scope + " listens on its own port", created_at: "2026-01-02 03:04:05", times_derived: 9007199254740993n, quality_score: 0.1, facts_json: '["a", {"b": null}]' });
@@ -113,6 +116,24 @@ function blank(path: string) {
   was.close();
   for (const { sql } of tables) db.exec(String(sql));
   return { db, rows: () => tables.reduce((n, x) => n + Number(db.prepare("SELECT count(*) AS n FROM " + x.name).get()!.n), 0) };
+}
+/** A host that writes down which row was made, changed or deleted, as this one does by triggers, can name its changes and the state it is in. */
+function watched(scope: string, extra?: number) {
+  const { path } = store(scope, extra), mark = (db: DatabaseSync) => String(db.prepare("SELECT coalesce(max(n), 0) AS n FROM host_log").get()!.n);
+  change(path, "CREATE TABLE host_log (n INTEGER PRIMARY KEY, name TEXT, id TEXT);" + Object.entries(PLAN).flatMap(([t, { key }]) => [["INSERT", "NEW"], ["DELETE", "OLD"], ["UPDATE", "OLD"], ["UPDATE", "NEW"]].map(([on, r]) =>
+    "CREATE TRIGGER log_" + t + on + r + " AFTER " + on + " ON " + t + " BEGIN INSERT INTO host_log (name, id) VALUES ('" + t + "', json_array(" + key.map((k) => r + "." + k).join(",") + ")); END;")).join("\n"));
+  const ask = <T,>(f: (db: DatabaseSync) => T) => { const db = new DatabaseSync(path); try { return f(db); } finally { db.close(); } }, from = { path, scope, plan: PLAN, mine: MINE, mark };
+  /** Every row that was touched after some state. */
+  const named = (since: string): Named => ask((db) => ({ since, at: mark(db), rows: db.prepare("SELECT name, id FROM host_log WHERE n>?").all(Number(since)).map((r) => ({ scope, table: String(r.name), id: (JSON.parse(String(r.id)) as (string | number | null)[]).map((x) => x === null ? "n" : (typeof x === "number" ? "i" : "t") + x) })) }));
+  return { path, from, named, at: () => ask(mark), read: () => readStore(path, scope, PLAN, MINE, mark) };
+}
+/** All that stands in one space, revision by revision, and the ledger. Not whose changes they were or when they were made, since that differs between two copies. */
+async function kept(kb: Akb<HostKinds>, space = A.space) {
+  const { tables } = await kb.dump(), names = new Map(tables.akb_entry!.map((e) => [e.id, e.key])), revs = new Map(tables.akb_revision!.map((r) => [r.id, r]));
+  return Object.fromEntries(tables.akb_entry!.filter((e) => e.space === space && !/^host\.(receipt|mark)\./.test(String(e.key))).map((e) => {
+    const live = tables.akb_publication!.filter((p) => p.entry_id === e.id && p.retired_seq === null).map((p) => { const r = revs.get(p.revision_id)!, says = [r.rev, r.title, r.audience, r.data]; return JSON.stringify(e.kind === "memory_record" ? says : [p.layer, p.valid_from, p.valid_to, ...says]); });
+    return [e.key, { live: live.sort(), heir: names.get(tables.akb_successor!.find((s) => s.entry_id === e.id && s.retired_seq === null)?.successor_id ?? "") }];
+  }));
 }
 /** Everything one reader is told by any call that lists, counts or explains. */
 async function told(kb: Akb<HostKinds>, who: Actor, space = A.space) {
@@ -998,5 +1019,275 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual([rows(), db.isTransaction, await kb.head()], [0, false, head]);
     assert.ok((await writeBack(kb, loader, "project-a", db)).written > 0);
     assert.ok(!JSON.stringify([await kb.changes(one, { since: 0, limit: 10_000 }), await kb.published(one, { limit: 200 })]).includes(A.space));
+  });
+
+  test("the plan finds from every end the rows that name it", () => {
+    let ends = 0;
+    for (const r of store("project-a").read().rows) {
+      const p = r.plan;
+      for (const e of p.as === "edge" ? [p.from(r.row), p.to(r.row)] : p.as === "entry" ? [p.about?.(r.row)] : []) if (e && "table" in e) {
+        ends++;
+        assert.ok(p.as !== "held" && p.names!({ scope: "project-a", table: e.table, id: [e.id] })!.some((w) => Object.entries(w).every(([c, x]) => r.row[c] === x)), identityText(r.identity));
+      }
+    }
+    assert.ok(ends > 15);
+  });
+
+  /** One change after the other, and why it cannot be carried by name, if so. */
+  const CHANGES: [what: string, sql: string, whole?: RegExp][] = [
+    ["a new row and a changed one", "INSERT INTO brain_learnings (id, insight, created_at) VALUES ('L-2', 'Brand new', '2026-02-01 00:00:00'); UPDATE brain_sticky_notes SET content='Water them weekly'"],
+    ["a successor that was missing", "INSERT INTO brain_decisions (id, decision, rationale, created_at) VALUES ('D999', 'Here at last', 'It was late', '2026-03-20 00:00:00')"],
+    ["a new tie between unchanged ends", "INSERT INTO brain_page_edges VALUES ('observation:O-2', 'learning:L-1', 'supports', 0.5, '2026-01-07 00:00:00', 1)"],
+    ["a deleted tie between unchanged ends", "DELETE FROM brain_page_edges WHERE from_id='observation:O-1' AND to_id='decision:D003' AND edge_type='supports'"],
+    ["a changed tie", "UPDATE brain_page_edges SET weight=0 WHERE from_id='decision:D003'"],
+    ["a tie with an empty part in its key", "INSERT INTO docs_attachment_refs VALUES ('doc-b', 'task', NULL, '2026-01-03 00:00:00', 'someone')"],
+    ["what stands gets a successor that is new", "INSERT INTO brain_decisions (id, decision, rationale, created_at) VALUES ('D011', 'Better', 'Because', '2026-03-21 00:00:00'); UPDATE brain_decisions SET superseded_by='D011' WHERE id='D010'"],
+    ["what stands gets a successor that stands", "UPDATE brain_decisions SET superseded_by='D999' WHERE id='D009'"],
+    ["the end of a chain says something else", "UPDATE brain_decisions SET rationale='Because of more' WHERE id='D003'"],
+    ["a deleted row that was replaced", "DELETE FROM brain_decisions WHERE id='D004'"],
+    ["a row for fewer readers, with its ties", "UPDATE brain_learnings SET peer_scope='personal' WHERE id='L-1'"],
+    ["a row that is over, with its tie", "UPDATE brain_observations SET invalid_at='2026-02-01 00:00:00' WHERE id='O-2'"],
+    ["a deleted row, whose ties stay", "DELETE FROM brain_patterns"],
+    ["a closed row that a deleted tie still names", "UPDATE brain_observations SET peer_scope='personal' WHERE id='O-1'", /no longer has/],
+    ["a row for more readers", "UPDATE brain_learnings SET peer_scope='project' WHERE id='L-1'", /a person was asked/],
+    ["a deleted successor", "DELETE FROM brain_decisions WHERE id='D999'", /no longer has/],
+    ["another successor than the library has", "UPDATE brain_decisions SET superseded_by='D010' WHERE id='D001'", /another successor/],
+  ];
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " ends a carry of named rows just as a full one", async (t) => {
+    const full = await open(t, make), s = watched("project-a"), tells = (d: Done) => new Set(d.findings.map((f) => f.row + ": " + f.what));
+    let since = s.at(), before = tells(await carry(full, loader, s.read()));
+    // A copy has the same secret, and so the same names.
+    const kb = await Akb.restore<HostKinds>(await make(), await full.dump(), { schema: HOST_SCHEMA });
+    t.after(() => kb.close());
+    for (const [what, sql, whole] of CHANGES) {
+      change(s.path, sql);
+      const all = await carry(full, loader, s.read()), names = s.named(since), some = await carryNamed(kb, loader, s.from, names), told = tells(all), mine = tells(some);
+      if (whole) assert.match(some.whole ?? "", whole, what); else assert.equal(some.whole, undefined, what);
+      assert.deepEqual(await kept(kb), await kept(full), what);
+      assert.deepEqual([some.made, some.updated, some.closed, some.conflicts], [all.made, all.updated, all.closed, all.conflicts], what);
+      // It tells nothing that the full one does not, and everything that is new.
+      assert.deepEqual([[...mine].filter((x) => !told.has(x)), [...told].filter((x) => !before.has(x) && !mine.has(x))], [[], []], what);
+      for (const h of some.held) assert.equal(h.why, all.held.find((x) => identityText(x.row.identity) === identityText(h.row.identity))?.why, what);
+      const head = await kb.head();
+      assert.deepEqual([(await carryNamed(kb, loader, s.from, names)).receipts, await kb.head()], [[], head], what + ", again");
+      before = told;
+      since = s.at();
+    }
+    assert.deepEqual((await prove(kb, loader, s.read())).changed, (await prove(full, loader, s.read())).changed);
+    assert.deepEqual(await kb.verifyIntegrity(), []);
+  });
+
+  test("in a process that stays open, what a named carry reads on either side does not grow with the store", async (t) => {
+    const cost = async (extra: number) => {
+      const count = counting(sqlite(join(tmp(), "kb.db"))), kb = await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), s = watched("project-a", extra);
+      t.after(() => kb.close());
+      // Both sizes have as many parts of the ledger.
+      const limits = { share: 100 };
+      await carry(kb, loader, s.read(), limits);
+      const since = s.at();
+      change(s.path, "UPDATE brain_sticky_notes SET content='Water them weekly'; INSERT INTO brain_page_edges VALUES ('observation:O-2', 'pattern:P-1', 'supports', 0.5, '2026-01-07 00:00:00', 1)");
+      // A new process loads the whole store at its second question. That is not counted here, and the benchmark says what it costs.
+      await kb.warm();
+      const names = s.named(since), out: number[] = [];
+      for (let i = 0; i < 2; i++) {
+        const start = count.rows(), done = await carryNamed(kb, loader, s.from, names, limits);
+        assert.deepEqual([done.whole, done.read.unindexed, done.made, done.updated], [undefined, [], i ? 0 : 1, i ? 0 : 1]);
+        out.push(done.read.rows, count.rows() - start);
+      }
+      return out;
+    };
+    const [small, large] = [await cost(200), await cost(1000)] as [number[], number[]];
+    assert.deepEqual([large[0], large[2]], [small[0], small[2]]);
+    for (const i of [1, 3]) assert.ok(large[i]! > 0 && large[i]! <= small[i]! * 1.1, "rows of the AKB: " + small + " and then " + large);
+  });
+
+  test("a successor that only the library still has is not forgotten by a carry of named rows", async (t) => {
+    const kb = await open(t), s = watched("project-a");
+    await carry(kb, loader, s.read());
+    const secret = (await kb.get(loader, SECRET, { spaces: [A.space], kind: "memory_secret" }))!.data.text, tie = tieKey(id("project-a", "brain_page_edges", "decision:D001", "observation:O-1", "derived_from"), secret), level = async () => (await kb.get(loader, tie, { spaces: [A.space], kind: "memory_edge" }))!.data.level;
+    let since = s.at();
+    const next = async (sql: string) => { change(s.path, sql); const done = await carryNamed(kb, loader, s.from, s.named(since)); since = s.at(); return done; };
+    // The library goes on from D001 to D002 and D003. The source still has both, so neither is gone.
+    const moved = await next("UPDATE brain_decisions SET superseded_by='D010' WHERE id='D001'");
+    assert.match(moved.whole!, /another successor/);
+    assert.deepEqual([moved.gone, await level()], [[], "personal"]);
+    // Nothing in the source leads from D003 to that tie any more.
+    assert.match((await next("UPDATE brain_decisions SET invalid_at='2026-04-01 00:00:00' WHERE id='D003'")).whole!, /another state/);
+    assert.equal(await level(), "restricted");
+  });
+
+  test("a carry of named rows keeps what a person did meanwhile in a change that the carrier may not see", async (t) => {
+    const key = A.pattern("P-1"), until = "2100-01-01T00:00:00.000Z", at = { spaces: [A.space] }, carrier: Actor = { ...loader, spaces: ["main", A.space] }, other = spaceOf("project-b");
+    const replace = (base: number, valid: { from?: string }): Op<HostKinds> => ({ op: "supersede", space: A.space, key: "pattern.next", kind: "memory_pattern", title: "Mine", audience: "personal", valid, data: { text: "Mine", standing: "accepted", origin: "none" }, replaces: [{ space: A.space, key, base }] });
+    const edits: { over: boolean; edit: (base: number) => Op<HostKinds> }[] = [
+      { over: false, edit: (base) => ({ op: "retire", space: A.space, key, base, from: until }) },
+      { over: false, edit: (base) => replace(base, { from: until }) },
+      // What is over already keeps its dates, and the carry has another row in hand.
+      { over: true, edit: (base) => replace(base, {}) },
+    ];
+    for (const { over, edit } of edits) {
+      const kb = await open(t), a = watched("project-a"), submit = kb.submit.bind(kb), rev = async () => (await kb.history(person, key, { space: A.space }))[0]!.rev;
+      if (over) change(a.path, "UPDATE brain_patterns SET invalid_at='2026-02-01 00:00:00'");
+      await carry(kb, loader, store("project-b").read());
+      await carry(kb, carrier, a.read());
+      let since = a.at(), theirs = "";
+      kb.submit = (async (who, sub) => {
+        const r = await submit(who, sub);
+        // One change of a person, in this project and in one that this carrier may not enter.
+        if (sub.reason === "carry what the source says now") theirs = (await submit(person, { reason: "both", ops: [edit(await rev()), { op: "update", space: other, key: keyOf(id("project-b", "brain_sticky_notes", "SN-001"), "memory_note"), base: 1, set: { title: "Mine" } }] })).id;
+        return r;
+      }) as typeof kb.submit;
+      const next = async (sql: string) => { change(a.path, sql); const done = await carryNamed(kb, carrier, a.from, a.named(since)); since = a.at(); return done; };
+      assert.equal((await next(over ? "UPDATE brain_sticky_notes SET content='Water them'" : "UPDATE brain_patterns SET context='Slow network'")).whole, undefined);
+      kb.submit = submit;
+      assert.ok(theirs && !(await kb.published(carrier, { limit: 200 })).some((x) => x.id === theirs));
+      const was = await rev(), done = await next("UPDATE brain_patterns SET context='No network'");
+      assert.match(done.whole!, /another state/);
+      assert.equal(await rev(), was);
+      if (over) { assert.equal((await kb.get(carrier, key, at))!.key, "pattern.next"); continue; }
+      assert.equal(done.conflicts.length, 1);
+      assert.equal((await kb.get(carrier, key, at))!.valid.to, until);
+    }
+  });
+
+  test("a correction of what is long over, in a change that the carrier may not see, outlives every later carry", async (t) => {
+    const key = A.observation("O-9"), carrier: Actor = { ...loader, spaces: ["main", A.space] };
+    // After the ledger was written and before the carry is over, or between two carries.
+    for (const during of [true, false]) {
+      const kb = await open(t), a = watched("project-a"), submit = kb.submit.bind(kb);
+      await carry(kb, loader, store("project-b").read());
+      await carry(kb, carrier, a.read());
+      const correct = () => submit(person, { reason: "both", ops: [{ op: "update", space: A.space, key, base: 1, correct: true, set: { title: "Mine" } }, { op: "update", space: spaceOf("project-b"), key: keyOf(id("project-b", "brain_sticky_notes", "SN-001"), "memory_note"), base: 1, set: { title: "Mine" } }] });
+      let since = a.at(), records = 0;
+      kb.submit = (async (who, sub) => { const r = await submit(who, sub); if (sub.reason === "a record of the carrier" && ++records === 2 && during) await correct(); return r; }) as typeof kb.submit;
+      change(a.path, "INSERT INTO brain_observations (id, title, narrative, created_at, invalid_at) VALUES ('O-9', 'Long over', 'It was so once', '2026-01-08 00:00:00', '2026-01-09 00:00:00')");
+      assert.equal((await carryNamed(kb, carrier, a.from, a.named(since))).whole, undefined);
+      // The receipt, the ledger, and where it ended only if nobody else did anything.
+      assert.equal(records, during ? 2 : 3);
+      kb.submit = submit;
+      if (!during) await correct();
+      since = a.at();
+      change(a.path, "UPDATE brain_observations SET title='Said anew' WHERE id='O-9'");
+      const full = await Akb.restore<HostKinds>(sqlite(join(tmp(), "copy.db")), await kb.dump(), { schema: HOST_SCHEMA });
+      t.after(() => full.close());
+      const some = await carryNamed(kb, carrier, a.from, a.named(since)), all = await carry(full, carrier, a.read());
+      assert.ok(some.whole);
+      assert.deepEqual([some.conflicts, some.conflicts.length], [all.conflicts, 1]);
+      assert.deepEqual(await kept(kb), await kept(full));
+      assert.equal((await kb.history(person, key, { space: A.space }))[0]!.title, "Mine");
+    }
+  });
+
+  test("a source that another connection writes to before or while it is read is carried whole, as it is then", async (t) => {
+    const kb = await open(t), a = watched("project-a"), writer = new DatabaseSync(a.path), sn = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
+    t.after(() => writer.close());
+    // Only so can one connection commit while another reads.
+    assert.equal(writer.prepare("PRAGMA journal_mode=WAL").get()!.journal_mode, "wal");
+    const water = (how: string) => writer.exec("UPDATE brain_sticky_notes SET content='Water them " + how + "'"), says = async () => String((await kb.get(loader, sn, { spaces: [A.space], kind: "memory_note" }))!.data.text);
+    await carry(kb, loader, a.read());
+    let since = a.at(), asked = 0;
+    water("once");
+    const names = a.named(since), mark = (db: DatabaseSync) => { const m = a.from.mark(db); if (!asked++) { water("twice"); assert.equal(a.from.mark(db), m); } return m; };
+    assert.match((await carryNamed(kb, loader, { ...a.from, mark }, names)).whole!, /moved while it was read/);
+    assert.match(await says(), /twice/);
+    since = a.at();
+    water("again");
+    const late = a.named(since);
+    water("at last");
+    assert.match((await carryNamed(kb, loader, a.from, late)).whole!, /moved after its changes were listed/);
+    assert.match(await says(), /at last/);
+    since = a.at();
+    water("as before");
+    assert.equal((await carryNamed(kb, loader, a.from, a.named(since))).whole, undefined);
+  });
+
+  test("a carry of named rows takes the whole scope when it is not sure, and never for what happens in another", async (t) => {
+    const kb = await open(t), a = watched("project-a"), b = watched("project-b"), sn = keyOf(id("project-a", "brain_sticky_notes", "SN-001"), "memory_note");
+    let since = "0", n = 0;
+    const next = async (opts?: Parameters<typeof carryNamed>[4], alter = (names: Named) => names) => { const names = alter(a.named(since)), done = await carryNamed(kb, loader, a.from, names, opts); since = a.at(); return done.whole; };
+    const water = () => change(a.path, "UPDATE brain_sticky_notes SET content='Water them " + ++n + "'");
+    assert.match((await next())!, /nothing here tells/);
+    water();
+    assert.equal(await next(), undefined);
+    // Carries, edits and new entries in another scope are nothing to this one.
+    await carry(kb, loader, b.read());
+    await kb.submit(person, { reason: "said better here", ops: [{ op: "update", space: spaceOf("project-b"), key: keyOf(id("project-b", "brain_sticky_notes", "SN-001"), "memory_note"), base: 1, set: { title: "Mine" } }] });
+    water();
+    assert.equal(await next(), undefined);
+    await carry(kb, loader, b.read());
+    const head = await kb.head();
+    for (const s of [a, b, a, b]) assert.deepEqual((await carry(kb, loader, s.read())).receipts, []);
+    assert.equal(await kb.head(), head);
+    // The source moved after it was asked, a list begins too late, and a row is not of this scope.
+    const listed = a.named(since);
+    water();
+    assert.match((await carryNamed(kb, loader, a.from, listed)).whole!, /source moved/);
+    since = a.at();
+    water();
+    assert.match((await next({}, (x) => ({ ...x, since: "7" })))!, /another state/);
+    water();
+    assert.match((await next({}, (x) => ({ ...x, rows: x.rows.map((r) => ({ ...r, scope: "project-b" })) })))!, /another scope/);
+    // A carry that was stopped is finished by a full one.
+    water();
+    await assert.rejects(carryNamed(kb, loader, a.from, a.named(since), { stop: () => { throw new Error("stopped"); } }), /stopped/);
+    assert.equal(await next(), undefined);
+    const submit = kb.submit.bind(kb);
+    let records = 0;
+    kb.submit = (async (who, sub) => { if (sub.reason === "a record of the carrier" && ++records > 1) throw new Error("stopped"); return submit(who, sub); }) as typeof kb.submit;
+    water();
+    await assert.rejects(carryNamed(kb, loader, a.from, a.named(since)), /stopped/);
+    kb.submit = submit;
+    // Which of the true reasons is found first does not matter. It was a full one, and all of it stands.
+    assert.ok(await next());
+    whole(await prove(kb, loader, a.read()));
+    // The ledger goes back.
+    water();
+    assert.equal(await next(), undefined);
+    const ledger = (await kb.list(loader, { spaces: [A.space], prefix: "host.ledger" }))[0]!.key;
+    await kb.undo(person, (await kb.history(loader, ledger, { space: A.space }))[0]!.changeset, "away with it");
+    assert.match((await next())!, /./);
+    water();
+    assert.equal(await next(), undefined);
+    assert.match((await carryNamed(kb, { ...loader, kind: "agent" }, a.from, a.named(since))).whole!, /an agent/);
+    // A row that a named one touches was changed as well, and the host did not say so.
+    change(a.path, "UPDATE brain_learnings SET insight='Not told' WHERE id='L-1'; UPDATE brain_page_edges SET reinforcement_count=3 WHERE from_id='decision:D003'");
+    assert.match((await next({}, (x) => ({ ...x, rows: x.rows.filter((r) => r.table !== "brain_learnings") })))!, /was not named/);
+    assert.match(String((await kb.get(loader, A.learning("L-1"), { spaces: [A.space], kind: "memory_learning" }))!.data.text), /Not told/);
+    // A record of a stranger counts under whatever name, and as long as it stands.
+    const theirs = await kb.submit(person, { reason: "a record", ops: [{ op: "create", space: A.space, kind: "memory_record", key: "note.ledger", title: "Mine", audience: "restricted", data: { text: "{}" } }] });
+    water();
+    const told = await carryNamed(kb, loader, a.from, a.named(since));
+    since = a.at();
+    assert.match(told.whole!, /was changed since/);
+    assert.ok(told.findings.some((f) => f.row === "note.ledger"));
+    await kb.undo(person, theirs.id, "not here");
+    water();
+    assert.match((await next())!, /another state/);
+    water();
+    assert.equal(await next(), undefined);
+    // A person ends a row while it is carried. Its version stays the same, and the next carry must not take the end away.
+    const at = { spaces: [A.space] }, until = "2100-01-01T00:00:00.000Z";
+    kb.submit = (async (who, sub) => {
+      const r = await submit(who, sub);
+      if (sub.reason === "carry what the source says now") await submit(person, { reason: "ends then", ops: [{ op: "retire", space: A.space, key: A.pattern("P-1"), base: (await kb.get(loader, A.pattern("P-1"), at))!.rev, from: until }] });
+      return r;
+    }) as typeof kb.submit;
+    change(a.path, "UPDATE brain_patterns SET context='Slow network'");
+    assert.equal(await next(), undefined);
+    kb.submit = submit;
+    change(a.path, "UPDATE brain_patterns SET context='No network'");
+    assert.match((await next())!, /another state/);
+    assert.equal((await kb.get(loader, A.pattern("P-1"), at))!.valid.to, until);
+    // Someone changes a row here, which then stays theirs.
+    const [{ rev }] = await kb.history(loader, sn, { space: A.space }) as [{ rev: number }];
+    await kb.submit(person, { reason: "said better here", ops: [{ op: "update", space: A.space, key: sn, base: rev, set: { title: "Mine" } }] });
+    water();
+    const mine = await kb.get(loader, sn, { spaces: [A.space], raw: true }), done = await carryNamed(kb, loader, a.from, a.named(since));
+    // A full one, which names the row as a conflict and leaves it just as that person did.
+    assert.ok(done.whole);
+    assert.ok(done.conflicts.some((c) => c.row === identityText(id("project-a", "brain_sticky_notes", "SN-001"))));
+    assert.equal(mine!.title, "Mine");
+    assert.deepEqual(await kb.get(loader, sn, { spaces: [A.space], raw: true }), mine);
+    assert.equal(done.read.rows >= a.read().rows.length, true);
   });
 }

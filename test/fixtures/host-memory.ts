@@ -1,8 +1,8 @@
 // A host's memory and documents, carried from its own SQLite store into an AKB row by row and proved equal afterwards.
 // The host owns this schema and plan. The library knows nothing of them, and the source is only ever read.
 import { hash, randomBytes } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
-import { AkbError, defineSchema, importRecords, type Actor, type Akb, type MigrationRecord, type Op, type Submission } from "../../src/index.ts";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { AkbError, defineSchema, importRecords, type Actor, type Akb, type Driver, type MigrationRecord, type Op, type Sql, type Submission } from "../../src/index.ts";
 import { MOST } from "../../src/limits.ts";
 import type { Json } from "../../src/schema.ts";
 import { MAX_TIME, canonical, digest as digestOf, sha256, toTime } from "../../src/util.ts";
@@ -16,9 +16,11 @@ const ROOM = 1_000;
  * else's record is in force under one of these and the carrier has no secret, nothing is done here: it may be the secret of the real carrier, and this one's id wrong.
  * Known limit: once all of these were used nothing is carried there, and someone who reads everything can still work out a name of the ledger and use it first.
  */
-export const SECRETS = ["host.secret", "host.secret.two", "host.secret.three", "host.secret.four", "host.secret.five"], RECEIPT = "host.receipt.", LEDGER = "host.ledger.";
+export const SECRETS = ["host.secret", "host.secret.two", "host.secret.three", "host.secret.four", "host.secret.five"], RECEIPT = "host.receipt.", LEDGER = "host.ledger.", MARK = "host.mark.";
 /** How many ids one receipt holds, and about how many rows one part of the ledger, unless a caller says otherwise. */
 const LINES = 10_000, SHARE = 500;
+/** How many changes since the last carry are looked through before the whole scope is carried instead. */
+const LOOKED = 1_000;
 
 /** Proposed and unverified rows are never told as accepted ones. */
 export const STANDINGS = ["proposed", "accepted", "superseded", "invalidated", "unverified"] as const;
@@ -71,18 +73,23 @@ export type HostKinds = Record<Kind, { text: string; standing: typeof STANDINGS[
   { memory_document: { bytes?: string }; memory_secret: { text: string }; memory_record: { text: string }; memory_edge: { edge: string; live: boolean; level: Level; from?: string[]; to?: string[]; from_outside?: string; to_outside?: string; origin: string } };
 /** Columns the host knows to be UTC where their text does not say so. Without that, a row with such a date stays with the host. */
 type Utc = { utc?: string[] };
+/**
+ * The other way round for `from`, `to` and `about`: which rows of the table name this one, whether it exists or not. Each answer is the columns and
+ * what they hold, and any of them will do. One too many costs a read. One too few would leave a row as it was, so where it cannot be told, give undefined, and the whole scope is carried.
+ */
+export type Names = (row: Identity) => Row[] | undefined;
 export type TablePlan =
   | Utc & { as: "entry"; kind: Kind; key: string[]; says: string[]; from: string; to?: string; successor?: string; /** The column a successor is named by, when it is not the key. */ successorBy?: string; standing?: (r: Row) => string | undefined;
       /** The column that holds the body of a document, and the one with its SHA-256 in hex. A row whose body is missing or is another stays with the host. */ bytes?: { body: string; digest: string };
-      level: Level; /** Rows that need more than their table does. */ closed?: (r: Row) => boolean; /** Another row this one repeats something of. It is never more open than that one. */ about?: (r: Row) => End | undefined }
-  | Utc & { as: "edge"; key: string[]; from: (r: Row) => End; to: (r: Row) => End; edge: (r: Row) => string; at?: string; level: Level; /** False for a tie the host has ended but keeps. */ live?: (r: Row) => boolean }
+      level: Level; /** Rows that need more than their table does. */ closed?: (r: Row) => boolean; /** Another row this one repeats something of. It is never more open than that one. */ about?: (r: Row) => End | undefined; names?: Names }
+  | Utc & { as: "edge"; key: string[]; from: (r: Row) => End; to: (r: Row) => End; edge: (r: Row) => string; at?: string; level: Level; /** False for a tie the host has ended but keeps. */ live?: (r: Row) => boolean; names?: Names }
   | { as: "held"; key: string[]; why: string };
 export type Plan = Record<string, TablePlan>;
 export type Carried = { identity: Identity; digest: string; origin: string; row: Row; plan: TablePlan };
 export type Finding = { row: string; what: string };
 /** A row that stays with the host, and why. */
 export type Held = { row: Carried; why: string; /** What it would be called here. None for a table that is not carried at all. */ key?: string; /** What it reads as from now on if it was carried before. */ standing: "superseded" | "unverified" };
-export type Snapshot = { scope: string; rows: Carried[]; tables: Record<string, { rows: number; digest: string; as: "entry" | "edge" | "held"; why?: string }>; /** Tables of the host that its plan does not know. */ unplanned: { table: string; rows: number }[]; digest: string };
+export type Snapshot = { scope: string; plan: Plan; /** What the host calls this state of its store. Only with that can the next carry be one of named rows. */ mark?: string; rows: Carried[]; tables: Record<string, { rows: number; digest: string; as: "entry" | "edge" | "held"; why?: string }>; /** Tables of the host that its plan does not know. */ unplanned: { table: string; rows: number }[]; digest: string };
 
 const name = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 /** Only ASCII, and no brace or bracket inside a string, so stored text never reads as an embedded fact or a mark, and no normalization can change it. */
@@ -113,38 +120,113 @@ export const plain = (c: Cell | undefined) => c == null ? "" : c[0] === "x" ? Bu
 /** The very bytes of a cell that holds text or bytes. A number has none. */
 const bytesOf = (c: Cell | undefined) => c == null || c[0] === "i" || c[0] === "r" ? undefined : Buffer.from(c.slice(1), c[0] === "t" ? "utf8" : "base64");
 
-/** Everything the store holds in tables of these names, from one read transaction. A table the plan does not know is reported, never skipped. */
-export function readStore(path: string, scope: string, plan: Plan, mine: RegExp): Snapshot {
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    db.exec("BEGIN");
-    const found = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => String(r.name)).filter((t) => mine.test(t));
-    const out: Snapshot = { scope, rows: [], tables: {}, unplanned: found.filter((t) => !Object.hasOwn(plan, t)).map((table) => ({ table, rows: Number(db.prepare("SELECT count(*) AS n FROM " + name(table)).get()!.n) })), digest: "" };
-    for (const t of found) {
-      const how = plan[t];
-      if (!how) continue;
-      const columns = db.prepare("SELECT name FROM pragma_table_xinfo(?) WHERE hidden<>1 ORDER BY cid").all(t).map((r) => String(r.name));
-      // The table's own key, unless the plan names one.
-      const own = db.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk").all(t).map((r) => String(r.name)), key = how.key.length ? how.key : own;
-      if (!key.length) throw new Error(t + " has no key, so its rows cannot be told apart");
-      const read = db.prepare("SELECT " + columns.map((c, i) => "typeof(" + name(c) + ") AS t" + i + ", " + name(c) + " AS v" + i + ", CAST(" + name(c) + " AS BLOB) AS b" + i).join(", ") + " FROM " + name(t));
-      read.setReadBigInts(true);
-      const digests: string[] = [];
-      for (const r of read.iterate()) {
+/** What the host calls the state its store is in, read in the same transaction as the rows: the number of its last change, say. It must differ after every change to a table of the plan. */
+export type Marker = (db: DatabaseSync) => string;
+/** How many rows of the source were read, and what was looked up without an index, which reads the whole table each time. */
+export type Read = { rows: number; unindexed: string[] };
+type Table = { how: TablePlan; key: string[]; read: (where?: Row) => Generator<Carried> };
+/** The tables of these names that the plan knows, each with a way to read its rows. A table it does not know is reported, never skipped. */
+function tablesOf(db: DatabaseSync, scope: string, plan: Plan, mine: RegExp, count: Read = { rows: 0, unindexed: [] }): { tables: Map<string, Table>; unplanned: Snapshot["unplanned"] } {
+  const found = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => String(r.name)).filter((t) => mine.test(t)), tables = new Map<string, Table>();
+  for (const t of found) {
+    const how = plan[t];
+    if (!how) continue;
+    const columns = db.prepare("SELECT name FROM pragma_table_xinfo(?) WHERE hidden<>1 ORDER BY cid").all(t).map((r) => String(r.name));
+    // The table's own key, unless the plan names one.
+    const own = db.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk").all(t).map((r) => String(r.name)), key = how.key.length ? how.key : own;
+    if (!key.length) throw new Error(t + " has no key, so its rows cannot be told apart");
+    const all = "SELECT " + columns.map((c, i) => "typeof(" + name(c) + ") AS t" + i + ", " + name(c) + " AS v" + i + ", CAST(" + name(c) + " AS BLOB) AS b" + i).join(", ") + " FROM " + name(t), ready = new Map<string, StatementSync>();
+    const read = function* (where: Row = {}) {
+      const by = Object.keys(where), sql = all + (by.length ? " WHERE " + by.map((c) => name(c) + (where[c] === null ? " IS NULL" : "=?")).join(" AND ") : ""), given = by.flatMap((c) => { const x = value(where[c] ?? null); return x === null ? [] : [x]; });
+      let s = ready.get(sql);
+      if (!s) {
+        ready.set(sql, s = db.prepare(sql));
+        s.setReadBigInts(true);
+        if (by.length && db.prepare("EXPLAIN QUERY PLAN " + sql).all(...given).some((x) => String(x.detail).startsWith("SCAN"))) count.unindexed.push(t + " by " + by.join(", "));
+      }
+      // All at once for a lookup, since the same statement may be asked again before the last answer was used up.
+      for (const r of by.length ? s.all(...given) : s.iterate()) {
         const cells: Row = {};
         columns.forEach((c, i) => { cells[c] = cell(String(r["t" + i]), r["v" + i], r["b" + i]); });
-        const identity = { scope, table: t, id: key.map((k) => { if (!(k in cells)) throw new Error(t + " has no column " + k); return cells[k] ?? "n"; }) };
-        const origin = encoded(identity, cells), digest = sha256(origin);
-        digests.push(digest);
-        out.rows.push({ identity, digest, origin, row: cells, plan: how });
+        const identity = { scope, table: t, id: key.map((k) => { if (!(k in cells)) throw new Error(t + " has no column " + k); return cells[k] ?? "n"; }) }, origin = encoded(identity, cells);
+        count.rows++;
+        yield { identity, digest: sha256(origin), origin, row: cells, plan: how };
       }
-      out.tables[t] = { rows: digests.length, digest: sha256(digests.sort().join("\n")), as: how.as, ...(how.as === "held" ? { why: how.why } : {}) };
-    }
-    out.digest = digestOf({ scope, tables: out.tables, unplanned: out.unplanned });
-    db.exec("COMMIT");
-    return out;
-  } finally { db.close(); }
+    };
+    tables.set(t, { how, key, read });
+  }
+  return { tables, unplanned: found.filter((t) => !Object.hasOwn(plan, t)).map((table) => ({ table, rows: Number(db.prepare("SELECT count(*) AS n FROM " + name(table)).get()!.n) })) };
 }
+/** Opens the source for reading only, in one transaction. */
+function within<T>(path: string, read: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { db.exec("BEGIN"); const out = read(db); db.exec("COMMIT"); return out; } finally { db.close(); }
+}
+/** Everything the store holds in tables of these names, from one read transaction. */
+export const readStore = (path: string, scope: string, plan: Plan, mine: RegExp, mark?: Marker): Snapshot => within(path, (db) => {
+  const { tables, unplanned } = tablesOf(db, scope, plan, mine), out: Snapshot = { scope, plan, ...(mark ? { mark: mark(db) } : {}), rows: [], tables: {}, unplanned, digest: "" };
+  for (const [t, { how, read }] of tables) {
+    const digests: string[] = [];
+    for (const r of read()) { digests.push(r.digest); out.rows.push(r); }
+    out.tables[t] = { rows: digests.length, digest: sha256(digests.sort().join("\n")), as: how.as, ...(how.as === "held" ? { why: how.why } : {}) };
+  }
+  out.digest = digestOf({ scope, tables: out.tables, unplanned });
+  return out;
+});
+
+/** Why the short way is not safe. The whole scope is carried instead. */
+class Unsure extends Error {}
+/** Where the rows are, and how the host tells one state of them from another. */
+export type Source = { path: string; scope: string; plan: Plan; mine: RegExp; mark: Marker };
+/** The rows that were made, changed or deleted between two states of the source: every one of them, each by its table and whole key. */
+export type Named = { since: string; at: string; rows: Identity[] };
+/** What a row leads to: its successor and what it repeats, or the two ends of a tie. */
+const heirEnd = (r: Pick<Carried, "identity" | "row" | "plan">): End | undefined => { const p = r.plan, to = p.as === "entry" && p.successor ? r.row[p.successor] : undefined; return p.as !== "entry" || !plain(to) ? undefined : { table: r.identity.table, id: to!, ...(p.successorBy ? { by: p.successorBy } : {}) }; };
+/** The key of the successor a row names by its key. */
+const heirKey = (r: Pick<Carried, "identity" | "row" | "plan">) => { const e = heirEnd(r); return e && "table" in e && !e.by && r.plan.as === "entry" ? keyOf({ scope: r.identity.scope, table: e.table, id: [e.id] }, r.plan.kind) : undefined; };
+/** What a row is called here. Nothing for one that stays with the host. */
+const keyIn = (id: Identity, p: TablePlan, secret: string) => p.as === "edge" ? tieKey(id, secret) : p.as === "entry" ? keyOf(id, p.kind) : "";
+const endsOf = (r: Carried): End[] => { const p = r.plan; return (p.as === "edge" ? [p.from(r.row), p.to(r.row)] : p.as === "entry" ? [heirEnd(r), p.about?.(r.row)] : []).flatMap((e) => e ?? []); };
+/**
+ * The named rows, every row that names one of them however far off, and everything all of these lead to. What a row has to say here follows from itself and what it
+ * leads to and from nothing else, so nobody else's can have changed, and all of these can be worked out just as in a full carry. `asked` also has those that are not there.
+ */
+const readNamed = ({ path, scope, plan, mine, mark }: Source, named: Named, count: Read): { snap: Snapshot; asked: Identity[] } => within(path, (db) => {
+  // Another connection may still write while this one reads, and this one is not told. So it is asked again when this is over.
+  if (mark(db) !== named.at) throw new Unsure("the source moved after its changes were listed");
+  const { tables, unplanned } = tablesOf(db, scope, plan, mine, count), rows = new Map<string, Carried>(), asked = new Map<string, Identity>();
+  const look = (t: Table, where: Row): Carried[] => {
+    if (Object.values(where).some((c) => c?.[0] === "x")) throw new Unsure("a name that is no clean text cannot be looked up");
+    return [...t.read(where)].map((r) => { const me = identityText(r.identity), was = rows.get(me); if (!was) rows.set(me, r); return was ?? r; });
+  };
+  const back = [...named.rows];
+  for (const q of back) {
+    const me = identityText(q), t = tables.get(q.table);
+    if (asked.has(me)) continue;
+    asked.set(me, q);
+    if (q.scope !== scope) throw new Unsure("a row of another scope is named");
+    if (!t || q.id.length !== t.key.length) throw new Unsure("a row is named that no table of the plan can hold: " + me);
+    // A part "n" of a key stands for no value, and no row can name one that has such a part.
+    const id = q.id.map((x) => x === "n" ? null : x);
+    look(t, Object.fromEntries(t.key.map((k, i) => [k, id[i] ?? null])));
+    if (id.includes(null)) continue;
+    for (const [table, x] of tables) {
+      const { how } = x, where: Row[] = [], [only = null] = q.id;
+      if (how.as === "held") continue;
+      if (how.as === "entry" && how.successor && table === q.table) { if (how.successorBy) throw new Unsure(table + " names a successor by another column than its key"); if (q.id.length === 1) where.push({ [how.successor]: only }); }
+      if (how.as === "edge" || how.about) { const found = how.names?.(q); if (!found) throw new Unsure("the plan does not say which rows of " + table + " name another"); where.push(...found); }
+      for (const w of where) back.push(...look(x, w).map((r) => r.identity));
+    }
+  }
+  const ahead = new Set(rows.values());
+  for (const r of ahead) for (const e of endsOf(r)) {
+    if ("outside" in e) continue;
+    if (e.by) throw new Unsure("a row is named by another column than its key");
+    const t = tables.get(e.table), [k, more] = t?.key ?? [];
+    if (t && k !== undefined && more === undefined && !rows.has(identityText({ scope, table: e.table, id: [e.id] }))) for (const x of look(t, { [k]: e.id })) ahead.add(x);
+  }
+  return { snap: { scope, plan, mark: named.at, rows: [...rows.values()], tables: {}, unplanned, digest: "" }, asked: [...asked.values()] };
+});
 
 const MOMENT = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?)? ?(?:(Z)|([+-]\d{2}):?(\d{2})?)?$/i;
 /** A moment that does not say in which zone. */
@@ -158,7 +240,16 @@ export function instant(c: Cell | undefined, utc = false): string | undefined {
     return year < 1970 || year > 9000 ? undefined : at;
   } catch (e) { if (e instanceof AkbError) return undefined; throw e; }
 }
+const EPOCH = "1970-01-01T00:00:00.000Z";
+const dateOf = (p: TablePlan, row: Row, column: string | undefined) => column === undefined || p.as === "held" ? undefined : instant(row[column], p.utc?.includes(column));
 const readable = (s: string) => s.replaceAll("\0", " ").replaceAll("{{", "{ {").replace(/\[(?=unavailable)/g, "(");
+
+/** The same database, counting every row it hands out. */
+export function counting(driver: Driver): { driver: Driver; rows: () => number } {
+  let rows = 0;
+  const counted = (db: Sql): Sql => ({ all: async (q, p) => { const found = await db.all(q, p); rows += found.length; return found; }, script: (q) => db.script(q) });
+  return { rows: () => rows, driver: { ...driver, read: (fn) => driver.read((db) => fn(counted(db))), write: (fn) => driver.write((db) => fn(counted(db))) } };
+}
 
 type Host = Akb<HostKinds>;
 type Piece = { rev: number; layer: number; from: string; to: string };
@@ -172,17 +263,26 @@ export type Stand = { key: string; kind: string; title: string; audience: string
 /** A change of the carrier: "w" for one that wrote, "c" for one that closed. A closing says only who may read, not what is said, so it never counts as having written a row again. */
 type Use = "w" | "c";
 type Book = { seed: string; done: boolean; /** The use and id of every change set. */ ids: string[] };
-/** The digest of each row as the source held it at the last carry, by key. One that did not follow has a "-" before it. */
+/**
+ * The digest of each row as the source held it at the last carry, by key. Before it stand "-" for one that did not follow, "*" for one whose key, history and
+ * origin do not tell all there is to know of it, such as one that was changed here, and "^" for one that the library itself ties to its successor. After it stand the last
+ * version there was here and when that ends. A version never changes, so these and the "^" tell whether anyone touched the entry since, also where it is long over.
+ */
 type Ledger = { [key: string]: string };
+const bare = (was: string) => was.replace(/^[-*^]+|@.*$/g, ""), leftAt = (rev: number, to = "") => "@" + rev + (to === MAX_TIME ? "" : "/" + to);
 /** What a change to a record builds on, and whether that is in force. */
 type Base = { rev: number; live: boolean };
+/** Where the last carry ended, so that the next one can begin there. */
+type Mark = { /** The state of the source, in the host's words. */ mark: string; /** The last change of the AKB before this was written. While that carry ran, nobody else changed anything. */ seq: number; /** How many rows the ledger holds, and how many a part is meant for. */ rows: number; share: number;
+  /** When time alone next changes something, as when a row is over. */ until: string; /** Something that no row of the source stands for names others, and is not in force, so that the library does not tell whom it names. */ stray: boolean };
 type Standing = { space: string; secret: string; /** The first name for a secret that nobody has used. */ free: string | undefined; now: string; person: boolean; all: Map<string, Stand>;
   /** Who carries here, as the host says. Nothing in the store decides that. */ carrier: string;
   /** Records in this space that the carrier did not write or that do not hold together, records of others under a name of its secret, and changes a receipt names that are not its own. None of it counts. */ refused: Finding[]; /** Whether one of the carrier's own is among them, so that what it knew is not known. */ damaged: boolean;
   /** The receipts this actor began and never finished, with what was found of them. */ open: (Base & { key: string; book: Book })[]; /** Whether there is such a receipt, or a ledger that went back because someone undid the last one. Nobody can tell then which rows are out of date. */ unfinished: boolean;
   /** The carrier's own changes that count now, newest first. */ own: string[]; /** What became of each change to a row that the carrier sent in this space, by the first part of its key, which says what it was. */ sent: Map<string, string>;
   ledger: Ledger; /** Every part of the ledger, with what it says. No text for one that went back. */ parts: Map<string, Base & { text: string }>;
-  /** Entries the carrier made in any space, that no ledger there knows. */ made: { space: string; key: string }[] };
+  /** Entries the carrier made in any space, that no ledger there knows. */ made: { space: string; key: string }[];
+  /** The last event this knows of. */ seen: number; /** The record of where the last carry ended, if there is one. */ mark?: Base & { says?: Mark } };
 const inForce = (s: Stand, now: string) => s.pieces.some((p) => p.from <= now && now < p.to);
 /** The library does not edit an entry whose successor has taken over. */
 const frozen = (s: Stand, now: string) => !!s.successor && !s.pieces.some((p) => p.to > now);
@@ -191,38 +291,54 @@ const frozen = (s: Stand, now: string) => !!s.successor && !s.pieces.some((p) =>
 const openTo = (s: Stand) => s.kind === "memory_edge" ? String(s.data.level) : s.audience;
 const parse = (s: string): unknown => { try { return JSON.parse(s); } catch { return undefined; } };
 const fields = (x: unknown): Record<string, unknown> | undefined => typeof x === "object" && x !== null && !Array.isArray(x) ? x as Record<string, unknown> : undefined;
+/** Every entry a change set names: those it changes, and those it replaces. */
+const touchedBy = (ops: unknown[]) => ops.map(fields).flatMap((o) => [o, ...Array.isArray(o?.replaces) ? o.replaces.map(fields) : []]);
 function bookOf(text: string): Book | undefined { const x = fields(parse(text)); return typeof x?.seed === "string" && typeof x.done === "boolean" && Array.isArray(x.ids) && x.ids.every((i): i is string => typeof i === "string" && /^[wc]./.test(i)) ? { seed: x.seed, done: x.done, ids: [...x.ids] } : undefined; }
 function partOf(text: string): Ledger | undefined { const x = fields(parse(text)), out: Ledger = {}; for (const [k, v] of Object.entries(x ?? {})) { if (typeof v !== "string") return undefined; out[k] = v; } return x && out; }
+function markOf(text: string): Mark | undefined {
+  const x = fields(parse(text));
+  return typeof x?.mark === "string" && typeof x.seq === "number" && typeof x.rows === "number" && typeof x.share === "number" && typeof x.until === "string" && typeof x.stray === "boolean" ? { mark: x.mark, seq: x.seq, rows: x.rows, share: x.share, until: x.until, stray: x.stray } : undefined;
+}
+/** How many letters of its key's digest say in which part of the ledger a row stands, and the name of that part. So one new row changes one part and not all of them. */
+const lettersFor = (rows: number, share: number) => { let n = 0; while (rows / 16 ** n > share) n++; return n; }, partName = (secret: string, key: string, letters: number) => LEDGER + lettered(secret + "\n" + lettered(key).slice(0, letters));
+const markName = (secret: string) => MARK + lettered(secret);
+/** A name such as only the carrier gives, or that of a record. */
+const isCarried = (key: string) => key.startsWith("host.") || /\.[a-p]{40}$/.test(key);
+/** What an entry names. */
+const linksOf = (data: Json) => ["from", "to", "about"].flatMap((f) => { const x = data[f]; return Array.isArray(x) ? x.map(String) : []; });
 /** The run of a carry, and the runs `importRecords` gives its batches, on which it bases the keys it sends under. Only the carrier reads the seed. The name of a batch holds how many rows it has, so its run tells all its keys. */
 const runOf = (seed: string) => "carry-" + sha256(seed), batchOf = (seed: string, n: number, size: number) => sha256(seed + " " + n + " " + size), importRun = (author: string, seed: string, n: number, size: number) => "migration-" + digestOf([author, batchOf(seed, n, size)]);
 /** The key of any other change of a carry: "w-" or "c-" and what it is, and then what only the seed gives. So a key is the carry's own or it is not. */
 const sealed = (seed: string, what: string) => what + "-" + sha256(seed + " " + what), isSealed = (seed: string, key: string) => /^[wc]-/.test(key) && key === sealed(seed, key.slice(0, -65));
 const receiptKey = (seed: string, n: number) => RECEIPT + lettered(seed + " " + n);
 
+/** A dump asks nobody. So the library's own guard is asked first whether this space is still theirs, and it throws if not. */
+async function guard(kb: Host, actor: Actor, space: string) {
+  if (!kb.schema.canRead(actor.audience, "restricted")) throw new AkbError("DENIED", "only whoever may read everything carries, proves or closes");
+  await kb.list(actor, { spaces: [space], limit: 1 });
+}
 /** What one scope of the AKB holds. Only for whoever may read everything. The host says who carries: the store holds names that anyone could write. */
 async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.id): Promise<Standing> {
   const space = spaceOf(scope), now = new Date().toISOString();
-  if (!kb.schema.canRead(actor.audience, "restricted")) throw new AkbError("DENIED", "only whoever may read everything carries, proves or closes");
-  // A dump asks nobody. So the library's own guard is asked first whether this space is still theirs, and it throws if not.
-  await kb.list(actor, { spaces: [space], limit: 1 });
+  await guard(kb, actor, space);
   const { tables } = await kb.dump(), all = new Map<string, Stand>();
   const by = <T,>(list: T[] | undefined, key: (x: T) => unknown) => { const m = new Map<unknown, T[]>(); for (const x of list ?? []) { const k = key(x), l = m.get(k); if (l) l.push(x); else m.set(k, [x]); } return m; };
   const revs = by(tables.akb_revision, (r) => r.entry_id), pubs = by(tables.akb_publication, (p) => p.entry_id), heirs = by(tables.akb_successor, (s) => s.entry_id), sets = by(tables.akb_changeset, (c) => c.published_seq), names = new Map<unknown, string>(tables.akb_entry?.map((e) => [e.id, String(e.key)]));
   // A run, a name and a shape are what anyone may use. So a record counts only if the host's carrier wrote it, for nobody else to read, and a change only if a
   // record names its very id, the carrier sent it, and all of it lies in this space.
-  const uses = new Map<string, Use>(), open: Standing["open"] = [], refused: Finding[] = [], parts: Standing["parts"] = new Map(), ledger: Ledger = {}, explained = new Set<string>(), late = new Set<string>(), used = new Set<string>(), entries = tables.akb_entry ?? [], changes = tables.akb_changeset ?? [], ids = new Map(changes.map((c) => [String(c.id), c])), runs = by(changes, (c) => c.run);
+  const uses = new Map<string, Use>(), open: Standing["open"] = [], refused: Finding[] = [], parts: Standing["parts"] = new Map(), marks = new Map<string, NonNullable<Standing["mark"]>>(), ledger: Ledger = {}, explained = new Set<string>(), late = new Set<string>(), used = new Set<string>(), entries = tables.akb_entry ?? [], changes = tables.akb_changeset ?? [], ids = new Map(changes.map((c) => [String(c.id), c])), runs = by(changes, (c) => c.run);
   const authors = new Map(changes.map((c) => [c.id, c.author_kind === "agent" ? "" : String(c.author_id)]));
   /** How many rows one batch may have. */
   const sizes = Array.from({ length: BATCH }, (_, i) => i + 1);
   let secret = "", unfinished = false, damaged = false;
-  const owns = (c: typeof changes[number]) => { const ops = parse(String(c.ops)); return authors.get(c.id) === carrier && Array.isArray(ops) && ops.length > 0 && ops.map(fields).flatMap((o) => [o, ...Array.isArray(o?.replaces) ? o.replaces.map(fields) : []]).every((o) => o?.space === space); };
+  const owns = (c: typeof changes[number]) => { const ops = parse(String(c.ops)); return authors.get(c.id) === carrier && Array.isArray(ops) && ops.length > 0 && touchedBy(ops).every((o) => o?.space === space); };
   for (const e of entries) {
     const key = String(e.key);
     if (!SECRETS.includes(key) && e.kind !== "memory_record") continue;
     const versions = (revs.get(e.id) ?? []).map((v) => {
       const own = authors.get(v.changeset_id) === carrier && v.audience === "restricted", text = String(fields(parse(String(v.data)))?.text);
-      return { id: v.id, rev: Number(v.rev), own, text, book: own && key.startsWith(RECEIPT) ? bookOf(text) : undefined, part: own && key.startsWith(LEDGER) ? partOf(text) : undefined };
-    }).sort((a, b) => a.rev - b.rev), newest = versions.at(-1), last = versions.filter((v) => v.book ?? v.part).at(-1);
+      return { id: v.id, rev: Number(v.rev), own, text, book: own && key.startsWith(RECEIPT) ? bookOf(text) : undefined, part: own && key.startsWith(LEDGER) ? partOf(text) : undefined, mark: own && key.startsWith(MARK) ? markOf(text) : undefined };
+    }).sort((a, b) => a.rev - b.rev), newest = versions.at(-1), last = versions.filter((v) => v.book ?? v.part ?? v.mark).at(-1);
     for (const k of Object.keys(last?.part ?? {})) explained.add(String(e.space) + "/" + k);
     if (e.space !== space || !newest) continue;
     const live = new Set((pubs.get(e.id) ?? []).filter((p) => p.retired_seq === null && String(p.valid_to) > now).map((p) => p.revision_id)), stands = versions.filter((v) => live.has(v.id)).at(-1), said = stands ?? newest, base: Base = { rev: said.rev, live: !!stands };
@@ -231,10 +347,12 @@ async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.i
       if (e.kind !== "memory_secret" || !versions.some((v) => v.own)) { if (stands) refused.push({ row: key, what: "is a name for the secret of the carrier, and holds a record that is not the carrier's, so it counts for nothing" }); continue; }
       if (!said.own) throw new AkbError("CONFLICT", "the secret of this space is not the carrier's own; nothing here can be told as carried");
       secret ||= said.text;
-    } else if (stands && !(stands.book ?? stands.part)) {
+    } else if (stands && !(stands.book ?? stands.part ?? stands.mark)) {
       refused.push({ row: key, what: "is a record that the carrier did not write, or that does not hold together, so it counts for nothing" });
       // One that was the carrier's once is worse than a stranger's: what it said is lost until someone undoes the change.
-      if (last) damaged = true;
+      if (last && !last.mark) damaged = true;
+    } else if (last?.mark) {
+      marks.set(key, { ...base, ...(stands?.mark ? { says: stands.mark } : {}) });
     } else if (last?.part) {
       // Revisions only ever rise, so if a lower one is in force than the carrier wrote, someone undid the last ledger. What it said still counts, and the next carry writes it again.
       const back = stands?.rev !== last.rev;
@@ -286,7 +404,8 @@ async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.i
   }
   const own = [...uses.keys()].map((id) => ids.get(id)!).filter((c) => c.status === "published" && c.undone_seq === null).sort((a, b) => Number(b.published_seq) - Number(a.published_seq)).map((c) => String(c.id));
   const made = entries.filter((e) => !SECRETS.includes(String(e.key)) && e.kind !== "memory_record" && !explained.has(String(e.space) + "/" + String(e.key)) && (pubs.get(e.id) ?? []).some((p) => p.retired_seq === null) && (revs.get(e.id) ?? []).some((v) => Number(v.rev) === 1 && authors.get(v.changeset_id) === carrier)).map((e) => ({ space: String(e.space), key: String(e.key) }));
-  return { space, secret, free: SECRETS.find((k) => !used.has(k)), now, person: actor.kind === "human", all, carrier, refused, damaged, open, unfinished, own, ledger, parts, made, sent: new Map(changes.flatMap((c) => { const what = /^w-[0-9a-f]{64}(?=-)/.exec(String(c.idempotency_key))?.[0]; return what && owns(c) ? [[what, String(c.status)] as const] : []; })) };
+  const mark = marks.get(markName(secret));
+  return { space, secret, free: SECRETS.find((k) => !used.has(k)), now, person: actor.kind === "human", all, carrier, refused, damaged, open, unfinished, own, ledger, parts, made, seen: Number(tables.akb_event?.at(-1)?.seq ?? 0), ...(mark ? { mark } : {}), sent: new Map(changes.flatMap((c) => { const what = /^w-[0-9a-f]{64}(?=-)/.exec(String(c.idempotency_key))?.[0]; return what && owns(c) ? [[what, String(c.status)] as const] : []; })) };
 }
 
 /** How one source row has to stand in the AKB. */
@@ -304,7 +423,7 @@ export type Prepared = { wants: Map<string, Want>; findings: Finding[]; held: He
 function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Standing, "secret" | "all" | "now" | "person">): Prepared {
   const findings: Finding[] = [], stays = new Map<Carried, string>(), wants = new Map<string, Want>(), names = new Map(snap.rows.map((r) => [r, identityText(r.identity)]));
   const nameOf = (r: Carried) => names.get(r)!, note = (r: Carried, what: string) => { findings.push({ row: nameOf(r), what }); };
-  const at = new Map(snap.rows.map((r) => [nameOf(r), r])), keys = new Map(snap.rows.map((r) => [r, r.plan.as === "edge" ? tieKey(r.identity, secret) : r.plan.as === "entry" ? keyOf(r.identity, r.plan.kind) : ""]));
+  const at = new Map(snap.rows.map((r) => [nameOf(r), r])), keys = new Map(snap.rows.map((r) => [r, keyIn(r.identity, r.plan, secret)]));
   const keyFor = (r: Carried) => keys.get(r)!, rows = new Map(snap.rows.map((r) => [keyFor(r), r])), stand = (r: Carried) => all.get(keyFor(r));
   const others = new Map<string, Map<string, Carried[]>>();
   /** Every row an end may mean. */
@@ -317,7 +436,6 @@ function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Standing, "s
     return index.get(e.id) ?? [];
   };
   const where = (e: End) => { const found = answers(e); return found.length === 1 ? found[0] : undefined; };
-  const heirEnd = (r: Carried): End | undefined => { const p = r.plan, to = p.as === "entry" && p.successor ? r.row[p.successor] : undefined; return p.as !== "entry" || !plain(to) ? undefined : { table: r.identity.table, id: to!, ...(p.successorBy ? { by: p.successorBy } : {}) }; };
   const told = (e: End) => readable("outside" in e ? e.outside : identityText({ scope: snap.scope, table: e.table, id: [...e.by ? [e.by] : [], e.id] }));
   const said = (r: Carried) => r.plan.as === "entry" ? r.plan.says.map((c) => plain(r.row[c])).filter(Boolean).map(readable).join("\n\n") : "";
   const bodyOf = (r: Carried) => r.plan.as === "entry" && r.plan.bytes ? bytesOf(r.row[r.plan.bytes.body]) : undefined;
@@ -335,15 +453,15 @@ function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Standing, "s
   for (const r of snap.rows) {
     const p = r.plan;
     if (p.as === "held" || stays.has(r)) continue;
-    for (const e of p.as === "edge" ? [p.from(r.row), p.to(r.row)] : [heirEnd(r), p.about?.(r.row)]) {
-      const same = e ? answers(e) : [];
-      if (same.length < 2 || !e || !("by" in e)) continue;
+    for (const e of endsOf(r)) {
+      const same = answers(e);
+      if (same.length < 2 || !("by" in e)) continue;
       stays.set(r, "names a row by " + e.by + ", and more than one answers to it");
       for (const x of same) if (!stays.has(x)) stays.set(x, "shares its " + e.by + " with another row, and something names it by that");
     }
   }
-  const date = (r: Carried, column: string | undefined) => column === undefined || r.plan.as === "held" ? undefined : instant(r.row[column], r.plan.utc?.includes(column));
-  const began = (r: Carried) => (r.plan.as === "entry" ? date(r, r.plan.from) : undefined), begins = (r: Carried) => began(r) ?? "1970-01-01T00:00:00.000Z";
+  const date = (r: Carried, column: string | undefined) => dateOf(r.plan, r.row, column);
+  const began = (r: Carried) => (r.plan.as === "entry" ? date(r, r.plan.from) : undefined), begins = (r: Carried) => began(r) ?? EPOCH;
   /** When the source says a row stopped being true. */
   const over = (r: Carried) => r.plan.as === "entry" ? date(r, r.plan.to) : undefined;
 
@@ -416,7 +534,7 @@ function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Standing, "s
       const why = ends.find((e) => e.why)?.why, [a, b] = ends.map((e) => e.x);
       if (why) { stays.set(r, why); continue; }
       if (p.at && r.row[p.at] != null && !began) note(r, "has a date that is no date");
-      wants.set(me, { row: r, me, key, kind: "memory_edge", title: "Tie", audience: "restricted", told: strictest(p.level, ...ends.map((e) => e.level)), from: began ?? "1970-01-01T00:00:00.000Z", to: MAX_TIME, over: [], after: [a, b].flatMap((x) => x ? line(x) : []),
+      wants.set(me, { row: r, me, key, kind: "memory_edge", title: "Tie", audience: "restricted", told: strictest(p.level, ...ends.map((e) => e.level)), from: began ?? EPOCH, to: MAX_TIME, over: [], after: [a, b].flatMap((x) => x ? line(x) : []),
         data: { edge: readable(p.edge(r.row)), live: p.live?.(r.row) ?? true, level: strictest(p.level, ...[from, to].flatMap((e) => "outside" in e ? [e.level] : [])), ...(a ? { from: [keyFor(a)] } : { from_outside: told(from) }), ...(b ? { to: [keyFor(b)] } : { to_outside: told(to) }), origin: r.origin } });
       continue;
     }
@@ -466,18 +584,37 @@ const gone = (scope: string, wants: Map<string, Want>, held: Held[], { all, ledg
   return [...all.values()].filter((s) => s.pieces.length && !here.has(s.key) && (s.key in ledger || originOf(s)?.scope === scope)).map((s) => ({ key: s.key, row: rowOf(s, secret) }));
 };
 
+const startOf = (p: TablePlan, cells: Row) => dateOf(p, cells, p.as === "edge" ? p.at : p.as === "entry" ? p.from : undefined) ?? EPOCH;
+/** The plan of the row an entry was made from, if the key bears that out, with when it began and the key of what the source says replaced it. */
+function madeFrom(s: Stand, plan: Plan, secret: string): { start: string; heir?: string } | undefined {
+  const o = originOf(s), p = o && Object.hasOwn(plan, o.table) ? plan[o.table] : undefined;
+  if (!o || !p || rowOf(s, secret) !== identityText(o)) return undefined;
+  const heir = heirKey({ identity: o, row: o.cells, plan: p });
+  return { start: startOf(p, o.cells), ...(heir ? { heir } : {}) };
+}
+/** Whether `near` would find an entry to stand exactly as it does. */
+function isPlain(s: Stand, plan: Plan, secret: string): boolean {
+  const [p] = s.pieces, from = madeFrom(s, plan, secret);
+  return !!p && !!from && !s.foreign && s.pieces.length === 1 && p.layer === 0 && p.rev === s.last && s.base === s.last && p.from === from.start && (s.successor === undefined || s.successor === from.heir);
+}
+
 export type Receipt = { run: string; ids: string[]; pending: number };
 type Sent = { ids: string[]; pending: number };
 const REPLACED = "was replaced here, and the library edits nothing that was replaced. Undo what replaced it and carry again: ";
 /** Whether what was carried of a row that is held now is out of everyone's way. */
 const putAway = (h: Held, s: Stand) => openTo(s) === "restricted" && (s.foreign || s.kind === "memory_edge" || s.data.standing === h.standing);
+/** These entries with every tie that names one and every copy of what one says. */
+function around(all: Map<string, Stand>, keys: string[]): Set<string> {
+  const naming = new Map<string, string[]>(), out = new Set(keys);
+  for (const s of all.values()) for (const k of linksOf(s.data)) { const l = naming.get(k); if (l) l.push(s.key); else naming.set(k, [s.key]); }
+  for (const key of out) for (const n of naming.get(key) ?? []) out.add(n);
+  return out;
+}
 /** Closes entries to all but whoever sees everything, each together with every tie that names it and every copy of what it says, in one change. Gives those the library does not let anyone edit. */
 async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys: string[], opts: { run?: string; /** Called before anything is written. Gives the key to send it under. */ begin?: () => Promise<string>; /** What some of them read as from now on. */ standing?: Map<string, Held["standing"]> } = {}): Promise<Sent & { left: string[]; closed: string[] }> {
-  const naming = new Map<string, Stand[]>(), todo = new Set(keys), ops: Op<HostKinds>[] = [], left: string[] = [], done: Stand[] = [];
-  for (const s of all.values()) for (const f of ["from", "to", "about"]) for (const k of Array.isArray(s.data[f]) ? s.data[f] : []) naming.set(String(k), [...naming.get(String(k)) ?? [], s]);
-  for (const key of todo) {
+  const ops: Op<HostKinds>[] = [], left: string[] = [], done: Stand[] = [];
+  for (const key of around(all, keys)) {
     const s = all.get(key);
-    for (const n of naming.get(key) ?? []) todo.add(n.key);
     const standing = s?.foreign || s?.kind === "memory_edge" ? undefined : opts.standing?.get(key);
     if (!s?.pieces.length || openTo(s) === "restricted" && (standing === undefined || s.data.standing === standing)) continue;
     if (frozen(s, now)) { left.push(key); continue; }
@@ -488,7 +625,7 @@ async function shut(kb: Host, actor: Actor, { space, all, now }: Standing, keys:
   }
   if (!ops.length) return { ids: [], pending: 0, left, closed: [] };
   const idempotency_key = await opts.begin?.(), r = await kb.submit(actor, { reason: "close to all but whoever sees everything", ops, ...(opts.run ? { run: opts.run } : {}), ...(idempotency_key ? { idempotency_key } : {}) });
-  if (r.status === "published") for (const s of done) { if (s.kind === "memory_edge") s.data = { ...s.data, level: "restricted" }; s.audience = "restricted"; s.base = ++s.last; }
+  if (r.status === "published") for (const s of done) { if (s.kind === "memory_edge") s.data = { ...s.data, level: "restricted" }; s.audience = "restricted"; s.base = ++s.last; s.pieces = s.pieces.map((p) => ({ ...p, rev: s.last })); }
   return { ids: [r.id], pending: r.status === "published" ? 0 : 1, left, closed: done.map((s) => s.key) };
 }
 /** Closes one entry with everything that names it. The carrier leaves it closed, whatever the source says. */
@@ -498,11 +635,12 @@ export async function close(kb: Host, actor: Actor, carrier: Actor, scope: strin
 }
 
 export type Done = { receipts: Receipt[]; findings: Finding[]; held: Held[]; /** Rows that were changed or undone here since, and were left as they are. */ conflicts: Finding[]; /** Rows the source no longer has, which stay. */ gone: string[]; /** Rows that were undone here and are back, since the host asked for them. */ again: string[]; made: number; updated: number; closed: number; same: number };
+type Limits = { stop?: (step: number) => void; again?: string[]; lines?: number; share?: number };
 /**
  * Makes the AKB say what the source says, row by row, and touches nothing that says it already. So the same call goes on where a
  * stopped one left off. What a person undid here stays undone, unless `again` names the row. The secret stays when an import is taken back, or its ties would get new names.
  */
-export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, again = [], lines = LINES, share = SHARE }: { stop?: (step: number) => void; again?: string[]; lines?: number; share?: number } = {}): Promise<Done> {
+export async function carry(kb: Host, actor: Actor, snap: Snapshot, opts: Limits = {}): Promise<Done> {
   if (snap.unplanned.length) throw new Error("no plan for " + snap.unplanned.map((u) => u.table).join(", ") + "; nothing was carried");
   let is = await standing(kb, actor, snap.scope);
   const { space } = is, passed = is.secret || !is.free ? [] : SECRETS.slice(0, SECRETS.indexOf(is.free));
@@ -513,7 +651,128 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
     if (!is.secret) throw new Error("the secret needs someone whose changes count at once; nothing was carried");
   }
   if (is.damaged) throw new AkbError("CONFLICT", "a record of the carrier was changed by someone else or does not hold together, so nobody can tell what is its own. A person can undo that change: " + is.refused.map((r) => r.row).join(", "));
-  const { all, now, secret } = is, asked = new Set(again), wanted = new Set([...all.values()].filter((s) => s.undone && asked.has(rowOf(s, secret))));
+  return bring(kb, actor, is, snap, opts, passed);
+}
+
+/**
+ * What the library tells of one space since some event. It is a `clash` if anything there that the carrier keeps was changed, other than its own mark, and `stray` if something else there names others.
+ * This is not all there was. `changes` leaves out what is wholly over and got a correction or a successor, and `published` leaves out a change that also touches a space the
+ * carrier may not enter. So nothing rests on its silence: `near` compares each row with how the last carry left it, and `end` counts the events.
+ */
+async function since(kb: Host, actor: Actor, space: string, seq: number, key: string, rev: number): Promise<{ head: number; clash: boolean; stray: boolean }> {
+  const { head, changes, more } = await kb.changes(actor, { since: seq, spaces: [space], limit: LOOKED }), entry = (c: typeof changes[number]) => c.after ?? c.before;
+  // A record of someone else counts under whatever name, for a full carry refuses it.
+  const isKept = (c: typeof changes[number]) => isCarried(c.key) || entry(c)?.kind === "memory_record";
+  return { head, clash: more || changes.some((c) => isKept(c) && !(c.key === key && c.after?.rev === rev)), stray: changes.some((c) => { const e = entry(c); return !isKept(c) && (!e || linksOf(e.data).length > 0); }) };
+}
+
+/** What the AKB holds of these rows and of what stands in their place, and nothing else. Whatever is not just as the last carry left it is a reason to carry the whole scope. */
+async function near(kb: Host, actor: Actor, snap: Snapshot, asked: Identity[], named: Named, share: number): Promise<Standing & { mark: Base & { says: Mark } }> {
+  const space = spaceOf(snap.scope), now = new Date().toISOString(), record = async (key: string) => { const e = await kb.get(actor, key, { spaces: [space], kind: "memory_record", raw: true }); return e?.key === key ? { rev: e.rev, text: e.data.text } : undefined; };
+  let secret = "", mark: Base & { says: Mark } | undefined;
+  for (const k of SECRETS) {
+    const e = await kb.get(actor, k, { spaces: [space], kind: "memory_secret", raw: true }), key = e && markName(e.data.text), held = key ? await record(key) : undefined, says = held && markOf(held.text);
+    // Only the carrier can have written it, so it also vouches for the secret its name is made with.
+    const by = key && says ? await kb.trace(actor, key, { spaces: [space] }) : null;
+    if (e && held && says && by?.author === actor.id && !by.approved_by.length) { secret = e.data.text; mark = { rev: held.rev, live: true, says }; break; }
+  }
+  if (!mark) throw new Unsure("nothing here tells where the last carry ended");
+  // Whoever may not enter `main` is not told every name an entry holds.
+  if (actor.spaces && !actor.spaces.includes("main")) throw new Unsure("this actor is not told everything that an entry names");
+  // Asked before anything is read, so that whatever comes later counts as done meanwhile.
+  const { says } = mark, letters = lettersFor(says.rows, share), seen = (await kb.checkpoint())?.seq ?? 0;
+  // At the later state already: this very carry was done before.
+  if (says.mark !== named.since && says.mark !== snap.mark) throw new Unsure("the last carry ended at another state of the source than the changes begin at");
+  if (says.share !== share) throw new Unsure("the ledger is in parts of another size");
+  if (says.until <= now) throw new Unsure("time has changed something since the last carry");
+  const all = new Map<string, Stand>(), ledger: Ledger = {}, parts: Standing["parts"] = new Map(), looked = new Set<string>();
+  const source = new Map(snap.rows.map((r) => [keyIn(r.identity, r.plan, secret), r])), told = new Set(named.rows.map(identityText));
+  const keys = new Set([...source.keys(), ...asked.flatMap((id) => { const p = snap.plan[id.table]; return p ? [keyIn(id, p, secret)] : []; })]);
+  // Rows that stay with the host have no key.
+  keys.delete("");
+  for (const key of keys) {
+    const at = partName(secret, key, letters);
+    if (!looked.has(at)) {
+      looked.add(at);
+      const r = await record(at), part = r && partOf(r.text);
+      if (r && !part) throw new Unsure("a part of the ledger does not hold together");
+      if (r && part) { Object.assign(ledger, part); parts.set(at, { rev: r.rev, live: true, text: r.text }); }
+    }
+    const was = ledger[key], [v] = await kb.history(actor, key, { space });
+    if (was === undefined && v) throw new Unsure("something stands under the name of a row that was never carried");
+    if (was === undefined) continue;
+    const r = source.get(key);
+    if (r && r.digest !== bare(was) && !told.has(identityText(r.identity))) throw new Unsure("a row says something else than at the last carry and was not named");
+    if (!v || /^-?\*/.test(was)) throw new Unsure("a row was changed or undone here, or could not follow the source");
+    const s: Stand = { key, kind: v.kind, title: v.title, audience: v.audience, bare: !v.tags.length && !v.pinned, data: v.data, base: v.rev, last: v.rev, pieces: [], foreign: false, undone: false }, from = madeFrom(s, snap.plan, secret);
+    const e = from && await kb.get(actor, key, { spaces: [space], at: from.start, raw: true });
+    if (!from || !e || e.key !== key || e.rev !== v.rev || e.override || e.valid.from !== from.start || !was.endsWith(bare(was) + leftAt(v.rev, e.valid.to ?? MAX_TIME))) throw new Unsure("a row does not stand as the last carry left it");
+    s.pieces.push({ rev: v.rev, layer: 0, from: from.start, to: e.valid.to ?? MAX_TIME });
+    // A successor of what was over already changes nothing else about it. Reading the old name leads to it when it is in force: at once, now, or for good.
+    if (e.valid.to && !/^-?\^/.test(was)) for (const at of [e.valid.to, now, "9999-01-01T00:00:00.000Z"]) { const x = await kb.get(actor, key, { spaces: [space], at, raw: true }); if (x && x.key !== key) throw new Unsure("a row was replaced here since the last carry"); }
+    if (/^-?\^/.test(was)) {
+      if (!from.heir) throw new Unsure("a row does not say what replaced it");
+      if (r && heirKey(r) !== from.heir) throw new Unsure("the library keeps another successor than the source names now");
+      s.successor = from.heir;
+      // Nothing that is carried leads over a row that is gone.
+      if (r) keys.add(from.heir);
+    }
+    all.set(key, s);
+  }
+  const { head, clash, stray } = await since(kb, actor, space, says.seq, markName(secret), mark.rev);
+  if (clash) throw new Unsure("something that the carrier keeps here was changed since the last carry");
+  return { space, secret, free: undefined, now, person: actor.kind === "human", all, carrier: actor.id, refused: [], damaged: false, open: [], unfinished: false, own: [], sent: new Map(), ledger, parts, made: [], seen,
+    // Beside the mark itself something was done somewhere, and it may be an entry that is over and names others, of which nothing here tells.
+    mark: { ...mark, says: { ...says, stray: says.stray || stray || head !== says.seq + 1 } } };
+}
+/** Asked before the first change: what only a look at everything could answer. */
+async function mayBeShort(kb: Host, actor: Actor, { space, all, person }: Standing, { rows, share, stray }: Mark, wants: Map<string, Want>, shutting: string[]) {
+  let fresh = 0;
+  for (const w of wants.values()) {
+    const s = all.get(w.key);
+    if (!s) fresh++;
+    else if (!person && stricter(s.audience, w.audience)) throw new Unsure("something opens to more readers, and only the whole store tells whether a person was asked before");
+  }
+  if (lettersFor(rows + fresh, share) !== lettersFor(rows, share)) throw new Unsure("the ledger has grown and is parted anew");
+  if (shutting.length && stray) throw new Unsure("something is closed, and what names it cannot all be found");
+  for (const key of around(all, shutting)) {
+    if (all.get(key)?.kind === "memory_edge") continue;
+    const by = await kb.trace(actor, key, { spaces: [space] }), here = space + "/";
+    if (!by?.citation.startsWith(here + key + "@") || by.used_by.some((c) => c.startsWith(here) && !all.has(c.slice(here.length, c.lastIndexOf("@"))))) throw new Unsure("something is closed that is named by what the source no longer has, or that is not in force");
+  }
+}
+
+export type NamedDone = Done & { /** Why the whole scope was carried and not only the named rows. */ whole?: string; /** What was read of the source. */ read: Read };
+/**
+ * Carries the rows that changed between two states of the source, with all that touches them. It ends as a full carry would, by the same rules, and reads only what is
+ * concerned, with every version there ever was of it, in a process that stays open. A new one first loads the whole AKB. `held`, `gone` and the findings tell of the concerned rows alone. Wherever it is not certain
+ * of that, it carries the whole scope and says why in `whole`. What it cannot notice is a changed row that is missing from `named` and that no named row touches: that stays as it was here until a full carry.
+ * The last carry must have been one that knew the state of the source, so the first is always a full one. While the library keeps another successor of a row than the source names,
+ * every carry of that scope is a full one. So is the next one after anyone else did anything in the AKB while a carry ran, in whatever space.
+ */
+export async function carryNamed(kb: Host, actor: Actor, from: Source, named: Named, opts: Limits = {}): Promise<NamedDone> {
+  const read: Read = { rows: 0, unindexed: [] }, { path, scope, plan, mine, mark } = from;
+  await guard(kb, actor, spaceOf(scope));
+  try {
+    if (opts.again?.length) throw new Unsure("a row that was undone here is asked for by name");
+    if (actor.kind === "agent") throw new Unsure("an agent is not the carrier, whatever its id");
+    const { snap, asked } = readNamed(from, named, read);
+    if (snap.unplanned.length) throw new Unsure("the source has a table that the plan does not know");
+    const is = await near(kb, actor, snap, asked, named, opts.share ?? SHARE);
+    if (within(path, mark) !== named.at) throw new Unsure("the source moved while it was read");
+    return { ...await bring(kb, actor, is, snap, opts, [], is.mark.says), read };
+  } catch (e) {
+    // The library refuses an edit of what someone changed or replaced since it was read. A full carry goes on from there.
+    const whole = e instanceof Unsure ? e.message : e instanceof AkbError && (e.code === "STALE_BASE" || e.code === "SUPERSEDED") ? "a row was changed or replaced here while it was carried" : undefined;
+    if (whole === undefined) throw e;
+    const snap = readStore(path, scope, plan, mine, mark);
+    return { ...await carry(kb, actor, snap, opts), whole, read: { rows: read.rows + snap.rows.length, unindexed: read.unindexed } };
+  }
+}
+
+/** The carry itself, of a whole scope or, with where the last one ended, of what `near` found. */
+async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { stop, again = [], lines = LINES, share = SHARE }: Limits, passed: string[], last?: Mark): Promise<Done> {
+  const { space, all, now, secret } = is, asked = new Set(again), wanted = new Set([...all.values()].filter((s) => s.undone && asked.has(rowOf(s, secret))));
   for (const s of wanted) s.undone = s.foreign = false;
   const { wants, findings, held } = prepare(snap, is), left = gone(snap.scope, wants, held, is);
   findings.push(...is.refused, ...passed.map((row) => ({ row, what: "is a name for the secret of the carrier that was used before and is not in force, so the secret has another" })));
@@ -522,19 +781,23 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
   // A receipt is begun before the first change and gets the ids after the last, so one that was never finished tells that a carry was stopped.
   let step = 0, imports = 0, begun = false;
   const seed = randomBytes(32).toString("hex"), name = runOf(seed), book: Book = { seed, done: false, ids: [] };
-  const record = (key: string, says: Book | Ledger, at?: Base): Op<HostKinds> => { const data = { text: canonical(says) }; return at ? { op: "update", space, key, base: at.rev, ...(at.live ? {} : { valid: { from: now } }), set: { data } } : { op: "create", space, key, kind: "memory_record", title: "Record of the carrier", audience: "restricted", data }; };
-  const keep = async (ops: Op<HostKinds>[]) => { const r = await kb.submit(actor, { reason: "a record of the carrier", ops }); if (r.status !== "published") throw new Error("the records of the carrier need someone whose changes count at once"); };
+  const record = (key: string, says: Book | Ledger | Mark, at?: Base): Op<HostKinds> => { const data = { text: canonical(says) }; return at ? { op: "update", space, key, base: at.rev, ...(at.live ? {} : { valid: { from: now } }), set: { data } } : { op: "create", space, key, kind: "memory_record", title: "Record of the carrier", audience: "restricted", data }; };
+  // Every change of this carry is one event.
+  let events = 0;
+  const keep = async (ops: Op<HostKinds>[]) => { const r = await kb.submit(actor, { reason: "a record of the carrier", ops }); events++; if (r.status !== "published") throw new Error("the records of the carrier need someone whose changes count at once"); };
   const begin = async () => { if (!begun) await keep([record(receiptKey(seed, 0), book)]); begun = true; };
   const receipt = (use: Use, run: string, { ids, pending }: Sent) => { book.ids.push(...ids.map((id) => use + id)); const last = out.receipts.at(-1); if (last?.run === run) { last.ids.push(...ids); last.pending += pending; } else if (ids.length) out.receipts.push({ run, ids, pending }); };
 
   // First what fewer may read from now on, also where someone changed the text since. What was carried of a row that is held now is put away with it.
   const away = new Map(held.flatMap((h) => { const s = h.key === undefined ? undefined : all.get(h.key); return s?.pieces.length && !putAway(h, s) ? [[s.key, h.standing] as const] : []; }));
   const shutting = [...away.keys(), ...[...wants.values()].filter((w) => { const s = all.get(w.key); return w.audience === "restricted" && !!s?.pieces.length && stricter(w.audience, s.audience); }).map((w) => w.key)];
+  if (last) await mayBeShort(kb, actor, is, last, wants, shutting);
   for (let i = 0; i < shutting.length; i += BATCH) {
     stop?.(step);
     step++;
     const done = await shut(kb, actor, is, shutting.slice(i, i + BATCH), { run: name, begin: async () => { await begin(); return sealed(seed, "c-" + step); }, standing: away });
     out.closed += done.closed.length;
+    events += done.ids.length;
     receipt("c", name, done);
     for (const h of held) if (h.key !== undefined && done.left.includes(h.key)) findings.push({ row: identityText(h.row.identity), what: REPLACED + "audience" });
   }
@@ -542,6 +805,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
   const levels = new Map<string, number>();
   const level = (me: string): number => { let l = levels.get(me); if (l === undefined) { levels.set(me, 0); levels.set(me, l = 1 + Math.max(-1, ...(wants.get(me)?.after ?? []).map(level))); } return l; };
   const place = (w: Want) => [w.kind === "memory_edge" ? 1 : 0, level(w.me), all.has(w.key) || w.over.length ? 1 : 0] as const;
+  const byKey = new Map([...wants.values()].map((w) => [w.key, w]));
   const order = [...wants.values()].map((w) => ({ w, at: place(w) })).sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1] || a.at[2] - b.at[2] || (a.w.me < b.w.me ? -1 : 1)).map((x) => x.w);
   let part: Want[] = [];
   const entry = (w: Want) => ({ key: w.key, space, kind: w.kind, title: w.title, audience: w.audience, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, data: w.data }) as MigrationRecord<HostKinds>["entry"];
@@ -555,6 +819,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
     await begin();
     const batch = batchOf(seed, imports++, part.length), records = part.map((w): MigrationRecord<HostKinds> => ({ id: w.key, date: "1970-01-01", sources: evidence(w), entry: entry(w) }));
     const { digest } = await importRecords(kb, actor, batch, records), r = await importRecords(kb, actor, batch, records, { apply: digest }), results = r.results ?? [];
+    events += results.length;
     receipt("w", r.run, { ids: results.map((x) => x.id), pending: results.filter((x) => x.status !== "published").length });
     for (const w of part) stands(w, 1);
     out.made += part.length;
@@ -568,6 +833,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
     if (before !== undefined && before !== "published") { findings.push({ row: w.me, what: before === "pending" ? "waits for a person to agree" : "was put to a person before, and is " + before }); return false; }
     await begin();
     const sub: Submission<HostKinds> = { reason: "carry what the source says now", run: name, evidence: evidence(w), ops, idempotency_key: sealed(seed, what) }, r = await kb.submit(actor, sub), done = r.status === "published";
+    events++;
     if (!done) findings.push({ row: w.me, what: "waits for a person to agree" });
     receipt("w", name, { ids: [r.id], pending: done ? 0 : 1 });
     return done;
@@ -578,7 +844,16 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
       if (!w.over.length) { part.push(w); if (part.length === BATCH) await flush(); continue; }
       await flush();
       const replaces = w.over.map((key) => ({ space, key, base: all.get(key)?.base ?? 1 }));
-      if (await send(w, [{ op: "supersede", replaces, ...entry(w) }], 0)) { stands(w, 1); out.made++; }
+      if (await send(w, [{ op: "supersede", replaces, ...entry(w) }], 0)) {
+        stands(w, 1);
+        out.made++;
+        // The library ends what is replaced when its successor begins.
+        for (const key of w.over) {
+          const o = all.get(key), was = byKey.get(key);
+          if (o) { o.successor = w.key; o.pieces = o.pieces.map((p) => ({ ...p, to: p.to < w.from ? p.to : w.from })); }
+          if (was && w.from < was.to) was.to = w.from;
+        }
+      }
       continue;
     }
     // A successor that is made later in this same carry is not missing yet.
@@ -590,7 +865,7 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
     const set = { title: w.title, audience: w.audience, tags: [], pinned: false, data: { ...Object.fromEntries(Object.keys(s.data).map((f) => [f, null])), ...w.data } };
     const start = s.pieces.map((p) => p.from).sort()[0];
     if (await send(w, moved ? [...(start ? [{ op: "retire" as const, space, key: w.key, base: s.base, from: start }] : []), { op: "update", space, key: w.key, base: s.base, valid: { from: w.from, ...(w.to < MAX_TIME ? { to: w.to } : {}) }, set }] : [{ op: "update", space, key: w.key, base: s.base, correct: true, set }], s.last)) {
-      stands(w, s.last + 1);
+      stands(w, s.last + 1, s.successor);
       if (wanted.has(s)) out.again.push(w.me); else out.updated++;
     }
   }
@@ -600,17 +875,37 @@ export async function carry(kb: Host, actor: Actor, snap: Snapshot, { stop, agai
   const ops: Op<HostKinds>[] = [], rows: [key: string, digest: string][] = [];
   for (const b of [...is.open, ...begun ? [{ key: receiptKey(seed, 0), rev: 1, live: true, book }] : []])
     for (let n = 0; n === 0 || n * lines < b.book.ids.length; n++) { const says: Book = { seed: b.book.seed, done: true, ids: b.book.ids.slice(n * lines, (n + 1) * lines) }; ops.push(n ? record(receiptKey(b.book.seed, n), says) : record(b.key, says, b)); }
-  const heldAt = new Map([...[...wants.values()].map((w) => [w.key, w.row.digest] as const), ...held.flatMap((h) => h.key === undefined ? [] : [[h.key, h.row.digest] as const]), ...left.flatMap((g) => { const was = all.get(g.key)?.late ?? is.ledger[g.key]; return was === undefined ? [] : [[g.key, was.replace("-", "")] as const]; })]);
-  for (const [key, digest] of heldAt) { const s = all.get(key); if (s) rows.push([key, (s.pieces.length && digestIn(s) === digest ? "" : "-") + digest]); }
-  // By the first letters of a digest of the key, so that one new row changes one part and not all of them.
-  let letters = 0;
-  while (rows.length / 16 ** letters > share) letters++;
+  const heldAt = new Map([...[...wants.values()].map((w) => [w.key, w.row.digest] as const), ...held.flatMap((h) => h.key === undefined ? [] : [[h.key, h.row.digest] as const]), ...left.flatMap((g) => { const was = all.get(g.key)?.late ?? is.ledger[g.key]; return was === undefined ? [] : [[g.key, bare(was)] as const]; })]);
+  const stays = new Map(held.flatMap((h) => h.key === undefined ? [] : [[h.key, h] as const]));
+  for (const [key, digest] of heldAt) {
+    const s = all.get(key), w = byKey.get(key), h = stays.get(key);
+    if (s) rows.push([key, (s.pieces.length && digestIn(s) === digest ? "" : "-") + (isPlain(s, snap.plan, secret) && (w ? !differs(w, s).length : !h || putAway(h, s)) ? "" : "*") + (s.successor ? "^" : "") + digest + leftAt(s.last, s.pieces[0]?.to)]);
+  }
+  // Of the parts that were looked at, the rows nobody asked for stay as they are.
+  const total = last ? last.rows + rows.filter(([key]) => !(key in is.ledger)).length : rows.length, letters = lettersFor(total, share);
+  if (last) for (const [key, was] of Object.entries(is.ledger)) if (!all.has(key)) rows.push([key, was]);
   const split = new Map<string, Ledger>();
-  for (const [key, digest] of rows) { const at = LEDGER + lettered(secret + "\n" + lettered(key).slice(0, letters)); let p = split.get(at); if (!p) split.set(at, p = {}); p[key] = digest; }
+  for (const [key, digest] of rows) { const at = partName(secret, key, letters); let p = split.get(at); if (!p) split.set(at, p = {}); p[key] = digest; }
   for (const key of is.parts.keys()) if (!split.has(key)) split.set(key, {});
   for (const [key, p] of split) if (is.parts.get(key)?.text !== canonical(p)) ops.push(record(key, p, is.parts.get(key)));
   if (ops.length) await keep(ops);
+  if (snap.mark !== undefined && !is.refused.length) await end(snap.mark);
   return out;
+
+  /** Writes down where this carry ended. Not while a row waits for a person or has another successor here than in the source, or if anyone else did anything meanwhile, for the library does not tell the carrier of everything: then the next carry is a full one. */
+  async function end(mark: string) {
+    if ([...wants.values()].some((w) => !all.has(w.key))) return;
+    // What leads through a successor that only the library still knows, no look at the source would find.
+    if (snap.rows.some((r) => { const s = all.get(keyIn(r.identity, r.plan, secret)); return s?.successor !== undefined && s.successor !== heirKey(r); })) return;
+    const here = new Set([...byKey.keys(), ...stays.keys()]), times = [...snap.rows.flatMap((r) => (r.plan.as === "edge" ? [r.plan.at] : r.plan.as === "entry" ? [r.plan.from, r.plan.to] : []).map((c) => dateOf(r.plan, r.row, c))), ...[...all.values()].flatMap((s) => s.pieces.flatMap((p) => [p.from, p.to]))];
+    const until = times.reduce<string>((a, t) => t !== undefined && t > now && t < a ? t : a, last?.until ?? MAX_TIME), key = markName(secret), had = is.mark;
+    const seq = (await kb.checkpoint())?.seq ?? 0, stray = last?.stray || [...all.values()].some((s) => !here.has(s.key) && s.pieces.length > 0 && linksOf(s.data).length > 0 && openTo(s) !== "restricted" && !inForce(s, now));
+    if (seq !== is.seen + events) return;
+    const says: Mark = { mark, seq, rows: total, share, until, stray };
+    // Nothing new to say: then a repeat writes nothing, however much was done in other spaces. The next one sees by the old number that something was.
+    if (!events && had?.says && canonical({ ...says, seq: had.says.seq, stray: had.says.stray }) === canonical(had.says) && !(await since(kb, actor, space, had.says.seq, key, had.rev)).clash) return;
+    await keep([record(key, says, had)]);
+  }
 }
 
 export type Proof = { /** Something is proven, nothing is missing, changed or left over, no record is refused, no carry is unfinished, and no table that nobody planned for holds a row. What is held is still not proven. */ ok: boolean; /** How many rows stand exactly as the source implies. */ proven: number; /** A carry was stopped before its end, or its ledger was undone. */ unfinished: boolean; /** Tables with rows that nobody planned for. */ unplanned: { table: string; rows: number }[]; tables: Record<string, { source: number; /** Rows that stand exactly as the source implies. */ proven: number; /** Rows that stay with the host. Nothing is proven of them. */ held: number; digest: string; equal: boolean }>;
@@ -732,7 +1027,7 @@ export async function writeBack(kb: Host, actor: Actor, scope: string, db: Datab
     const s = all.get(key), o = s && originOf(s), row = s ? rowOf(s, secret) : key;
     if (s?.foreign && !s.undone) edited.push({ row, what: "was edited here, and the edit is not written" });
     if (was.startsWith("-")) left.push({ row, what: "was undone here, or said something else in the source at the last carry, so its older bytes here are not written" });
-    else if (!s?.pieces.length || !o || o.scope !== scope || digestIn(s) !== was || row !== identityText(o)) wrong.push(row);
+    else if (!s?.pieces.length || !o || o.scope !== scope || digestIn(s) !== bare(was) || row !== identityText(o)) wrong.push(row);
     else rows.push(o);
   }
   if (wrong.length) throw new AkbError("CONFLICT", "not what the last carry left here, so nothing was written: " + wrong.sort().join(", "));
