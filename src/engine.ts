@@ -2259,7 +2259,7 @@ export class Akb<K extends object = CoreKinds> {
     const pubs = group(await those("SELECT entry_id, revision_id, layer, valid_from, valid_to, published_seq, retired_seq FROM akb_publication", "entry_id", near)), after = group(await those("SELECT * FROM akb_successor", "entry_id", near)), byId = new Map(entries.map((e) => [e.id, e]));
     const first = new Map<string, string>(), broken: string[] = [];
     // One entry may have more than a page of history. (entry_id, rev) is unique on both databases.
-    async function* revisions() {
+    async function* revisions(): AsyncGenerator<{ r: RevisionRow; data: Json }[], void, void> {
       for (const part of since ? chunks(near) : [[]]) {
         const where = part.length ? `entry_id IN (${marks(part.length)})` : "1=1";
         let key: SqlValue[] = [];
