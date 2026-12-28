@@ -5,13 +5,14 @@ import { performance } from "node:perf_hooks";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Akb, sqlite, type Actor } from "../src/index.ts";
-import { HOST_SCHEMA, carry, counting, graph, keyOf, plain, prove, readStore, spaceOf, takeBack, ties, writeBack, type HostKinds, type Plan } from "../test/fixtures/host-memory.ts";
+import { HOST_SCHEMA, carry, carryNamed, counting, graph, keyOf, plain, prove, readStore, spaceOf, takeBack, ties, writeBack, type HostKinds, type Plan } from "../test/fixtures/host-memory.ts";
 const spaces = ["main", "project:*", "shared:*"], loader: Actor = { id: "host", kind: "system", audience: "restricted", spaces }, person: Actor = { id: "operator", kind: "human", audience: "restricted", roles: ["owner"], spaces }, SPACE = spaceOf("demo"), worker: Actor = { id: "worker", kind: "agent", audience: "personal", spaces: [SPACE] };
 const utc = ["made", "ended"];
 const PLAN: Plan = {
   demo_choices: { as: "entry", kind: "memory_decision", key: ["id"], says: ["body"], from: "made", to: "ended", successor: "next", standing: (r) => plain(r.state), level: "internal", utc },
   demo_notes: { as: "entry", kind: "memory_observation", key: ["id"], says: ["title", "body"], from: "made", to: "ended", level: "personal", closed: (r) => plain(r.owner) !== "all", utc },
-  demo_ties: { as: "edge", key: ["a", "b", "type"], from: (r) => ({ table: "demo_notes", id: r.a! }), to: (r) => ({ table: "demo_choices", id: r.b! }), edge: (r) => plain(r.type), at: "made", level: "personal", utc },
+  demo_ties: { as: "edge", key: ["a", "b", "type"], from: (r) => ({ table: "demo_notes", id: r.a! }), to: (r) => ({ table: "demo_choices", id: r.b! }), edge: (r) => plain(r.type), at: "made", level: "personal", utc,
+    names: ({ table, id: [id = null] }) => table === "demo_notes" ? [{ a: id }] : table === "demo_choices" ? [{ b: id }] : [] },
   demo_log: { as: "held", key: ["id"], why: "what was looked up says nothing itself" },
 };
 const W = "parcel courier refund invoice sample freezer label order carton pallet warranty voucher address licence audit supplier payroll roster safety recall batch solvent column vial".split(" ");
@@ -22,7 +23,8 @@ const tables = "CREATE TABLE demo_choices (id TEXT PRIMARY KEY, body TEXT, state
 /** One choice in five was replaced, and one of those by nothing that is there. One note in ten is over, and one in twenty is private. */
 function fill(path: string, N: number, share: { notes: number; ties: number; choices: number }) {
   const db = new DatabaseSync(path), n = { notes: Math.floor(N * share.notes), ties: Math.floor(N * share.ties), choices: Math.floor(N * share.choices) };
-  db.exec(tables + "BEGIN");
+  // What a host needs so that nobody reads a whole table to find who names a row.
+  db.exec(tables + "CREATE INDEX demo_ties_b ON demo_ties (b); CREATE INDEX demo_choices_next ON demo_choices (next); BEGIN");
   const choice = db.prepare("INSERT INTO demo_choices VALUES (?,?,?,?,?,?)"), note = db.prepare("INSERT INTO demo_notes VALUES (?,?,?,?,?,?,?)"), tie = db.prepare("INSERT INTO demo_ties VALUES (?,?,?,?)"), line = db.prepare("INSERT INTO demo_log VALUES (?,?)");
   for (let i = 0; i < n.choices; i++) choice.run("c" + i, words(60), i % 3 ? "accepted" : "proposed", day(i), null, i % 25 === 0 ? "gone" : i % 5 === 0 && i + 1 < n.choices ? "c" + (i + 1) : null);
   for (let i = 0; i < n.notes; i++) note.run("n" + i, words(6), i === 7 ? "a".repeat(600_000) : words(80), i % 20 === 3 ? "one" : "all", day(i), i % 10 === 9 ? day(i + 5) : null, i / 7);
@@ -32,6 +34,8 @@ function fill(path: string, N: number, share: { notes: number; ties: number; cho
   db.exec("COMMIT");
   return db;
 }
+/** This host counts its changes here. */
+const mark = (db: DatabaseSync) => String(db.prepare("PRAGMA user_version").get()?.user_version);
 /** Four notes, three ties and two choices in every ten rows, or eight ties for every note, as in a store that is mostly graph. The rest is a log. */
 const MIXED = { notes: .4, ties: .3, choices: .2 }, TIES = { notes: .1, ties: .8, choices: .08 };
 const size = (path: string) => [path, path + "-wal"].reduce((n, f) => n + (existsSync(f) ? statSync(f).size : 0), 0) / 1e6, peak = () => Math.round(process.resourceUsage().maxRSS / 1024);
@@ -73,17 +77,22 @@ try {
 
 /** What one process reports. */
 type Told = { ms: number; peak_mb: number; rows_read?: number; [more: string]: number | string | undefined };
-const NOTE = keyOf({ scope: "demo", table: "demo_notes", id: ["tn1"] }, "memory_observation"), QUERY = "refund parcel warranty";
+const ROW = { scope: "demo", table: "demo_notes", id: ["tn1"] }, NOTE = keyOf(ROW, "memory_observation"), QUERY = "refund parcel warranty";
 /** One step, as a host that starts anew for every command pays for it: from the start of the process to the answer. */
 async function step(what: string, to: string, from: string, share: number): Promise<Told> {
   const count = counting(sqlite(to)), kb = what === "start only" ? undefined : await Akb.open<HostKinds>(count.driver, { schema: HOST_SCHEMA }), more: { [name: string]: number | string } = {};
-  const need = (ok: unknown) => { if (!ok) throw new Error(what + ": no answer"); }, read = () => readStore(from, "demo", PLAN, /^demo_/), all = { spaces: [SPACE] };
+  const need = (ok: unknown) => { if (!ok) throw new Error(what + ": no answer"); }, read = () => readStore(from, "demo", PLAN, /^demo_/, mark), all = { spaces: [SPACE] };
   if (kb && what === "first carry") {
     const done = await carry(kb, loader, read(), { share });
     Object.assign(more, { made: done.made, held: done.held.length });
   } else if (kb && what === "carry one changed row, whole") {
     const done = await carry(kb, loader, read(), { share });
     need(done.updated === 1);
+  } else if (kb && what === "carry one changed row, by name") {
+    const done = await carryNamed(kb, loader, { path: from, scope: "demo", plan: PLAN, mine: /^demo_/, mark }, { since: "0", at: "1", rows: [ROW] }, { share });
+    if (done.whole) throw new Error("the whole scope was carried: " + done.whole);
+    need(done.updated === 1 && !done.read.unindexed.length);
+    more.source_rows = done.read.rows;
   } else if (kb && what === "make a search index") {
     const index = await kb.searchIndex(worker);
     if (!index) throw new Error("no index could be made");
@@ -135,18 +144,20 @@ else {
       fill(from, N, TIES).close();
       copyFileSync(from, moved);
       const db = new DatabaseSync(moved);
-      db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'");
+      db.exec("UPDATE demo_notes SET body=body||' again' WHERE id='n1'; PRAGMA user_version=1");
       db.close();
       console.log("\n" + N + " rows, " + Math.floor(N * TIES.ties) + " of them ties, " + size(from).toFixed(1) + " MB at the source. Each step in a new process: ms from its start to the answer");
       for (const share of [500, 100]) {
         const first = run("first carry", kb(share), from, share);
         if (!first) continue;
         first.akb_mb = +size(kb(share)).toFixed(1);
-        const copy = kb(share) + ".moved";
-        copyFileSync(kb(share), copy);
-        const before = size(copy), one = run("carry one changed row, whole", copy, moved, share);
-        if (one) one.grown_kb = Math.round((size(copy) - before) * 1000);
-        rmSync(copy);
+        for (const way of ["whole", "by name"]) {
+          const copy = kb(share) + ".moved";
+          copyFileSync(kb(share), copy);
+          const before = size(copy), one = run("carry one changed row, " + way, copy, moved, share);
+          if (one) one.grown_kb = Math.round((size(copy) - before) * 1000);
+          rmSync(copy);
+        }
       }
       const to = kb(500);
       if (existsSync(to)) {
