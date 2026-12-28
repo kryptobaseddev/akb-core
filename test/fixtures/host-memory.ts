@@ -846,11 +846,23 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
     receipt("w", name, { ids: [r.id], pending: done ? 0 : 1 });
     return done;
   };
+  /** Someone else was first, so the row stays as they left it. What follows it is made beside it and does not replace it. */
+  const leave = (w: Want, what: string) => {
+    const conflict = { row: w.me, what: "was changed, ended or replaced here while it was carried, so it stays as it is: " + what }, next = byKey.get(w.heir ?? "");
+    out.conflicts.push(conflict); findings.push(conflict);
+    if (next) next.over = next.over.filter((key) => key !== w.key);
+  };
+  /** Whether an entry still stands as this carry read or wrote it last. */
+  const still = async (s: Stand) => { for (const p of s.pieces) { const e = await kb.get(actor, s.key, { spaces: [space], at: p.from, raw: true }); if (!e || e.key !== s.key || e.rev !== p.rev || e.valid.from !== p.from || (e.valid.to ?? MAX_TIME) !== p.to) return false; } return true; };
   for (const w of order) {
     const s = all.get(w.key);
     if (!s) {
+      if (w.over.length) {
+        await flush();
+        // The library lets what has ended be replaced, and replacing names no period. So each is looked at once more, also one that needed no change or was changed a moment ago. Only an end set between this look and the change goes unseen.
+        for (const key of w.over) { const old = byKey.get(key), o = all.get(key); if (old && o && !await still(o)) leave(old, "supersession"); }
+      }
       if (!w.over.length) { part.push(w); if (part.length === BATCH) await flush(); continue; }
-      await flush();
       const replaces = w.over.map((key) => ({ space, key, base: all.get(key)?.base ?? 1 }));
       if (await send(w, [{ op: "supersede", replaces, ...entry(w) }], 0)) {
         stands(w, 1);
@@ -877,8 +889,7 @@ async function bring(kb: Host, actor: Actor, is: Standing, snap: Snapshot, { sto
     let done: boolean;
     try { done = await send(w, ops, s.last); } catch (e) {
       if (!wasLate(e)) throw e;
-      const conflict = { row: w.me, what: "was changed, ended or replaced here while it was carried, so it stays as it is: " + what.join(", ") };
-      out.conflicts.push(conflict); findings.push(conflict);
+      leave(w, what.join(", "));
       continue;
     }
     if (done) {
