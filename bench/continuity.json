@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "sections": [
+    { "id": "release.hold", "text": "Keep the east build offline until signing." }
+  ],
+  "east": {
+    "op": "create", "kind": "decision", "space": "project:east", "key": "release.plan", "title": "East plan",
+    "data": { "decision": "Prepare a preview.", "rationale": "Review pending." }
+  },
+  "west": {
+    "op": "create", "kind": "decision", "space": "project:west", "key": "release.plan", "title": "West plan",
+    "data": { "decision": "Publish a preview.", "rationale": "Review passed." }
+  },
+  "permit": {
+    "op": "create", "kind": "fact", "space": "project:east", "key": "access.permit",
+    "title": "Lavender", "data": { "value": "Guest" }
+  },
+  "winner": { "decision": "Pause the preview." },
+  "loser": { "decision": "Ship immediately." },
+  "replacement": {
+    "op": "supersede", "space": "project:east", "key": "release.review", "kind": "decision", "title": "Signing review",
+    "data": { "decision": "Keep the east build offline until signing.", "rationale": "The signature is missing." },
+    "replaces": [{ "key": "release.plan", "space": "project:east", "base": 2 }]
+  },
+  "expected": {
+    "source": "403579eb2eb7f3fd418f51ed953b70a8728b3f8c3cc7b0f45ee42b25abe4aa23",
+    "artifact": "db552f4b94c72cfe50774cbc4fdf1bbd7c59d47127ba0eb0deecb6e3e6cb5fbf",
+    "evidence": "release.hold@a2d42d3a4e53273db738529e6d929ee2b9aeab0a8735a51c7060a443d0e10c1a",
+    "conflict": "STALE_BASE",
+    "east": ["project:east/release.review@1", "Keep the east build offline until signing.", "The signature is missing."],
+    "west": ["project:west/release.plan@1", "Publish a preview.", "Review passed."],
+    "history": [
+      ["project:east/release.plan@2", "Pause the preview."],
+      ["project:east/release.plan@1", "Prepare a preview."]
+    ],
+    "revoked": null,
+    "unavailable": "STALE_BASE"
+  }
+}
