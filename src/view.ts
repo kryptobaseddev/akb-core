@@ -57,7 +57,7 @@ export type Flag = { kind: string; at: string; by: string; audience: string | nu
 export async function loadFlags(db: Db, keys?: string[], since?: { opened: Set<string>; closed: Set<string> }): Promise<Map<string, Flag[]>> {
   const out = new Map<string, Flag[]>();
   if (keys && !keys.length) return out;
-  for (const s of await db.all(`SELECT id, status, space, key, kind, at, actor_id, audience FROM akb_signal WHERE ${since ? "" : "status='open' AND "}key IS NOT NULL${keys ? ` AND key IN (${marks(keys.length)})` : ""} ORDER BY id`, keys)) {
+  for (const part of keys ? chunks(keys) : [undefined]) for (const s of await db.all(`SELECT id, status, space, key, kind, at, actor_id, audience FROM akb_signal WHERE ${since ? "" : "status='open' AND "}key IS NOT NULL${part ? ` AND key IN (${marks(part.length)})` : ""} ORDER BY id`, part)) {
     // As it was before those were opened and closed.
     if (since && (since.opened.has(s.id) || (s.status !== "open" && !since.closed.has(s.id)))) continue;
     const id = `${s.space}/${s.key}`, l = out.get(id), f = { kind: s.kind, at: s.at, by: s.actor_id, audience: s.audience };

@@ -400,7 +400,9 @@ export class Akb<K extends object = CoreKinds> {
     const byKey = async (where: string[], list: string[]) => {
       const news = list.filter((k) => !asked.has(`${where} ${k}`));
       for (const k of news) asked.add(`${where} ${k}`);
-      return news.length ? (await c.db.all(`SELECT id FROM akb_entry WHERE space IN (${marks(where.length)}) AND key IN (${marks(news.length)})`, [...where, ...news])).map((r) => r.id) : [];
+      const found: string[] = [];
+      for (const part of chunks(news)) for (const r of await c.db.all(`SELECT id FROM akb_entry WHERE space IN (${marks(where.length)}) AND key IN (${marks(part.length)})`, [...where, ...part])) found.push(r.id);
+      return found;
     };
     if (keys.length) ids = [...ids, ...await byKey(spaces, keys)];
     const read = new Set(ids);
@@ -1306,7 +1308,7 @@ export class Akb<K extends object = CoreKinds> {
   }
   /** The ids of those change sets of which this caller may see everything they say. What decides that is asked for together. */
   async #seen(c: Ctx, actor: Actor, sets: ChangeRow[]): Promise<Set<string>> {
-    const view = new View(c.schema), can = (a: string) => c.schema.canRead(actor.audience, a), all = sets.map((cs) => ({ cs, ops: parsed(cs.ops) })), out = new Set<string>(), names = new Map<string, { id: string; keys: string[] }[]>();
+    const view = new View(c.schema), whole = view.seesAll(actor), can = (a: string) => c.schema.canRead(actor.audience, a), all = sets.map((cs) => ({ cs, ops: parsed(cs.ops) })), out = new Set<string>(), names = new Map<string, { id: string; keys: string[] }[]>();
     // An erased part has lost its name, but not what the change did to it. Whoever could not read all that was erased, or where nobody can tell, does not hear of it.
     const gone = new Map<string, boolean>(), erased = async (cs: ChangeRow, space: string) => {
       const known = gone.get(`${cs.id} ${space}`);
@@ -1318,10 +1320,10 @@ export class Akb<K extends object = CoreKinds> {
     };
     // What was erased names no kind and no replacements any more. What was published may have been hidden since.
     const about = (cs: ChangeRow, o: ContentOp) => [...((o.op === "create" || o.op === "supersede") && o.kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])];
-    const standing = await this.#standing(c, all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(cs, o))));
+    const standing = await this.#standing(c, whole ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(cs, o))));
     // Each part also counts by its own versions, whatever the entry says today.
     const wrote = (cs: ChangeRow, o: ContentOp) => o.op === "update" && cs.status === "published";
-    const versions = await this.#versions(c, view.seesAll(actor) ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" ? [] : about(cs, o).flatMap((r) => { const id = standing.get(nameOf(r.space ?? MAIN, r.key))?.e.id; return id && "base" in r ? [{ cs, id, base: r.base, wrote: wrote(cs, o) }] : []; }))));
+    const versions = await this.#versions(c, whole ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" ? [] : about(cs, o).flatMap((r) => { const id = standing.get(nameOf(r.space ?? MAIN, r.key))?.e.id; return id && "base" in r ? [{ cs, id, base: r.base, wrote: wrote(cs, o) }] : []; }))));
     const open = async (cs: ChangeRow, ops: StoredOp[]): Promise<boolean> => {
       const made = new Map<string, { kind: string; audience?: string }>();
       for (const o of ops) {
@@ -1329,24 +1331,26 @@ export class Akb<K extends object = CoreKinds> {
         if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
         const first = o.op === "create" || o.op === "supersede" ? o : undefined, set = o.op === "update" ? o.set : undefined;
         if (!this.#may(actor, c.schema, o.space ?? MAIN)) return false;
+        if (whole) continue;
         let kind = first?.kind, audiences = [first?.audience ?? DEFAULT_AUDIENCE];
         for (const r of about(cs, o)) {
           const found = standing.get(nameOf(r.space ?? MAIN, r.key));
           // Perhaps an entry made earlier in this same change set.
-          if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audiences = [set?.audience ?? m.audience ?? DEFAULT_AUDIENCE]; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(cs, r.space ?? MAIN))) return false; continue; }
+          if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audiences = [set?.audience ?? m.audience ?? DEFAULT_AUDIENCE]; } else if (cs.status === "published" && !(await erased(cs, r.space ?? MAIN))) return false; continue; }
           const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
           // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
           if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
           const own = "base" in r ? versions(cs, e.id, r.base, wrote(cs, o)) : [];
-          if (held.some((p) => !can(p.audience)) || !own.every(can)) return false;
-          if (r === o && !first) { kind = e.kind; audiences = wrote(cs, o) && own.length ? own : [set?.audience ?? must(held[0], "a revision").audience]; }
+          // Where the version a part is about is not to be found, nobody can tell whose it was.
+          if (held.some((p) => !can(p.audience)) || ("base" in r && !own.length) || !own.every(can)) return false;
+          if (r === o && !first) { kind = e.kind; audiences = wrote(cs, o) ? own : [set?.audience ?? must(held[0], "a revision").audience]; }
         }
         if (first?.kind) made.set(`${o.space ?? MAIN}/${o.key}`, first);
         if (!audiences.every(can)) return false;
         if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) for (const a of audiences) if (!can(view.fieldAudience(c.schema.kind(kind), f, a))) return false;
         // Text names other entries too, and one of those may have been hidden since. Its author has read it already.
         const data = first?.data ?? set?.data;
-        if (kind && data && cs.author_id !== actor.id) names.set(o.space ?? MAIN, [...names.get(o.space ?? MAIN) ?? [], { id: cs.id, keys: [...refsIn(data), ...view.related(c.schema.kind(kind), data)] }]);
+        if (kind && data && cs.author_id !== actor.id) { const list = names.get(o.space ?? MAIN) ?? []; list.push({ id: cs.id, keys: [...refsIn(data), ...view.related(c.schema.kind(kind), data)] }); names.set(o.space ?? MAIN, list); }
       }
       return true;
     };
@@ -1362,7 +1366,7 @@ export class Akb<K extends object = CoreKinds> {
    * For anything else they are the base it names and, once published, what it took out of force. Asked for together, like `#standing`.
    */
   async #versions(c: Ctx, parts: { cs: ChangeRow; id: string; base: number; wrote: boolean }[]): Promise<(cs: ChangeRow, id: string, base: number, wrote: boolean) => string[]> {
-    const found = new Map<string, string[]>(), add = (name: string, audience: string) => { found.set(name, [...found.get(name) ?? [], audience]); };
+    const found = new Map<string, string[]>(), add = (name: string, audience: string) => { const list = found.get(name) ?? []; list.push(audience); found.set(name, list); };
     const ids = (wrote: boolean) => chunks([...new Set(parts.flatMap((x) => x.wrote === wrote ? [x.id] : []))]), bases = chunks([...new Set(parts.flatMap((x) => x.wrote ? [] : [x.base]))]);
     const sets = chunks([...new Set(parts.flatMap((x) => x.wrote ? [x.cs.id] : []))]), seqs = chunks([...new Set(parts.flatMap((x) => x.wrote ? [] : x.cs.published_seq ?? []))]);
     for (const part of ids(true)) for (const some of sets) for (const r of await c.db.all(`SELECT entry_id, changeset_id, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) AND changeset_id IN (${marks(some.length)})`, [...part, ...some])) add(`${r.entry_id} wrote ${r.changeset_id}`, r.audience);
@@ -1546,9 +1550,10 @@ export class Akb<K extends object = CoreKinds> {
       const out = [];
       for (let from = Math.min(before ?? LATEST, LATEST), more = isStaff(c.schema, actor); more;) {
         const part = await c.db.all("SELECT * FROM akb_changeset WHERE status='published' AND published_seq<? ORDER BY published_seq DESC LIMIT ?", [from, PART.changes]);
+        const seen = await this.#seen(c, actor, part.filter((r) => actor.kind !== "agent" || r.author_id === actor.id));
         for (const r of part) {
           from = must(r.published_seq, "a change");
-          if ((actor.kind === "agent" && r.author_id !== actor.id) || !(await this.#sees(c, actor, r))) continue;
+          if (!seen.has(r.id)) continue;
           const [event] = await c.db.all("SELECT at FROM akb_event WHERE seq=?", [from]);
           const { ops, evidence } = await this.#shown(c, actor, r);
           out.push({ id: r.id, seq: from, author: r.author_id, reason: r.reason, at: must(event, "a change").at, run: r.run, evidence, ops: dressed<K>(ops),

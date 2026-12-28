@@ -402,6 +402,21 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("a change whose versions are not to be found is not shown, and one that names very many entries is", async () => {
+    const driver = await make(), kb = await Akb.open<any>(driver), inside: Actor = { ...ed, audience: "internal" }, page = (body: string) => ({ op: "create", key: "a.page", kind: "article", title: "Page", data: { body } }) as Op;
+    const made = await as(kb, olivia)(page("On it.")), { id } = await as(kb, olivia)(change("a.page", 1, { title: "Page again" }));
+    /** A change set that no release files, put beside the others. */
+    const file = (as: string, more: Record<string, string | number | null>) => driver.write(async (db) => { const row = { ...(await db.all("SELECT * FROM akb_changeset WHERE id=?", [id]))[0]!, id: as, ...more } as Record<string, string | number | null>, names = Object.keys(row); await db.all(`INSERT INTO akb_changeset (${names.join(",")}) VALUES (${names.map(() => "?").join(",")})`, Object.values(row)); });
+    await file("no-version", {}); await file("no-base", { published_seq: made.seq!, ops: JSON.stringify([{ op: "retire", key: "a.page", base: 9 }]) });
+    for (const base of [2, 9]) await file(`waits-${base}`, { status: "pending", published_seq: null, ops: JSON.stringify([change("a.page", base, { title: "Other" })]) });
+    // More names than either database takes in one statement.
+    await file("many", { ops: JSON.stringify([page(Array.from({ length: 70_000 }, (_, i) => `{{b.k${i}}}`).join(" "))]) });
+    const ids = async (who: Actor) => [await kb.published(who), await kb.pending(who)].map((l) => l.map((c) => c.id).sort());
+    assert.deepEqual(await ids(inside), [[made.id, id, "many"].sort(), ["waits-2"]]);
+    assert.deepEqual(await ids(omar), [[made.id, id, "many", "no-base", "no-version"].sort(), ["waits-2", "waits-9"]]);
+    await kb.close();
+  });
+
   test("who changed an entry and why is told to whoever may see the whole change set", async () => {
     const kb = await open(), inside: Actor = { ...ed, audience: "internal" }, scribe: Actor = { ...bot, id: "scribe", audience: "restricted" }, rule = (key: string, title: string, statement: string, audience: string) => ({ op: "create", key, kind: "policy", title, audience, data: { statement } }) as Op;
     const { id } = await kb.submit(scribe, { reason: "Quarter plan", run: "run-7", evidence: [{ type: "document", ref: "memo-7" }], ops: [rule("yard.badge", "Visitor badges", "Everyone wears one.", "public"), rule("rate.card", "Pallet prices", "Fifty euro each.", "restricted")] });
