@@ -1114,9 +1114,10 @@ if (process.argv[2] === "--carry") {
 
   for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " does not replace a row that a person ended while its new successor was carried", async (t) => {
     const key = A.decision("D010"), heir = A.decision("D011"), row = identityText(id("project-a", "brain_decisions", "D010"));
-    // The person comes before the row is told that it was replaced, or after that and before its successor is made.
-    for (const named of [false, true]) for (const after of [false, true]) for (const from of ["2100-01-01T00:00:00.000Z", undefined]) {
-      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = [named ? "named" : "full", after ? "after" : "before", from ?? "now"].join(", ");
+    // The person comes before the row is told that it was replaced, or after that and before its successor is made. By then the row ends the day its successor
+    // begins, so only an earlier end changes it. A later one ends nothing, and the row is replaced as the source says.
+    for (const named of [false, true]) for (const [after, from, ends] of [[false, "2100-01-01T00:00:00.000Z", true], [false, undefined, true], [true, "2026-03-15T00:00:00.000Z", true], [true, "2100-01-01T00:00:00.000Z", false], [true, undefined, false]] as const) {
+      const kb = await open(t, make), s = watched("project-a"), submit = kb.submit.bind(kb), what = [named ? "named" : "full", after ? "after" : "before", from ?? "now"].join(", "), told = ends ? [row] : [], tied = ends ? undefined : heir;
       await carry(kb, loader, s.read());
       const since = s.at(), stands = async () => Object.fromEntries(Object.entries(await kept(kb)).filter(([k]) => !k.startsWith("host.")));
       let left: Awaited<ReturnType<typeof stands>> | undefined;
@@ -1132,18 +1133,18 @@ if (process.argv[2] === "--carry") {
       const names = s.named(since), next = () => named ? carryNamed(kb, loader, s.from, names) : carry(kb, loader, s.read());
       const done = await next(), then = await stands();
       assert.ok(left, what);
-      assert.deepEqual([done.made, done.updated, done.conflicts.map((c) => c.row)], [1, after ? 1 : 0, [row]], what);
-      // The successor stands by itself, and everything else is as the person left it: the library ties no successor to the row.
+      assert.deepEqual([done.made, done.updated, done.conflicts.map((c) => c.row)], [1, after ? 1 : 0, told], what);
+      // The successor stands by itself, and everything else is as the person left it. The library ties the two only if the person ended nothing.
       const { [heir]: made, ...others } = then;
-      assert.deepEqual([made?.live.length, made?.heir, others[key]?.heir, others], [1, undefined, undefined, left], what);
-      assert.equal(await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }), null, what);
+      assert.deepEqual([made?.live.length, made?.heir, others], [1, undefined, { ...left, [key]: { ...left[key], heir: tied } }], what);
+      assert.equal((await kb.get(loader, key, { spaces: [A.space], at: "2120-01-01T00:00:00.000Z" }))?.key, tied, what);
       const again = await next();
-      assert.deepEqual([again.made, again.updated, again.closed, again.conflicts.map((c) => c.row)], [0, 0, 0, [row]], what);
+      assert.deepEqual([again.made, again.updated, again.closed, again.conflicts.map((c) => c.row)], [0, 0, 0, told], what);
       assert.deepEqual(await stands(), then, what);
       const head = await kb.head();
       assert.deepEqual([(await next()).receipts, await kb.head()], [[], head], what);
       const proof = await prove(kb, loader, s.read());
-      assert.deepEqual([proof.ok, proof.missing, proof.changed.map((c) => c.row)], [false, [], [row]], what);
+      assert.deepEqual([proof.ok, proof.missing, proof.changed.map((c) => c.row)], [!ends, [], told], what);
       assert.deepEqual(await kb.verifyIntegrity(), []);
     }
   });
