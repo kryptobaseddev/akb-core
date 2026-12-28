@@ -6,7 +6,7 @@ import { LATEST } from "./limits.ts";
 import { ERASED, ERASED_KEY, KEY, SALT_ITEM, typeOf } from "./names.ts";
 import { PAST_CORES, type Schema } from "./schema.ts";
 import { marks, parsed, type Db, type RowOf } from "./sql.ts";
-import { sha256 } from "./util.ts";
+import { must, sha256 } from "./util.ts";
 import { View, identityOf, referencesOf } from "./view.ts";
 
 export type Logged = { e: Omit<Tables["akb_event"], "details" | "prev_hash" | "hash">; d: EventDetails };
@@ -111,8 +111,9 @@ export async function recheck(db: Db, schema: Schema, log: Logged[], held: Held,
     // Erasing empties only what wrote to a space that can be erased and, once published, to an entry it erased.
     if (cs.erased) say(!fixed(about.get(cs.id)?.find((x) => x.d.spaces)), what);
     if (cs.erased && done) say([...done.d.entries ?? [], ...Object.keys(done.d.states ?? {})].some((id) => wiped.has(id)), what);
-    const covered = log.findLast((x) => x.d.sets?.[cs.id]) ?? about.get(cs.id)?.findLast((x) => x.d.row);
-    if (covered && cs.erased && !saltOf(cs) && wiped8 > covered.e.seq) unvouched.push(`${what}: erased with its reviews, and the log does not say what was left; ${MAYBE}`);
+    // Only an old erasure could have removed the salt without saying what was left.
+    const covered = cs.erased && wiped8 && !saltOf(cs) ? log.findLast((x) => x.d.sets?.[cs.id]) ?? about.get(cs.id)?.findLast((x) => x.d.row) : undefined;
+    if (covered && wiped8 > covered.e.seq) unvouched.push(`${what}: erased with its reviews, and the log does not say what was left; ${MAYBE}`);
     else if (hash) say(setLeft(cs, reviews.get(cs.id) ?? []) === hash, what);
     else if (rows.length) { const now = filedRow(cs); say(rows.every((r) => r === now), what); }
     else if (cs.erased || first) older.change_sets++;
@@ -163,6 +164,7 @@ export async function recheck(db: Db, schema: Schema, log: Logged[], held: Held,
       }
       if (r.erased_at) say(r.tags === "[]" && r.salt === "" && (!!wiped.get(r.entry_id)?.has(r.erased_at) || since !== undefined), what);
       if (!kind || !e) continue;
+      must(data, "a text");
       const want = r.erased_at ? [] : referencesOf(view, kind, data, r.audience).map((f) => `${f.audience} ${f.key}`), got = refs.get(r.id) ?? none;
       // Older releases also kept what only looks like a key.
       if (want.length || got.size) say(want.every((f) => got.has(f)) && [...got].every((f) => want.includes(f) || !KEY.test(f.slice(f.indexOf(" ") + 1))), `references of ${r.id}`);
