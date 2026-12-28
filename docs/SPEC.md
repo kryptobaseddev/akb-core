@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Describes release 0.11.0 · December 2026
+Describes release 0.12.0 · December 2026
 
 ## 1. What AKB is
 
@@ -268,7 +268,7 @@ The read guard refuses a change set built on a revision that has been overtaken.
 - `add` appends to a list, and needs nothing read. Additions from several callers are all kept.
 - The value, unit and wording of a fact are one part, so half of one is never joined to half of another.
 - A value written back in words where the entry embeds a fact keeps the tie to that fact. An edit that would lose the tie is refused, unless `distinct_from` names the fact.
-- A call repeated under its `idempotency_key` answers as it did the first time, and says what became of it since.
+- Repeating a submission under its `idempotency_key` returns the original change and its current status. A published change returns its original revision citations only if it has not been erased and the caller may still see the whole change. AKB uses the name index when the submission wrote a single entry. It reads permissions in batches within the transaction and discards them after each check.
 - This holds for `write`, `akb_write` and `akb write`: they replace only what the caller was shown in full or names by revision, and naming a revision counts as having read it. `learn` replaces what the entry says, read or not, and says so. `submit` checks that `base` is the current revision, not that anyone read it.
 - After a change, `write` names the entries that show the new value, those that rest on it, and those whose text still says the old one.
 - `restore` writes what an earlier revision said as a new one. It is judged like any change.
@@ -587,13 +587,11 @@ The README has timings. `AGENTS.md` lists what to build next.
 
 ### Measuring a shipped reference
 
-`node --no-warnings bench/reference.ts 20` after a build compares fresh Node processes for empty startup, direct text extraction and verified lookup. Supply a template path as the last argument to use actual sections. The benchmark checks IDs, exact text and deterministic rebuilds. The warm timings reuse the verified source digest.
+After a build, `node --no-warnings bench/reference.ts 10` compares fresh Node startup, direct text extraction and verified lookup. Append a template path to use your own sections. The [0.12.0 reference code at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812) ran on Linux with Node 24.24.0. All 15 synthetic IDs and texts matched direct extraction. Reversing input order produced the same 67,356-byte JSON artifact from 66,914 bytes of source.
 
-For the public CLEO template at `c04cc16a7c`, all 15 IDs and section texts matched direct extraction. Reversing the input order produced the same 73,370-byte artifact from 73,927 bytes of source. The source SHA-256 was `5e468b4f17b4f8e814940e7bb022384d7de1578571d3bb45880fbc615091f84c`.
+With 10 fresh processes per mode, median and p95 times were 15.8871 and 19.8691 ms for bare Node, 16.0176 and 18.6450 ms for direct extraction and 22.7140 and 25.9157 ms for verified lookup including source hashing. Median peak memory was 40.7617, 40.8828 and 46.5469 MiB respectively.
 
-With 20 fresh Node 26.12.1 processes per mode and a warm filesystem, median and p95 startup through first answer were 90.85 and 95.86 ms for direct extraction, and 96.26 and 100.28 ms for verified lookup including source hashing. Bare Node took 89.04 and 105.61 ms. Median peak memory was 37.17 MiB for bare Node, 37.58 MiB for direct extraction and 44.22 MiB for verified lookup.
-
-Warm medians of batch averages were 2.4554 µs per text scan, 0.0225 µs per exact lookup with a verified digest already in memory, 2.2558 µs per offline search and 203.6 µs per in-memory build. Only the warm scan and exact lookup show a ratio of about 109×. The experiment excludes a cached map baseline, Git calls, network access and SQLite writes.
+Warm medians of batch averages were 3.6574 µs for a text scan, 0.0273 µs for exact lookup with a verified digest in memory, 7.7273 µs for offline search and 139.6537 µs for an in-memory build through the package root. The experiment excludes a cached map baseline, Git calls, network access and database operations. The [0.11.0 measurements](UPGRADE.md#measuring-the-upgrade) used a different source and runtime.
 
 ### Known limits
 

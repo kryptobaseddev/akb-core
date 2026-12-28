@@ -1,10 +1,22 @@
-# From 0.11 to the next release
+# From 0.12 to the next release
 
-Nothing in an existing program has to change. The database format and reference format stay the same.
+Nothing in an existing program has to change. The database format stays the same.
 
-- `@cleocode/akb-core/build-reference` is a new, self-contained entry with `buildReference` and `writeReference`. The main package still exports both, with identical output. Catch its errors by `code`: its `AkbError` is not the main package's class.
-- Using this subpath **does not stop a package manager from installing the package's dependencies**. If they conflict with yours, vendor `dist/build-reference.js` from the packed release instead of adding the dependency. Pin its SHA-256, keep the licence notices at the end of the file, and name it `.mjs` or place it under a `package.json` with `"type": "module"`.
-- `@cleocode/akb-core/engine-file` is new too: `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError` as one file, to vendor in the same way from `dist/engine-file.js`. Stores move freely between it and the main package of the same release. It has no `defineKind`: see [how to describe kinds with your own Zod](SPEC.md#the-engine-as-one-file).
+- `@cleocode/akb-core/engine-file` is new: `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError` as one file, for a host whose own dependencies conflict with ours. Vendor `dist/engine-file.js` like the reference builder: verify its SHA-256 against a trusted pin and keep the license notices. Stores move freely between it and the main package of the same release. It has no `defineKind`: see [how to describe kinds with your own Zod](SPEC.md#the-engine-as-one-file).
+
+# From 0.11 to 0.12
+
+Pin `npm install --save-exact @cleocode/akb-core@0.12.0`. Existing programs can keep their imports. Database format 2 and reference format 1 need no migration. Rebuild saved private search indexes on upgrade and rollback because the package version is part of their digest.
+
+- `@cleocode/akb-core/build-reference` exports `buildReference` and `writeReference` in one file that loads only Node built-ins. The main package still exports both, with identical output. Check `error.code` across the bundle boundary because the standalone builder has its own `AkbError` class. The reader at `@cleocode/akb-core/reference` still exports only `openReference`.
+- Installing the package still installs its dependencies. To avoid a conflict, copy `dist/build-reference.js` from the pinned tarball, verify its SHA-256 against a trusted pin and keep the license notices at the end of the file. Give it an `.mjs` extension or place it under a `package.json` with `"type": "module"`.
+- A retry that wrote one entry uses the entry name to find its original revisions. For a change with many entries, AKB checks visibility in batches within the caller's transaction. The caller must still be allowed to see the entire change to receive its citations.
+
+To roll back, import the builder functions from `@cleocode/akb-core` and pin `0.11.0`. If the host cannot install the dependencies, build in a separate environment. Verify the approved source, section IDs, text and artifact digest before switching readers.
+
+## Reference measurements for 0.12.0
+
+After a build, run `node --no-warnings bench/reference.ts 10`. In the [Linux CI run at `25c5b91`](https://github.com/kryptobaseddev/akb-core/actions/runs/52215420005/job/161468800812), all 15 synthetic sections matched direct extraction, and reversing their order produced identical bytes. With 10 fresh Node 24.24.0 processes per mode, median startup through first answer was 16.0176 ms for a direct scan and 22.7140 ms for verified lookup including source hashing. In a running process, a scan took 3.6574 µs and exact lookup with a verified digest took 0.0273 µs, measured as medians of batch averages. See [the full measurements](../README.md#read-only-references-in-0120) for peak memory, p95 and workload limits. These timings exclude database operations.
 
 # From 0.10 to 0.11
 
@@ -39,7 +51,7 @@ On an approved, linked project with a verified local backup, `cleo sync enable p
 
 Run `node --no-warnings bench/reference.ts 20` after building. Fresh-process results include Node startup and source hashing on the verified path. Repeated exact reads reuse a verified digest. The 0.11.0 run on the 15-section public CLEO reference at `c04cc16a7c` reproduced all IDs and text and produced identical bytes in reverse input order. With 20 fresh Node 26.12.1 processes per mode and a warm filesystem, median time was 89.04 ms for bare Node, 90.85 ms for a direct text read and 96.26 ms for verified lookup. Median peak memory was 37.17, 37.58 and 44.22 MiB respectively.
 
-Repeated in-memory scans took 2.4554 µs per call and exact lookup with the verified digest took 0.0225 µs. The 109× ratio applies only to those warm operations. Offline search took 2.2558 µs and an in-memory build took 203.6 µs. These medians of batch averages exclude comparison to a cached map, Git calls, network access and SQLite writes. See [the full measurements](../README.md#read-only-references-in-0110) for the cold p95 values. Earlier results follow under their release headings.
+Repeated in-memory scans took 2.4554 µs per call and exact lookup with the verified digest took 0.0225 µs. The 109× ratio applies only to those warm operations. Offline search took 2.2558 µs and an in-memory build took 203.6 µs. These medians of batch averages exclude comparison to a cached map, Git calls, network access and SQLite writes. See [the full measurements](https://github.com/kryptobaseddev/akb-core/blob/v0.11.0/README.md#read-only-references-in-0110) for the cold p95 values. Earlier results follow under their release headings.
 
 # From 0.9 to 0.10
 
