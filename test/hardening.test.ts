@@ -303,6 +303,22 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
+  test("what two add to the same entry at the same moment both stays", async () => {
+    const kb = await open(), bob: Actor = { ...bot, id: "bob", spaces: ["main"] }, valid = { from: "2097-01-01", to: "2098-01-01" }, source = "document:memo";
+    const nouns = ["pallet", "carton", "drum", "crate", "barrel", "sack", "roll", "tube"], says = { learn: (who: Actor, key: string, words: string) => kb.as(who).learn({ key, phrasings: [words], valid, source }), write: (who: Actor, key: string, words: string) => kb.as(who).write({ key, asked_as: [words], ...valid }, { source, why: "memo" }) };
+    for (const [n, [how, say]] of Object.entries(says).entries()) for (const [i, step] of (["_get", "history", "_versions", "_submitAll"] as const).entries()) {
+      const at = n * 4 + i, noun = nouns[at]!, key = `${noun}.weight`, [one, two] = [`heavy ${noun}`, `${noun} mass`], own = (kb[step] as (...a: unknown[]) => Promise<unknown>).bind(kb); await as(kb, olivia)(fact(key, 11 + at));
+      // The other one comes right after the first read of this kind, or right before the change is sent.
+      let met = false; const meet = async () => { if (!met) { met = true; await say(bob, key, one); } };
+      Object.assign(kb, { [step]: async (...a: unknown[]) => { if (step === "_submitAll") await meet(); const out = await own(...a); await meet(); return out; } });
+      // `write` leaves it to its caller to send a change again.
+      try { await say(bot, key, two).catch(async (e: unknown) => { assert.ok(how === "write" && e instanceof AkbError && e.code === "STALE_BASE", String(e)); await say(bot, key, two); }); }
+      finally { delete (kb as unknown as Record<string, unknown>)[step]; }
+      const [last] = await kb.history(olivia, key); assert.ok(met); assert.deepEqual([[...last!.data.phrasings].sort(), last!.data.value], [[one, two].sort(), 11 + at], `${how}, ${step}`);
+    }
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
   test("a refusal names the newest revision that everyone who hears it may read", async () => {
     const kb = await open(), put = as(kb, olivia), agent = as(kb, bot), v = (value: number, more: object = {}) => ({ data: { value }, ...more }), from = { valid: { from: "2097-01-01" } }, next = { valid: { from: "2098-01-01" } };
     await put(fact("fuel.cost", 11), fact("route.cost", 11), fact("toll.cost", 11, { audience: "public" })); const waits = await agent(change("toll.cost", 1, v(12), from)); assert.equal(waits.status, "pending");
@@ -359,20 +375,29 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
 
   test("a change is shown to whoever may read the versions it is about, for every audience", async () => {
     const order = ["guest", "public", "internal", "partner", "restricted"], reads = (who: string, a: string) => order.indexOf(who) >= order.indexOf(a), schema = project({ audiences: { partner: { includes: ["internal"] }, guest: {}, public: { includes: ["guest"] }, restricted: { includes: ["internal", "partner"] } } });
-    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(schema, clock), made: { id: string; from: string; to: string; part: string }[] = [];
+    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(schema, clock), made: { id: string; name: string; run: string; from: string; to: string; part: string }[] = [];
     for (const from of order) for (const to of order) if (from !== to) {
       const key = `${from}.${to}`, ops: [part: string, op: Op][] = [["create", fact(key, 1, { audience: from })], ["edit", change(key, 1, { data: { value: 2 } })], ["verify", { op: "verify", key, base: 2 }], ["move", change(key, 2, { audience: to, data: { value: 3 } })], ["retire", { op: "retire", key, base: 3 }]];
-      for (const [part, op] of ops) { t += 1000; made.push({ id: (await kb.submit(olivia, { reason: part, run: key, ops: [op] })).id, from, to, part }); }
+      for (const [part, op] of ops) { t += 1000; const name = `${key} ${part}`; made.push({ id: (await kb.submit(olivia, { reason: name, run: key, ops: [op] })).id, name, run: key, from, to, part }); }
     }
     t += 1000; const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())), { clock });
     const missing = (await refusal(kb.undo(ed, "none", "x"))).message;
-    for (const store of [kb, copy]) for (const audience of order) {
-      const who: Actor = { ...ed, id: `ed-${audience}`, audience }, staff = reads(audience, "internal"), want = made.filter((m) => staff && reads(audience, m.to) && (m.part === "move" || m.part === "retire" || reads(audience, m.from)));
-      assert.deepEqual((await store.published(who, { limit: 200 })).map((c) => c.id).reverse(), want.map((m) => m.id), audience);
-      const before = made.find((m) => m.part === "edit" && reads(audience, m.to) && !reads(audience, m.from)), after = made.find((m) => !reads(audience, m.to));
-      if (before) assert.equal((await refusal(store.undo(who, before.id, "x"))).message, missing, audience);
-      if (after) { const r = await store.undoRun(who, `${after.from}.${after.to}`, "x"); assert.deepEqual([r.undone, r.skipped], [[], []], audience); }
+    // Everything is gathered first and compared at once, by the reason each change was given, so that a difference tells which change, for whom and where.
+    const shown: Record<string, string[]> = {}, want: Record<string, string[]> = {}, called = (id: string) => made.find((m) => m.id === id)!.name;
+    const callers = [kb, copy].flatMap((store, i) => order.map((audience) => ({ store, audience, at: `${["store", "copy"][i]}, ${audience}`, who: { ...ed, id: `ed-${audience}`, audience } as Actor, sees: (m: typeof made[number]) => reads(audience, m.to) && (m.part === "move" || m.part === "retire" || reads(audience, m.from)) })));
+    for (const { store, audience, at, who, sees } of callers) {
+      const told = made.filter((m) => reads(audience, "internal") && sees(m));
+      shown[`${at}: published`] = (await store.published(who, { limit: 200 })).map((c) => c.reason).reverse(); want[`${at}: published`] = told.map((m) => m.name);
+      const past = shown[`${at}: history`] = [] as string[]; for (const run of new Set(made.map((m) => m.run))) past.push(...(await store.history(who, run)).flatMap((r) => r.reason ?? []).reverse());
+      want[`${at}: history`] = told.filter((m) => m.part !== "verify" && m.part !== "retire").map((m) => m.name);
     }
+    // One change of each sort that the caller may not see, and one run of them.
+    for (const { store, audience, at, who, sees } of callers) {
+      const undone = shown[`${at}: undone`] = [] as string[]; want[`${at}: undone`] = [];
+      for (const part of ["create", "edit", "verify", "move", "retire"]) { const m = made.find((x) => x.part === part && !sees(x)); if (m) { const said = await store.undo(who, m.id, "x").then(() => "undone", (e: Error) => e.message); if (said !== missing) undone.push(`${m.name}: ${said}`); } }
+      const run = made.find((m) => !reads(audience, m.to))?.run; if (run) { const r = await store.undoRun(who, run, "x"); undone.push(...[...r.undone, ...r.skipped.map((s) => s.id)].map((id) => `${called(id)}, by its run`)); }
+    }
+    assert.deepEqual(shown, want);
     for (const store of [kb, copy]) { assert.deepEqual(await store.verifyIntegrity(), []); await store.close(); }
   });
 
@@ -428,12 +453,32 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const file = (as: string, more: Record<string, string | number | null>) => driver.write(async (db) => { const row = { ...(await db.all("SELECT * FROM akb_changeset WHERE id=?", [id]))[0]!, id: as, ...more } as Record<string, string | number | null>, names = Object.keys(row); await db.all(`INSERT INTO akb_changeset (${names.join(",")}) VALUES (${names.map(() => "?").join(",")})`, Object.values(row)); });
     await file("no-version", {}); await file("no-base", { published_seq: made.seq!, ops: JSON.stringify([{ op: "retire", key: "a.page", base: 9 }]) });
     for (const base of [2, 9]) await file(`waits-${base}`, { status: "pending", published_seq: null, ops: JSON.stringify([change("a.page", base, { title: "Other" })]) });
+    await file("waits-guess", { status: "pending", published_seq: null, ops: JSON.stringify([change("a.page", 2, { title: "Other" }), { op: "verify", key: "a.page", base: 4 }]) });
     // More names than either database takes in one statement.
     await file("many", { ops: JSON.stringify([page(Array.from({ length: 70_000 }, (_, i) => `{{b.k${i}}}`).join(" "))]) });
     const ids = async (who: Actor) => [await kb.published(who), await kb.pending(who)].map((l) => l.map((c) => c.id).sort());
     assert.deepEqual(await ids(inside), [[made.id, id, "many"].sort(), ["waits-2"]]);
-    assert.deepEqual(await ids(omar), [[made.id, id, "many", "no-base", "no-version"].sort(), ["waits-2", "waits-9"]]);
+    assert.deepEqual(await ids(omar), [[made.id, id, "many", "no-base", "no-version"].sort(), ["waits-2", "waits-9", "waits-guess"]]);
     await kb.close();
+  });
+
+  test("a change set that goes on from a version it makes itself is shown like any other", async () => {
+    const kb = await open(project()), gus: Actor = { ...omar, id: "gus", audience: "internal" }, eve: Actor = { ...ed, id: "eve", audience: "public" }, mine: Actor = { ...ed, audience: "internal" }, open_ = { audience: "public" }, send = as(kb, mine);
+    const keys = ["verify", "retire", "update", "supersede", "shut", "guess"].map((k) => `${k}.fee`); await as(kb, olivia)(...keys.map((key) => fact(key, 11, open_)));
+    await kb.setSchema(olivia, project({ version: "1.0.1", approval: { knowledge: { approvers: 1, by: ["owner"] } } }));
+    const edit = (key: string, more: object = {}) => change(key, 1, { data: { value: 12 }, ...more }), stale = async (...ops: Op[]) => assert.deepEqual((await fails("STALE_BASE", send(...ops))).detail, { current: 1 });
+    const sees = async (id: string, want: boolean[]) => assert.deepEqual(await Promise.all([mine, gus, eve].map(async (who) => (await kb.pending(who)).some((x) => x.id === id))), want);
+    const then: Record<string, (base: number) => Op> = { "retire.fee": (base) => ({ op: "retire", key: "retire.fee", base }), "update.fee": (base) => change("update.fee", base, { data: { value: 13 } }), "supersede.fee": (base) => ({ ...fact("toll.new", 13, open_), op: "supersede", replaces: [{ key: "supersede.fee", base }] }) as Op };
+    // Only a confirmation names the version made here. Anything else names the one that was read.
+    for (const [key, op] of Object.entries(then)) { await stale(edit(key), op(2)); const { id, status } = await send(edit(key), op(1)); assert.equal(status, "pending"); await sees(id, [true, true, true]); }
+    const sure = (key: string, base: number): Op => ({ op: "verify", key, base }), { id } = await send(edit("verify.fee"), sure("verify.fee", 2)), shut = await send(edit("shut.fee", { audience: "internal" }), sure("shut.fee", 2));
+    await sees(id, [true, true, true]); await sees(shut.id, [true, true, false]);
+    await stale(sure("guess.fee", 2)); await stale(edit("guess.fee"), sure("guess.fee", 3));
+    // An entry made here has no version to have read.
+    const made = await send(fact("dusk.fee", 11, open_), change("dusk.fee", 0, { data: { value: 12 } }, { valid: { from: later } }), sure("dusk.fee", 7)); await sees(made.id, [true, true, true]);
+    const all = [id, shut.id, made.id]; for (const x of all) assert.equal((await kb.review(gus, x, "approve")).status, "published");
+    for (const who of [mine, gus, omar]) { const list = (await kb.published(who)).map((x) => x.id); assert.ok(all.every((x) => list.includes(x)), who.id); }
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
   test("who changed an entry and why is told to whoever may see the whole change set", async () => {

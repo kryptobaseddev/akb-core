@@ -1326,7 +1326,7 @@ export class Akb<K extends object = CoreKinds> {
     const wrote = (cs: ChangeRow, o: ContentOp) => o.op === "update" && cs.status === "published";
     const versions = await this.#versions(c, whole ? [] : all.flatMap(({ cs, ops }) => ops.flatMap((o) => o.op === "schema" ? [] : about(cs, o).flatMap((r) => { const id = standing.get(nameOf(r.space ?? MAIN, r.key))?.e.id; return id && "base" in r ? [{ cs, id, base: r.base, wrote: wrote(cs, o) }] : []; }))));
     const open = async (cs: ChangeRow, ops: StoredOp[]): Promise<boolean> => {
-      const made = new Map<string, { kind: string; audience?: string }>();
+      const made = new Map<string, { kind: string; audience?: string }>(), mine = new Map<string, string[]>();
       for (const o of ops) {
         // The rules themselves are for those who decide on them.
         if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
@@ -1341,12 +1341,16 @@ export class Akb<K extends object = CoreKinds> {
           const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
           // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
           if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
-          const own = "base" in r ? versions(cs, e.id, r.base, wrote(cs, o)) : [];
+          // Until it is published, no version stands for what this change set makes itself. Those it made of this entry in the parts before were judged there.
+          // An entry it made has no version that could have been read, so a base says nothing there. For any other, it has to be the number that one of them will get.
+          const id = `${r.space ?? MAIN}/${r.key}`, before = mine.get(id) ?? [], fresh = made.has(id) && !wrote(cs, o);
+          let own = "base" in r ? fresh ? before : versions(cs, e.id, r.base, wrote(cs, o)) : [];
+          if ("base" in r && !own.length && before.length && cs.status !== "published") { const last = await highest(c.db, "akb_revision", "rev", "entry_id=?", [e.id]); if (r.base > last && r.base <= last + before.length) own = before; }
           // Where the version a part is about is not to be found, nobody can tell whose it was.
           if (held.some((p) => !can(p.audience)) || ("base" in r && !own.length) || !own.every(can)) return false;
-          if (r === o && !first) { kind = e.kind; audiences = wrote(cs, o) ? own : [set?.audience ?? must(held[0], "a revision").audience]; }
+          if (r === o && !first) { kind = e.kind; audiences = wrote(cs, o) ? own : [set?.audience ?? before.at(-1) ?? must(held[0], "a revision").audience]; if (set) mine.set(id, [...before, set.audience ?? before.at(-1) ?? must(own[0], "a version")]); }
         }
-        if (first?.kind) made.set(`${o.space ?? MAIN}/${o.key}`, first);
+        if (first?.kind) { made.set(`${o.space ?? MAIN}/${o.key}`, first); mine.set(`${o.space ?? MAIN}/${o.key}`, audiences); }
         if (!audiences.every(can)) return false;
         if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) for (const a of audiences) if (!can(view.fieldAudience(c.schema.kind(kind), f, a))) return false;
         // Text names other entries too, and one of those may have been hidden since. Its author has read it already.

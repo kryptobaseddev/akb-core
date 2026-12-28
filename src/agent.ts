@@ -4,7 +4,7 @@ import { versionIn } from "./kernel.ts";
 import { JsonObject, checked, isJson, textsIn, type CompiledKind, type Json, type JsonValue } from "./schema.ts";
 import type { Situation, Trigger } from "./triggers.ts";
 import { AkbError, allOf, canonical, dated, keysOf, must, readJson, sha256, spaceOf, tidy, toTime, uuidv7 } from "./util.ts";
-import { BRIEF, HASH_LETTERS, HEX, MOST, PAGE, PARTS, UNUSED_DAYS, count } from "./limits.ts";
+import { BRIEF, HASH_LETTERS, HEX, LEARN_TRIES, MOST, PAGE, PARTS, UNUSED_DAYS, count } from "./limits.ts";
 import { DEFAULT_AUDIENCE, EVIDENCE, KEY, MAIN, REF, UNSEEN, around, cite, group, inside, keyOf, named, nameOf, typeOf, type EvidenceType } from "./names.ts";
 import { View, alike, mapStrings, refsIn, strings, type Ahead } from "./view.ts";
 
@@ -750,9 +750,19 @@ export class AkbAgent<K extends object> {
    * Policy, evidence and lookalike checks apply as they do to any change.
    */
   async learn(l: Learn): Promise<Learned> {
-    const { sub, held, wrong, ...said } = await this.#learning(l);
-    if (wrong.length) throw allOf([...wrong, ...await this.kb._problems(this.#send([sub], []))]);
-    const result = must((await this.#send([sub]))[0], "a result");
+    const base = ({ ops: [op] }: Sub) => op && "base" in op ? op.base : undefined;
+    let next = await this.#learning(l), result: SubmitResult | undefined;
+    for (let left = LEARN_TRIES; !result;) {
+      if (next.wrong.length) throw allOf([...next.wrong, ...await this.kb._problems(this.#send([next.sub], []))]);
+      try { result = must((await this.#send([next.sub]))[0], "a result"); }
+      catch (e) {
+        if (!(e instanceof AkbError) || e.code !== "STALE_BASE" || !--left) throw e;
+        // Someone changed it since it was read here, so this is worked out anew from what it says now. Where it was not, the refusal has another reason.
+        const was = base(next.sub); next = await this.#learning(l);
+        if (base(next.sub) === was) throw e;
+      }
+    }
+    const { sub, held, wrong: _, ...said } = next;
     return { ...result, ...said, ...await this.#applied(must(sub.ops[0], "a change"), result, held) };
   }
   /** From when until when one change applies, to whom, and what gave way to it. */
@@ -773,10 +783,13 @@ export class AkbAgent<K extends object> {
   }
   /** What `learn` will send, and what it can say already. */
   async #learning(l: Learn): Promise<{ sub: Sub; held?: Version; /** Why it cannot be done unseen. */ wrong: AkbError[] } & Pick<Learned, "key" | "previous" | "unchanged">> {
-    const wrong: AkbError[] = [], space = l.space ?? MAIN, evidence = proofOf(l.source), at = l.valid?.from ? startOf((await this.kb._versions(this.actor, space, l.key)).now, l.valid) : undefined;
+    const wrong: AkbError[] = [], space = l.space ?? MAIN, evidence = proofOf(l.source);
+    // The number a change with dates builds on is taken from here, before any text is read. Text can then be newer than that number, which the guard refuses, but never older.
+    const stands = l.valid && await this.kb._versions(this.actor, space, l.key), at = l.valid?.from && stands ? startOf(stands.now, l.valid) : undefined;
     const data: Json = { ...checked(JsonObject, tidy(l.data ?? {}), "data"), ...(l.value !== undefined ? { value: l.value } : {}), ...(l.unit !== undefined ? { unit: l.unit } : {}) };
     const sub = (op: ContentOp, why: string): Sub => ({ ops: [{ ...op, space }], reason: l.reason ?? why, evidence, ...(l.run ? { run: l.run } : {}) });
     const was = await this.#get(l.key, { spaces: [space], raw: true, ...(at ? { at } : {}) });
+    if (stands && was && was.key !== l.key) return this.#learning({ ...l, key: was.key });
     // Ended or scheduled entries still own their key, so they are updated rather than created again.
     const past = await this.kb.history(this.actor, was?.key ?? l.key, { space });
     const over = past.some((r) => r.live) ? [] : apartIn(await this.#over(space, was?.key ?? l.key, past), l, data, l.phrasings?.length ? ["phrasings"] : []), newest = past.find((r) => r.live) ?? over[0]?.v;
@@ -806,11 +819,11 @@ export class AkbAgent<K extends object> {
       && (!l.tags || canonical([...new Set(l.tags)].sort()) === canonical(was.tags)) && (l.pinned ?? was.pinned) === was.pinned;
     // Without dates, this edits the version in force, a temporary one included. With dates, it states the standing rule from then on.
     // That may replace scheduled versions, so it names the newest, unless the dates are within the time of one version.
-    const alone = async ({ from, to }: { from?: string; to?: string }) => {
-      const { now, live } = await this.kb._versions(this.actor, space, key), start = startOf(now, { from }), own = live.filter((e) => !e.override), meant = own.find((e) => covers(e, start));
-      return meant && (!from || toTime(from) >= now) && !besides(own, meant.rev, start, to).length ? meant.rev : undefined;
+    const replaced = ({ now, live }: { now: string; live: Entry[] }, { from, to }: { from?: string; to?: string }) => {
+      const start = startOf(now, { from }), own = live.filter((e) => !e.override), meant = own.find((e) => covers(e, start));
+      return meant && (!from || toTime(from) >= now) && !besides(own, meant.rev, start, to).length ? meant.rev : Math.max(...live.map((e) => e.rev));
     };
-    const base = was && !(l.valid && newest) ? was.rev : (l.valid && await alone(l.valid)) ?? must(newest, "a version").rev;
+    const base = stands?.live.length && l.valid ? replaced(stands, l.valid) : (was ?? must(newest, "a version")).rev;
     if (same) return { sub: sub({ op: "verify", key, base }, `Confirmed ${nameOf(space, key)}`), held, wrong, key, previous: { citation: held.citation, title: held.title, data: held.data }, unchanged: true };
     // `display` is the old value in words, so it goes when the value does.
     if (held.data.display !== undefined && !("display" in data) && ["value", "unit"].some((f) => f in data && differs(f, data[f]))) data.display = null;
