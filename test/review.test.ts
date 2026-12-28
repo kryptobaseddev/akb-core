@@ -238,6 +238,20 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`what someone may n
     }
   });
 
+  test("the page shows a change to whoever may read the versions it is about", async () => {
+    const kb = await Akb.open(await open()), { get } = screenOf(kb), rule = (statement: string) => ({ data: { statement } }), send = (a: Actor, reason: string, op: object) => kb.submit(a, { reason, evidence, ops: [op as never] });
+    await send(who.olivia!, "Set up", { op: "create", key: "rate.card", kind: "policy", title: "Rates", audience: "restricted", ...rule("Early words") });
+    await send(who.olivia!, "Early edit", { op: "update", key: "rate.card", base: 1, set: rule("Early words, again") }); await send({ ...who.bot!, audience: "restricted" }, "Early draft", { op: "update", key: "rate.card", base: 2, set: rule("Early words, drafted") });
+    await send(who.olivia!, "Opened", { op: "update", key: "rate.card", base: 2, set: { audience: "internal", ...rule("Open words") } }); await send(who.bot!, "Late draft", { op: "update", key: "rate.card", base: 3, set: rule("Open words, drafted") });
+    const reasons = async (as: string, path: string) => (await get(as, path)).body.changes.map((c: any) => c.reason);
+    assert.deepEqual([await reasons("nina", "/api/published"), await reasons("nina", "/api/pending")], [["Opened"], ["Late draft"]]); assert.deepEqual([await reasons("omar", "/api/published"), await reasons("omar", "/api/pending")], [["Opened", "Early edit", "Set up"], ["Early draft", "Late draft"]]);
+    const pages = async (as: string) => JSON.stringify(await Promise.all(["published", "pending", "attention", "entry?key=rate.card"].map(async (x) => (await get(as, `/api/${x}`)).body)));
+    assert.doesNotMatch(await pages("nina"), /Early/); assert.match(await pages("omar"), /Early words, drafted/);
+    const field = async (as: string, path: string) => (await get(as, path)).body.changes.flatMap((c: any) => c.entries[0].fields.filter((f: any) => f.field === "statement").map((f: any) => [f.before, f.after]));
+    assert.deepEqual([await field("nina", "/api/published"), await field("nina", "/api/pending")], [[[null, "Open words"]], [["Open words", "Open words, drafted"]]]);
+    await kb.close();
+  });
+
   test("someone who sees part of a change can neither undo it nor learn of it", async () => {
     const kb = await Akb.open(await open()), editor: Actor = { id: "ed", kind: "human", roles: ["editor"], audience: "internal" };
     const both = await kb.submit(who.olivia!, { reason: "x", run: "night", ops: [{ op: "create", key: "a.open", kind: "fact", title: "A", data: { value: 1 } }, { op: "create", key: "b.shut", kind: "fact", title: "B", audience: "restricted", data: { value: 2 } }] });

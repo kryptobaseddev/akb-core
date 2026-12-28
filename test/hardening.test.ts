@@ -313,6 +313,70 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     assert.deepEqual(await copy.verifyIntegrity(), []); await copy.close();
   });
 
+  test("a change is shown to whoever may read the versions it is about, for every audience", async () => {
+    const order = ["guest", "public", "internal", "partner", "restricted"], reads = (who: string, a: string) => order.indexOf(who) >= order.indexOf(a), schema = project({ audiences: { partner: { includes: ["internal"] }, guest: {}, public: { includes: ["guest"] }, restricted: { includes: ["internal", "partner"] } } });
+    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(schema, clock), made: { id: string; from: string; to: string; part: string }[] = [];
+    for (const from of order) for (const to of order) if (from !== to) {
+      const key = `${from}.${to}`, ops: [part: string, op: Op][] = [["create", fact(key, 1, { audience: from })], ["edit", change(key, 1, { data: { value: 2 } })], ["verify", { op: "verify", key, base: 2 }], ["move", change(key, 2, { audience: to, data: { value: 3 } })], ["retire", { op: "retire", key, base: 3 }]];
+      for (const [part, op] of ops) { t += 1000; made.push({ id: (await kb.submit(olivia, { reason: part, run: key, ops: [op] })).id, from, to, part }); }
+    }
+    t += 1000; const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())), { clock });
+    const missing = (await refusal(kb.undo(ed, "none", "x"))).message;
+    for (const store of [kb, copy]) for (const audience of order) {
+      const who: Actor = { ...ed, id: `ed-${audience}`, audience }, staff = reads(audience, "internal"), want = made.filter((m) => staff && reads(audience, m.to) && (m.part === "move" || m.part === "retire" || reads(audience, m.from)));
+      assert.deepEqual((await store.published(who, { limit: 200 })).map((c) => c.id).reverse(), want.map((m) => m.id), audience);
+      const before = made.find((m) => m.part === "edit" && reads(audience, m.to) && !reads(audience, m.from)), after = made.find((m) => !reads(audience, m.to));
+      if (before) assert.equal((await refusal(store.undo(who, before.id, "x"))).message, missing, audience);
+      if (after) { const r = await store.undoRun(who, `${after.from}.${after.to}`, "x"); assert.deepEqual([r.undone, r.skipped], [[], []], audience); }
+    }
+    for (const store of [kb, copy]) { assert.deepEqual(await store.verifyIntegrity(), []); await store.close(); }
+  });
+
+  test("a waiting change is shown and judged by whoever may read its base", async () => {
+    const kb = await open(), inside: Actor = { ...ona, audience: "internal" }, scribe: Actor = { ...bot, id: "scribe", audience: "restricted" }, rule = (key: string, title: string, statement: string, more: object = {}) => ({ op: "create", key, kind: "policy", title, audience: "restricted", data: { statement }, ...more }) as Op;
+    await as(kb, olivia)(rule("rate.card", "Pallet prices", "Fifty euro each."), rule("rate.end", "Sunday surcharge", "Ten percent extra."), rule("rate.old", "Depot gates", "They open at six."));
+    const wait = async (op: Op) => { const r = await as(kb, scribe)(op); assert.equal(r.status, "pending"); return r.id; }, text = (statement: string) => ({ data: { statement } }), ids = async (who: Actor) => (await kb.pending(who)).map((x) => x.id);
+    const sent = [await wait(change("rate.card", 1, text("Second"))), await wait({ op: "retire", key: "rate.end", base: 1 }), await wait(rule("rate.new", "Visitor badges", "Everyone wears one in the yard.", { op: "supersede", audience: "internal", replaces: [{ key: "rate.old", base: 1 }] }))];
+    for (const key of ["rate.card", "rate.end", "rate.old"]) await as(kb, olivia)(change(key, 1, { audience: "internal", ...text(`Open ${key}`) }));
+    const next = await wait(change("rate.card", 2, text("Third")));
+    assert.deepEqual([await ids(inside), await ids({ ...scribe, audience: "internal" }), await ids(omar), await ids(scribe)], [[next], [next], [...sent, next], [...sent, next]]);
+    assert.ok((await kb.pending(omar)).every((x) => x.barred === null && x.reason && x.evidence.length && x.ops.length));
+    for (const id of sent) { const e = await fails("NOT_FOUND", kb.review(inside, id, "reject", "no")); assert.equal(e.message, `no change set ${id}`); }
+    assert.deepEqual([(await kb.review(inside, next, "approve")).status, (await kb.review(omar, sent[1]!, "reject", "no")).status], ["published", "rejected"]); assert.equal((await kb.published(inside))[0]!.id, next);
+    await kb.close();
+  });
+
+  test("layers, plans, replacements, shared changes and erased text follow the same rule", async () => {
+    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(undefined, clock), inside: Actor = { ...ed, audience: "internal" }, shut = { audience: "restricted" }, seen: string[] = [], all: string[] = [];
+    const put = async (shown: boolean, ...ops: Op[]) => { t += 1000; const { id, status } = await kb.submit(olivia, { reason: "both", evidence: [{ type: "document", ref: "memo" }], ops }); assert.equal(status, "published"); all.push(id); if (shown) seen.push(id); return id; };
+    const six = (n: number, more: object = {}) => ({ data: { value: n }, ...more }), wide = { audience: "internal" }, short = { override: true }, plan = { valid: { from: later } };
+    // A temporary version, closed and then opened, over a standing one.
+    await put(true, fact("ship.fee", 1)); await put(false, change("ship.fee", 1, six(2, shut), { ...short, valid: { from: "2026-01-01", to: later } })); await put(false, change("ship.fee", 2, six(3), short)); await put(true, change("ship.fee", 3, six(4, wide), short)); await put(true, { op: "retire", key: "ship.fee", base: 4 });
+    // A plan that was edited and dropped.
+    await put(true, fact("fuel.fee", 1)); await put(false, change("fuel.fee", 1, six(2, shut), plan)); await put(false, change("fuel.fee", 2, six(3), plan)); await put(false, { op: "retire", key: "fuel.fee", base: 3, from: later });
+    // Replaced before it was opened, and after.
+    const replace = (key: string, old: string, base: number, more: object = {}) => ({ ...fact(key, 7, more), op: "supersede", replaces: [{ key: old, base }] }) as Op;
+    await put(false, fact("dock.old", 1, shut)); await put(false, replace("dock.new", "dock.old", 1, plan)); await put(true, change("dock.old", 1, six(2, wide)));
+    await put(false, fact("toll.old", 1, shut)); await put(true, change("toll.old", 1, six(2, wide))); await put(true, replace("toll.new", "toll.old", 2));
+    // One part that is not theirs takes the rest with it, also where only the reason is asked for.
+    await put(false, fact("line.open", 1), fact("line.shut", 1, shut)); await put(false, change("line.open", 1, six(2)), change("line.shut", 1, six(2))); await put(true, change("line.shut", 2, six(3, wide)));
+    // An edit that opens an entry does not say which fields went.
+    await put(false, fact("bulk.fee", 1, { ...shut, data: { value: 1, unit: "eur" } })); const bare = await put(true, change("bulk.fee", 1, { ...wide, data: { value: 2, unit: null } }));
+    const pref = (topic: string, more: object = {}) => ({ op: "create", space: "user:7", key: `likes.${topic}`, kind: "preference", title: topic, data: { topic, value: "a" }, ...more }) as Op, again = (topic: string, base: number, set: object) => change(`likes.${topic}`, base, { data: { value: "b" }, ...set }, { space: "user:7" });
+    await put(false, pref("tea", shut)); const gone = [await put(true, again("tea", 1, wide)), await put(true, again("tea", 2, {}))]; await put(true, pref("jam", wide)); await put(true, again("jam", 1, {}));
+    const check = async (store: Akb<any>, want: string[]) => {
+      const list = await store.published(inside, { limit: 200 }), data = async (who: Actor) => { const op = (await store.published(who, { limit: 200 })).find((c) => c.id === bare)!.ops[0]!; return op.op === "update" && op.set.data; };
+      assert.deepEqual(list.map((c) => c.id).reverse(), want); assert.deepEqual((await store.published(omar, { limit: 200 })).map((c) => c.id).reverse(), all);
+      assert.deepEqual([await data(inside), await data(omar)], [{ value: 2 }, { value: 2, unit: null }]);
+      const [part, whole] = [await store.trace(inside, "line.open"), await store.trace(omar, "line.open")]; assert.deepEqual([part!.reason, part!.sources, whole!.reason, whole!.sources?.length], [null, null, "both", 1]);
+    };
+    const both = async (want: string[]) => { await check(kb, want); const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())), { clock }); await check(copy, want); await copy.close(); };
+    await both(seen);
+    // Of what was erased, only someone who could read all of it hears.
+    t += 1000; await kb.forget(olivia, "user:7"); await both(seen.filter((id) => !gone.includes(id)));
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
   test("undone text stays undone", async () => {
     const kb = await open(), put = as(kb, olivia);
     await put(fact("returns.window", 30, { audience: "public" }));

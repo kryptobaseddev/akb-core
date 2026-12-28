@@ -1298,30 +1298,48 @@ export class Akb<K extends object = CoreKinds> {
     // What was erased names no kind and no replacements any more. What was published may have been hidden since.
     const all = parsed(cs.ops), about = (o: ContentOp) => [...((o.op === "create" || o.op === "supersede") && o.kind && cs.status !== "published" ? [] : [o]), ...(o.op === "supersede" ? o.replaces ?? [] : [])];
     const standing = await this.#standing(c, all.flatMap((o) => o.op === "schema" || !this.#may(actor, c.schema, o.space ?? MAIN) ? [] : about(o)));
+    // Each part also counts by its own versions, whatever the entry says today.
+    const wrote = (o: ContentOp) => o.op === "update" && cs.status === "published";
+    const versions = await this.#versions(c, cs, view.seesAll(actor) ? [] : all.flatMap((o) => o.op === "schema" ? [] : about(o).flatMap((r) => { const id = standing.get(nameOf(r.space ?? MAIN, r.key))?.e.id; return id && "base" in r ? [{ id, base: r.base, wrote: wrote(o) }] : []; })));
     for (const o of all) {
       // The rules themselves are for those who decide on them.
       if (o.op === "schema") { if (cs.author_id === actor.id || actor.roles?.some((r) => r === "owner" || parsed(cs.review_by).includes(r))) continue; return false; }
       const first = o.op === "create" || o.op === "supersede" ? o : undefined, set = o.op === "update" ? o.set : undefined;
       if (!this.#may(actor, c.schema, o.space ?? MAIN)) return false;
-      let kind = first?.kind, audience = first?.audience ?? DEFAULT_AUDIENCE;
+      let kind = first?.kind, audiences = [first?.audience ?? DEFAULT_AUDIENCE];
       for (const r of about(o)) {
         const found = standing.get(nameOf(r.space ?? MAIN, r.key));
         // Perhaps an entry made earlier in this same change set.
-        if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audience = set?.audience ?? m.audience ?? DEFAULT_AUDIENCE; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(r.space ?? MAIN))) return false; continue; }
+        if (!found) { const m = r === o ? made.get(`${o.space ?? MAIN}/${o.key}`) : undefined; if (m) { kind = m.kind; audiences = [set?.audience ?? m.audience ?? DEFAULT_AUDIENCE]; } else if (cs.status === "published" && !view.seesAll(actor) && !(await erased(r.space ?? MAIN))) return false; continue; }
         const { e, lives } = found; let held: { audience: string }[] = lives.length ? lives : found.last;
         // For text that anyone could read, what is in force decides, or it would show that a hidden version is to follow.
         if (r === o && first) { const on = lives.filter((p) => p.pf <= c.now).sort((a, b) => b.pl - a.pl)[0]; if (on) held = [on]; }
-        if (held.some((p) => !can(p.audience))) return false;
-        if (r === o && !first) { kind = e.kind; audience = set?.audience ?? must(held[0], "a revision").audience; }
+        const own = "base" in r ? versions(e.id, r.base, wrote(o)) : [];
+        if (held.some((p) => !can(p.audience)) || !own.every(can)) return false;
+        if (r === o && !first) { kind = e.kind; audiences = wrote(o) && own.length ? own : [set?.audience ?? must(held[0], "a revision").audience]; }
       }
       if (first?.kind) made.set(`${o.space ?? MAIN}/${o.key}`, first);
-      if (!can(audience)) return false;
-      if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) if (!can(view.fieldAudience(c.schema.kind(kind), f, audience))) return false;
+      if (!audiences.every(can)) return false;
+      if (kind) for (const f of Object.keys(first?.data ?? set?.data ?? {})) for (const a of audiences) if (!can(view.fieldAudience(c.schema.kind(kind), f, a))) return false;
       // Text names other entries too, and one of those may have been hidden since. Its author has read it already.
       const data = first?.data ?? set?.data;
       if (kind && data && cs.author_id !== actor.id && (await this.#unknown(c, actor, o.space ?? MAIN, [...refsIn(data), ...view.related(c.schema.kind(kind), data)])).size) return false;
     }
     return true;
+  }
+  /**
+   * Who may read the versions that these parts of a change set are about. For a published edit those are the versions it wrote.
+   * For anything else they are the base it names and, once published, what it took out of force. Asked for together, like `#standing`.
+   */
+  async #versions(c: Ctx, cs: ChangeRow, parts: { id: string; base: number; wrote: boolean }[]): Promise<(id: string, base: number, wrote: boolean) => string[]> {
+    const found = new Map<string, string[]>(), add = (name: string, audience: string) => { found.set(name, [...found.get(name) ?? [], audience]); };
+    const ids = (wrote: boolean) => chunks([...new Set(parts.flatMap((x) => x.wrote === wrote ? [x.id] : []))]), bases = chunks([...new Set(parts.flatMap((x) => x.wrote ? [] : [x.base]))]);
+    for (const part of ids(true)) for (const r of await c.db.all(`SELECT entry_id, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) AND changeset_id=?`, [...part, cs.id])) add(`${r.entry_id} wrote`, r.audience);
+    for (const part of ids(false)) {
+      for (const some of bases) for (const r of await c.db.all(`SELECT entry_id, rev, audience FROM akb_revision WHERE entry_id IN (${marks(part.length)}) AND rev IN (${marks(some.length)})`, [...part, ...some])) add(`${r.entry_id} ${r.rev}`, r.audience);
+      if (cs.published_seq !== null) for (const r of await c.db.all(`SELECT p.entry_id, r.audience FROM akb_publication p JOIN akb_revision r ON r.id=p.revision_id WHERE p.entry_id IN (${marks(part.length)}) AND p.retired_seq=?`, [...part, cs.published_seq])) add(`${r.entry_id} cut`, r.audience);
+    }
+    return (id, base, wrote) => wrote ? found.get(`${id} wrote`) ?? [] : [...found.get(`${id} ${base}`) ?? [], ...found.get(`${id} cut`) ?? []];
   }
   /**
    * The entries under these names, each with who may read what is in force or to come, or else its last version.
@@ -1366,10 +1384,10 @@ export class Akb<K extends object = CoreKinds> {
       }
       const left = apart?.filter((k) => !no.has(k) && !lost.has(k));
       if ("distinct_from" in op) { if (left?.length) op.distinct_from = left; else delete op.distinct_from; }
-      // When a version applied is for those who may read that version, not for all who may read what this change made of it.
-      if (op.op === "update" && op.read) {
+      // When a version applied, and which fields it had, is for those who may read that version, not for all who may read what this change made of it.
+      if (op.op === "update" && (op.read || Object.values(op.set.data ?? {}).includes(null))) {
         const e = await this.#entry(c, space, op.key), [was] = e ? await c.db.all("SELECT audience FROM akb_revision WHERE entry_id=? AND rev=?", [e.id, op.base]) : [];
-        if (!was || !c.schema.canRead(actor.audience, was.audience)) delete op.read;
+        if (!was || !c.schema.canRead(actor.audience, was.audience)) { delete op.read; if (op.set.data) op.set = { ...op.set, data: patch({}, op.set.data) }; }
       }
       ops.push(op);
     }
