@@ -45,11 +45,11 @@ try {
   out.exec(tables);
   const written = await time("write_back_ms", () => writeBack(kb, loader, "demo", out));
   out.close();
-  const undone = await time("undo_ms", () => takeBack(kb, person, [...first.receipts, ...changed.receipts]));
+  const undone = await time("undo_ms", () => takeBack(kb, person, "demo"));
   if (undone.skipped.length) throw new Error("not everything was undone");
   const why = new Map<string, number>();
   for (const h of first.held) { const k = h.row.identity.table + ": " + h.why; why.set(k, (why.get(k) ?? 0) + 1); }
   console.table(Object.entries(proof.tables).map(([table, t]) => ({ table, source: t.source, carried: t.proven, held: t.held })));
   console.table([...why].map(([reason, rows]) => ({ reason, rows })));
-  console.table({ rows: N, ...ms, rows_changed: changed.updated, rows_written_back: written, changes_undone: undone.undone.length, source_mb: size(from), akb_mb: size(to), back_mb: size(back), peak_memory_mb: Math.round(process.resourceUsage().maxRSS / 1024) });
+  console.table({ rows: N, ...ms, rows_changed: changed.updated, rows_written_back: written.written, rows_left_out: written.left.length, changes_undone: undone.undone.length, source_mb: size(from), akb_mb: size(to), back_mb: size(back), peak_memory_mb: Math.round(process.resourceUsage().maxRSS / 1024) });
 } finally { await kb.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
