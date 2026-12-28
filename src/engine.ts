@@ -41,7 +41,7 @@ export type CreateFields<K extends object = CoreKinds> = { [N in keyof K & strin
 export type Op<K extends object = CoreKinds, D = Loose> =
   | ({ op: "create" } & CreateFields<K>)
   | ({ op: "supersede"; replaces: { space?: string; key: string; base: number }[] } & CreateFields<K>)
-  | ({ op: "update"; base: number; correct?: boolean; distinct_from?: string[]; set: { title?: string; audience?: string; tags?: string[]; pinned?: boolean; data?: D } } & Common)
+  | ({ op: "update"; base: number; /** `valid` of the entry as it was read. Refuses the edit when that has changed: ending an entry makes no revision, so `base` cannot tell. */ read?: { from: string | null; to: string | null }; correct?: boolean; distinct_from?: string[]; set: { title?: string; audience?: string; tags?: string[]; pinned?: boolean; data?: D } } & Common)
   | { op: "retire"; space?: string; key: string; base: number; from?: string }
   | { op: "verify"; space?: string; key: string; base: number };
 export type Submission<K extends object = CoreKinds> = { ops: Op<K>[]; reason: string; evidence?: Evidence[]; run?: string; idempotency_key?: string };
@@ -210,7 +210,7 @@ const made = { ...keyed, valid: Valid, override: z.boolean().optional(), kind: t
 const Changes = z.array(z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("create"), ...made }),
   z.strictObject({ op: z.literal("supersede"), ...made, replaces: z.array(z.strictObject({ ...keyed, base: revision })).min(1) }),
-  z.strictObject({ op: z.literal("update"), ...keyed, valid: Valid, override: z.boolean().optional(), base: revision, correct: z.boolean().optional(), distinct_from: Others,
+  z.strictObject({ op: z.literal("update"), ...keyed, valid: Valid, override: z.boolean().optional(), base: revision, read: z.strictObject({ from: text(MOST.time).nullable(), to: text(MOST.time).nullable() }).optional(), correct: z.boolean().optional(), distinct_from: Others,
     set: z.strictObject({ title: text(MOST.title).optional(), audience: text(MOST.name).optional(), tags: Tags.optional(), pinned: z.boolean().optional(), data: Data.optional() }) }),
   z.strictObject({ op: z.literal("retire"), ...keyed, base: revision, from: time }),
   z.strictObject({ op: z.literal("verify"), ...keyed, base: revision }),
@@ -1542,8 +1542,21 @@ export class Akb<K extends object = CoreKinds> {
     const seesEntry = async (e: EntryRow) => { const held: { audience: string }[] = (await this.#lives(c, e.id)).filter((p) => p.pt > c.now); return (held.length ? held : [await newest(e.id)]).every((p) => see(e.space, p.audience)); };
     // An imported pack is not human-checked just because a person ran the import.
     const trust = options.imported ? "machine" : cs.author_kind === "human" || cs.reviews_needed > 0 ? "human" : "machine";
-    /** How each entry stood before this change set: its newest revision, and those in force or scheduled. Null for entries it made. */
-    const start = new Map<string, { max: number; live: Set<number> } | null>();
+    /** How each entry stood before this change set: its newest revision, those in force or scheduled, and every period. Null for entries it made. */
+    const start = new Map<string, { max: number; live: Set<number>; periods: Live[] } | null>();
+    /** Does the entry still apply as the author of this edit could know? Ending it makes no revision, so only the period they read tells, or for a change that waited, the log. */
+    const lasts = async (id: string, op: Extract<Touch, { op: "update" }>, pieces: Stretch[], periods: Live[]): Promise<boolean> => {
+      if (op.read) {
+        const from = op.read.from === null ? MIN_TIME : toTime(op.read.from), to = op.read.to === null ? MAX_TIME : toTime(op.read.to);
+        if (!periods.some((p) => p.rev === op.base && p.pf === from && p.pt === to)) return false;
+      }
+      const open = pieces.filter((x) => !holds(periods, x));
+      // Nothing is logged yet for a change that is being submitted.
+      const sent = open.length && cs.reviews_needed ? await highest(c.db, "akb_event", "seq", "action='changeset.submitted' AND object_id=?", [cs.id]) : 0;
+      if (!sent) return true;
+      const then = await c.db.all("SELECT valid_from AS pf, valid_to AS pt FROM akb_publication WHERE entry_id=? AND published_seq<=? AND (retired_seq IS NULL OR retired_seq>?)", [id, sent, sent]);
+      return open.every(([a, b]) => then.every((p) => holds(periods, [p.pf > a ? p.pf : a, p.pt < b ? p.pt : b])));
+    };
     const base = async (space: string, op: Touch & { key: string }, rev: number): Promise<{ e: EntryRow; reach: Reach }> => {
       const e = await this.#entry(c, space, op.key);
       if (!e) throw new AkbError("NOT_FOUND", `no entry ${op.key} in ${space}`);
@@ -1552,11 +1565,12 @@ export class Akb<K extends object = CoreKinds> {
       // Until its successor takes over, an entry can still be changed for the time it has left.
       const its = live.some((p) => p.pt > c.now) && (op.op === "verify" || op.op === "retire" || (op.op === "update" && reach.pieces.every((x) => holds(live, x))));
       if (next && !its) { if (!(await seesEntry(next))) throw new AkbError("NOT_FOUND", `no entry ${op.key} in ${space}`); throw new AkbError("SUPERSEDED", `${nameOf(space, op.key)} was replaced by ${nameOf(next.space, next.key)}; change that instead`, { key: next.key }); }
-      if (!start.has(e.id)) start.set(e.id, { max: (await newest(e.id)).rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)) });
+      if (!start.has(e.id)) start.set(e.id, { max: (await newest(e.id)).rev, live: new Set(live.filter((p) => p.pt > c.now).map((p) => p.rev)), periods: live });
       const s = start.get(e.id);
       if (s) {
         const current = overtaken(op, rev, s, reach);
         if (current !== undefined) throw new AkbError("STALE_BASE", `${nameOf(space, op.key)} is at revision ${current}, not ${rev}; read it again and redo the change`, { current });
+        if (op.op === "update" && !(await lasts(e.id, op, reach.pieces, s.periods))) throw await seesEntry(e) ? new AkbError("STALE_BASE", `${nameOf(space, op.key)} no longer applies for the time this change was based on; read it again and redo the change`, { current: rev }) : hidden();
       }
       touched.add(e.id); places.set(e.id, typeOf(e.space));
       return { e, reach };
