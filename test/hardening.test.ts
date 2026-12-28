@@ -305,17 +305,35 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
 
   test("what two add to the same entry at the same moment both stays", async () => {
     const kb = await open(), bob: Actor = { ...bot, id: "bob", spaces: ["main"] }, valid = { from: "2097-01-01", to: "2098-01-01" }, source = "document:memo";
-    const nouns = ["pallet", "carton", "drum", "crate", "barrel", "sack", "roll", "tube"], says = { learn: (who: Actor, key: string, words: string) => kb.as(who).learn({ key, phrasings: [words], valid, source }), write: (who: Actor, key: string, words: string) => kb.as(who).write({ key, asked_as: [words], ...valid }, { source, why: "memo" }) };
+    const nouns = ["pallet", "carton", "drum", "crate", "barrel", "sack", "roll", "tube", "bucket", "ladder", "tarp", "trolley", "hammer", "cone", "rope", "fence"];
+    const learn = (when?: typeof valid) => (who: Actor, key: string, words: string): Promise<unknown> => kb.as(who).learn({ key, phrasings: [words], valid: when, source }), write = (when?: typeof valid) => (who: Actor, key: string, words: string): Promise<unknown> => kb.as(who).write({ key, asked_as: [words], ...when }, { source, why: "memo" });
+    const says = { "learn, with dates": learn(valid), learn: learn(), "write, with dates": write(valid), write: write() };
     for (const [n, [how, say]] of Object.entries(says).entries()) for (const [i, step] of (["_get", "history", "_versions", "_submitAll"] as const).entries()) {
       const at = n * 4 + i, noun = nouns[at]!, key = `${noun}.weight`, [one, two] = [`heavy ${noun}`, `${noun} mass`], own = (kb[step] as (...a: unknown[]) => Promise<unknown>).bind(kb); await as(kb, olivia)(fact(key, 11 + at));
       // The other one comes right after the first read of this kind, or right before the change is sent.
       let met = false; const meet = async () => { if (!met) { met = true; await say(bob, key, one); } };
       Object.assign(kb, { [step]: async (...a: unknown[]) => { if (step === "_submitAll") await meet(); const out = await own(...a); await meet(); return out; } });
       // `write` leaves it to its caller to send a change again.
-      try { await say(bot, key, two).catch(async (e: unknown) => { assert.ok(how === "write" && e instanceof AkbError && e.code === "STALE_BASE", String(e)); await say(bot, key, two); }); }
+      try { await say(bot, key, two).catch(async (e: unknown) => { assert.ok(how.startsWith("write") && e instanceof AkbError && e.code === "STALE_BASE", String(e)); await say(bot, key, two); }); }
       finally { delete (kb as unknown as Record<string, unknown>)[step]; }
       const [last] = await kb.history(olivia, key); assert.ok(met); assert.deepEqual([[...last!.data.phrasings].sort(), last!.data.value], [[one, two].sort(), 11 + at], `${how}, ${step}`);
     }
+    assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
+  });
+
+  test("learn adds to the version it edits, and leaves the others as they are", async () => {
+    const kb = await open(undefined, () => new Date("2026-12-01T10:00:00Z")), put = as(kb, olivia), says = (value: number, words: string) => ({ data: { value, phrasings: [words] } });
+    const past = async (key: string) => (await kb.history(olivia, key)).map((x) => [x.rev, x.data.phrasings, x.live]), at = (key: string, ...days: string[]) => Promise.all(days.map((d) => value(kb, bot, key, { at: d })));
+    // With dates it is the standing one, also where a temporary one is in force on the first day.
+    await put(fact("porch.light", 11, says(11, "lamp outside"))); await put(change("porch.light", 1, says(12, "lamp during works"), { override: true, valid: { from: "2026-12-01", to: "2026-12-20" } }));
+    const dated = await kb.as(bot).learn({ key: "porch.light", phrasings: ["bulb by the door"], valid: { from: "2026-12-05" }, source: "memo" });
+    assert.deepEqual([dated.previous!.citation, dated.temporary, dated.note], ["porch.light@1", false, undefined]);
+    assert.deepEqual(await past("porch.light"), [[3, ["lamp outside", "bulb by the door"], true], [2, ["lamp during works"], true], [1, ["lamp outside"], true]]); assert.deepEqual(await at("porch.light", "2026-12-06", "2027-01-15"), [12, 11]);
+    // Without dates, and with nothing in force yet, it is the first to come, whichever was written last.
+    await put(fact("ferry.toll", 11, { ...says(11, "boat price"), valid: { from: "2027-02-01", to: "2027-03-01" } })); await put(change("ferry.toll", 1, says(12, "summer crossing"), { valid: { from: "2027-04-01" } }));
+    const plain = await kb.as(bot).learn({ key: "ferry.toll", phrasings: ["cost to cross"], source: "memo" });
+    assert.deepEqual([plain.previous!.citation, plain.from, plain.until, plain.note], ["ferry.toll@1", "2027-02-01T00:00:00.000Z", "2027-03-01T00:00:00.000Z", undefined]);
+    assert.deepEqual(await past("ferry.toll"), [[3, ["boat price", "cost to cross"], true], [2, ["summer crossing"], true], [1, ["boat price"], false]]); assert.deepEqual(await at("ferry.toll", "2027-02-15", "2027-04-15"), [11, 12]);
     assert.deepEqual(await kb.verifyIntegrity(), []); await kb.close();
   });
 
@@ -416,8 +434,8 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   });
 
   test("layers, plans, replacements, shared changes and erased text follow the same rule", async () => {
-    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(undefined, clock), inside: Actor = { ...ed, audience: "internal" }, shut = { audience: "restricted" }, seen: string[] = [], all: string[] = [];
-    const put = async (shown: boolean, ...ops: Op[]) => { t += 1000; const { id, status } = await kb.submit(olivia, { reason: "both", evidence: [{ type: "document", ref: "memo" }], ops }); assert.equal(status, "published"); all.push(id); if (shown) seen.push(id); return id; };
+    let t = Date.parse("2026-12-01T10:00:00Z"); const clock = () => new Date(t), kb = await open(undefined, clock), inside: Actor = { ...ed, audience: "internal" }, shut = { audience: "restricted" }, seen: string[] = [], all: string[] = [], names = new Map<string, string>();
+    const put = async (shown: boolean, ...ops: Op[]) => { t += 1000; const { id, status } = await kb.submit(olivia, { reason: "both", evidence: [{ type: "document", ref: "memo" }], ops }); assert.equal(status, "published"); all.push(id); names.set(id, ops.map((o) => o.op === "schema" ? o.op : `${o.op} ${o.key}${"base" in o ? `@${o.base}` : ""}`).join(" and ")); if (shown) seen.push(id); return id; };
     const six = (n: number, more: object = {}) => ({ data: { value: n }, ...more }), wide = { audience: "internal" }, short = { override: true }, plan = { valid: { from: later } };
     // A temporary version, closed and then opened, over a standing one.
     await put(true, fact("ship.fee", 1)); await put(false, change("ship.fee", 1, six(2, shut), { ...short, valid: { from: "2026-01-01", to: later } })); await put(false, change("ship.fee", 2, six(3), short)); await put(true, change("ship.fee", 3, six(4, wide), short)); await put(true, { op: "retire", key: "ship.fee", base: 4 });
@@ -433,13 +451,14 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await put(false, fact("bulk.fee", 1, { ...shut, data: { value: 1, unit: "eur" } })); const bare = await put(true, change("bulk.fee", 1, { ...wide, data: { value: 2, unit: null } }));
     const pref = (topic: string, more: object = {}) => ({ op: "create", space: "user:7", key: `likes.${topic}`, kind: "preference", title: topic, data: { topic, value: "a" }, ...more }) as Op, again = (topic: string, base: number, set: object) => change(`likes.${topic}`, base, { data: { value: "b" }, ...set }, { space: "user:7" });
     await put(false, pref("tea", shut)); const gone = [await put(true, again("tea", 1, wide)), await put(true, again("tea", 2, {}))]; await put(true, pref("jam", wide)); await put(true, again("jam", 1, {}));
-    const check = async (store: Akb<any>, want: string[]) => {
-      const list = await store.published(inside, { limit: 200 }), data = async (who: Actor) => { const op = (await store.published(who, { limit: 200 })).find((c) => c.id === bare)!.ops[0]!; return op.op === "update" && op.set.data; };
-      assert.deepEqual(list.map((c) => c.id).reverse(), want); assert.deepEqual((await store.published(omar, { limit: 200 })).map((c) => c.id).reverse(), all);
+    // Compared by what each change did, so that a difference can be read.
+    const named = (ids: string[]) => ids.map((id) => names.get(id)), lists = async (store: Akb<any>) => { const of = async (who: Actor) => named((await store.published(who, { limit: 200 })).map((c) => c.id).reverse()); return { some: await of(inside), whole: await of(omar) }; };
+    const check = async (store: Akb<any>) => {
+      const data = async (who: Actor) => { const op = (await store.published(who, { limit: 200 })).find((c) => c.id === bare)!.ops[0]!; return op.op === "update" && op.set.data; };
       assert.deepEqual([await data(inside), await data(omar)], [{ value: 2 }, { value: 2, unit: null }]);
       const [part, whole] = [await store.trace(inside, "line.open"), await store.trace(omar, "line.open")]; assert.deepEqual([part!.reason, part!.sources, whole!.reason, whole!.sources?.length], [null, null, "both", 1]);
     };
-    const both = async (want: string[]) => { await check(kb, want); const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())), { clock }); await check(copy, want); await copy.close(); };
+    const both = async (want: string[]) => { const copy = await Akb.restore<any>(await make(), JSON.parse(JSON.stringify(await kb.dump())), { clock }), both = { some: named(want), whole: named(all) }; assert.deepEqual({ store: await lists(kb), copy: await lists(copy) }, { store: both, copy: both }); await check(kb); await check(copy); await copy.close(); };
     await both(seen);
     // Of what was erased, only someone who could read all of it hears.
     t += 1000; await kb.forget(olivia, "user:7"); await both(seen.filter((id) => !gone.includes(id)));
