@@ -40,6 +40,9 @@ jobs:
       - name: Refuse tracked SQLite databases and side files
         run: node --input-type=module -e "import { checkGitIndex } from '@cleocode/akb-core/git'; checkGitIndex('.')"
       - run: npm run check
+      - name: Time the engine file and the main package (import, first, peakMiB)
+        if: matrix.node == '24'
+        run: node --no-warnings bench/cold.ts dist/engine-file.js 3 && node --no-warnings bench/cold.ts dist/index.js 3
       - run: npm test
         env: { TEST_POSTGRES: "postgres://postgres:test@localhost:5432/postgres" }
       - run: npm pack && npm run try

@@ -478,12 +478,14 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 ### The engine as one file
 
-`@cleocode/akb-core/engine-file` holds `Akb`, `sqlite`, `defineSchema`, `importRecords`, `AkbError` and their types for a host whose own dependencies conflict with the package's. It imports only Node built-ins, carries its own Zod and Ajv, and works on SQLite. Vendor `dist/engine-file.js` as `.mjs`, pin its SHA-256 and keep the licence notices at its end. Use one copy for a store you have open: check errors by `code`, and never pass its `Akb` to a function of the main package. The file has no types of its own, since the declarations refer to Zod and Ajv; for types, install the package for development and put `export * from "@cleocode/akb-core/engine-file"` in a `.d.mts` beside it.
+`@cleocode/akb-core/engine-file` holds `Akb`, `sqlite`, `defineSchema`, `importRecords`, `AkbError` and their types for a host whose own dependencies conflict with the package's. It imports only Node built-ins, carries its own Zod and Ajv, and works on SQLite. Vendor `dist/engine-file.js` as `.mjs`, pin its SHA-256 and keep the licence notices at its end. Use one copy for a store you have open: check errors by `code`, and never pass its `Akb` to a function of the main package. The file has no types of its own: the declarations are in the package and refer to Zod and Ajv, so using them brings those dependencies back, for development only. Ajv compiles kinds with `new Function`, so a host that forbids code generation from strings can neither open a store with custom kinds nor write to any store, the same as with the main package.
 
-It leaves out `defineKind`, which would read your Zod objects with another copy of Zod. A kind is plain data, with each field as JSON Schema. Write it by hand, or let your own Zod 4 do so and get the same schema digest as `defineKind`:
+It leaves out `defineKind`, which would read your Zod objects with another copy of Zod. A kind is plain data, with each field as JSON Schema. Write it by hand, or generate it once with your own Zod 4 and commit the result as plain data. Another Zod version may write different JSON Schema, which changes the schema's digest and stops `Akb.open` with `SCHEMA_DRIFT`. The digest is tested to equal that of `defineKind` only with the Zod version in this package's lockfile.
 
 ```ts
-const { properties: fields, required } = JSON.parse(JSON.stringify(z.toJSONSchema(Assay, { io: "input" })));
+// Run once and commit what it gives. Zod leaves out an empty `required`, and defineKind writes [].
+const { properties: fields, required = [] } = JSON.parse(JSON.stringify(z.toJSONSchema(Assay, { io: "input" })));
+
 const schema = defineSchema({ name: "lab", version: "1.0.0", extends: "akb-core", kinds: { assay: { identity: ["compound", "lot"], review_days: 90, fields, required } } });
 ```
 

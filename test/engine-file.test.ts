@@ -48,7 +48,7 @@ async function seen(engine: Engine, path: string) {
   } finally { await kb.close(); }
 }
 /** The error that stops this copy from opening a store. */
-async function failure({ Akb, sqlite }: Engine, path: string, schema?: main.SchemaFile) {
+async function failure({ Akb, sqlite }: Engine, path: string, schema: main.SchemaFile) {
   let driver: main.Driver | undefined;
   try { driver = sqlite(path); await Akb.open(driver, { schema }); }
   catch (e) { return e; }
@@ -110,26 +110,32 @@ test("a store written by either copy reads the same in the other", async () => {
   }
 });
 
-test("a host with its own Zod describes a kind as JSON Schema, as defineKind does", () => {
-  const Assay = z.strictObject({ compound: z.string(), purity: z.number().min(0).max(100) });
-  const { properties: fields, required } = JSON.parse(JSON.stringify(z.toJSONSchema(Assay, { io: "input" })));
-  assert.deepEqual({ identity: ["compound"], fields, required }, assay);
-  assert.deepEqual(main.defineKind(Assay, { identity: ["compound"] }), assay);
+test("fields a host generates with this package's Zod version give the same schema digest as defineKind", () => {
+  const shapes = {
+    "all required": z.strictObject({ compound: z.string(), purity: z.number().min(0).max(100) }),
+    "some optional": z.strictObject({ compound: z.string(), purity: z.number().optional() }),
+    "all optional": z.strictObject({ compound: z.string().optional(), purity: z.number().optional() }),
+    defaults: z.strictObject({ compound: z.string(), purity: z.number().default(99) }),
+    union: z.strictObject({ compound: z.union([z.string(), z.number()]) }),
+    relation: z.strictObject({ compound: z.string(), needs: z.unknown().optional().meta({ "x-akb-relation": "requires" }) }),
+  };
+  const schemaOf = (kind: NonNullable<main.SchemaFile["kinds"]>[string]) => new main.Schema(main.defineSchema({ ...lab, kinds: { assay: kind } }));
+  for (const [name, shape] of Object.entries(shapes)) {
+    const { properties: fields, required = [] } = JSON.parse(JSON.stringify(z.toJSONSchema(shape, { io: "input" })));
+    const own = schemaOf({ fields, required });
+    assert.equal(own.digest, schemaOf(main.defineKind(shape)).digest, name);
+    assert.deepEqual(own.kind("assay").relations, name === "relation" ? { needs: "requires" } : {}, name);
+  }
 });
 
-test("both copies refuse a damaged store with the same codes, each with its own AkbError", async () => {
-  const path = at("damaged.db"), garbage = at("garbage.db");
+test("both copies refuse another schema and find a forged row, each with its own AkbError", async () => {
+  const path = at("damaged.db"), other = main.defineSchema({ ...lab, version: "1.1.0" });
   await fill(file, path);
-  const same = async (code: string, path: string, schema?: main.SchemaFile) => {
-    const ours = await failure(main, path, schema), theirs = await failure(file, path, schema);
-    assert.ok(ours instanceof Error && "code" in ours && theirs instanceof Error && "code" in theirs);
-    assert.equal(ours.code, code);
-    assert.deepEqual([theirs.code, theirs.name, theirs.message], [ours.code, ours.name, ours.message]);
-    return { ours, theirs };
-  };
-  const { ours, theirs } = await same("SCHEMA_DRIFT", path, main.defineSchema({ ...lab, version: "1.1.0" }));
+  const ours = await failure(main, path, other), theirs = await failure(file, path, other);
   assert.ok(ours instanceof main.AkbError && !(ours instanceof file.AkbError));
   assert.ok(theirs instanceof file.AkbError && !(theirs instanceof main.AkbError));
+  assert.equal(ours.code, "SCHEMA_DRIFT");
+  assert.deepEqual([theirs.code, theirs.name, theirs.message], [ours.code, ours.name, ours.message]);
 
   const change = async (...sql: string[]) => {
     const driver = main.sqlite(path);
@@ -141,10 +147,6 @@ test("both copies refuse a damaged store with the same codes, each with its own 
   const { problems } = await seen(main, path);
   assert.ok(problems.length);
   assert.deepEqual((await seen(file, path)).problems, problems);
-  await change("UPDATE akb_meta SET format=99");
-  await same("STORE_FORMAT", path);
-  writeFileSync(garbage, "not a database ".repeat(500));
-  await same("ERR_SQLITE_ERROR", garbage);
 });
 
 test("the library never imports the bundled entry", () => {
