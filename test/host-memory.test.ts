@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { Akb, sqlite, type Actor, type Op } from "../src/index.ts";
 import { DRIVERS, tmp } from "./drivers.ts";
 import { MOST } from "../src/limits.ts";
-import { sha256 } from "../src/util.ts";
+import { digest, sha256 } from "../src/util.ts";
 import { BATCH, GLOBAL_SPACE, HOST_SCHEMA, LEVELS, SECRETS, carry, close, graph, identityText, instant, keyOf, plain, prove, reach, readStore, spaceOf, takeBack, tieKey, ties, writeBack, type End, type Finding, type HostKinds, type Name, type Plan, type Row } from "./fixtures/host-memory.ts";
 
 const loader: Actor = { id: "host", kind: "system", audience: "restricted", spaces: ["main", "project:*", "shared:*"] };
@@ -790,6 +790,11 @@ if (process.argv[2] === "--carry") {
     assert.deepEqual(runs.map((r) => r.split("-")[0]), ["carry", "migration"]);
     const size = (await fresh.dump()).tables.akb_changeset!.filter((c) => c.run === runs[1]).length, alike: [run: string, key: string][] = [[runs[0]!, "w-manual"], [runs[0]!, "c-manual"], [runs[0]!, "w-" + "0".repeat(64) + "-" + "0".repeat(64)], [runs[1]!, runs[1] + "-manual"], [runs[1]!, runs[1] + "-" + size], [runs[1]!, "other"]], notes = alike.map((_, i) => "note.beside." + "abcdef"[i]), ids: string[] = [];
     for (const [i, [run, idempotency_key]] of alike.entries()) ids.push((await fresh.submit(loader, { reason: "by other means", run, idempotency_key, ops: [{ op: "create", space: A.space, kind: "memory_note", key: notes[i]!, title: notes[i]!, audience: "personal", data: { text: notes[i]!, standing: "accepted", origin: "none" } }] })).id);
+    // Someone who reads the seed files a change under the run the first batch would have had with one row. The real batch is still found.
+    const [begun] = await fresh.list(loader, { spaces: [A.space], kind: "memory_record" }), { seed } = JSON.parse((await fresh.get(loader, begun!.key, { spaces: [A.space], kind: "memory_record" }))!.data.text), planted = "migration-" + digest([loader.id, sha256(seed + " 0 1")]);
+    assert.ok(size > 1 && runs[1] === "migration-" + digest([loader.id, sha256(seed + " 0 " + size)]));
+    notes.push("note.planted");
+    await fresh.submit(person, { reason: "planted", run: planted, idempotency_key: planted + "-0", ops: [{ op: "create", space: A.space, kind: "memory_note", key: "note.planted", title: "Planted", audience: "personal", data: { text: "Planted", standing: "accepted", origin: "none" } }] });
     const back = await takeBack(fresh, person, loader, "project-a");
     assert.deepEqual([back.skipped, back.refused.map((x) => x.what.split(": ").at(-1)).sort(), back.undone.filter((x) => ids.includes(x))], [[], ids.sort(), []]);
     assert.deepEqual((await fresh.list(loader, { spaces: [A.space], limit: 1000 })).filter((f) => f.kind !== "memory_record").map((f) => f.key).sort(), [SECRET, ...notes].sort());

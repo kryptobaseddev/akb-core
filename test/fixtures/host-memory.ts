@@ -247,7 +247,11 @@ async function standing(kb: Host, actor: Actor, scope: string, carrier = actor.i
         // The carrier was stopped before it could write the ids down. The very keys it sent under tell which changes are of this carry. A run alone does not: anyone may name it.
         const claim = (run: string, isOurs: (key: string) => boolean) => { for (const c of runs.get(run) ?? []) if (owns(c)) { const sent = String(c.idempotency_key); if (isOurs(sent)) book.ids.push((sent.startsWith("c-") ? "c" : "w") + String(c.id)); else refused.push({ row: key, what: "is of a carry that was stopped, and a change under its run has a key which that carry did not send, so that change is left alone: " + String(c.id) }); } };
         claim(runOf(book.seed), (k) => isSealed(book.seed, k));
-        for (let n = 0, size: number | undefined; (size = sizes.find((x) => runs.has(importRun(carrier, book.seed, n, x)))) !== undefined; n++) { const run = importRun(carrier, book.seed, n, size), keys = new Set(sizes.slice(0, size).map((x) => run + "-" + (x - 1))); claim(run, (k) => keys.has(k)); }
+        // Every size whose run exists, since whoever reads the seed can file a change under the run of another size.
+        for (let n = 0, there = sizes; there.length; n++) {
+          there = sizes.filter((x) => runs.has(importRun(carrier, book.seed, n, x)));
+          for (const size of there) { const run = importRun(carrier, book.seed, n, size), keys = new Set(sizes.slice(0, size).map((x) => run + "-" + (x - 1))); claim(run, (k) => keys.has(k)); }
+        }
         unfinished = true;
         for (const x of book.ids) late.add(x.slice(1));
         if (carrier === actor.id) open.push({ key, ...base, book });
@@ -752,6 +756,7 @@ export async function writeBack(kb: Host, actor: Actor, scope: string, db: Datab
  * Takes back everything the carrier wrote in one scope, newest first, by the ids in its private receipts. Each change must be the carrier's own and
  * of this space. Whatever else a receipt names stays, and is named in `refused`. Work of others stays, whatever run it
  * names, and what cannot be undone beneath it is in `skipped`. Called again, it goes on where it stopped.
+ * A change that only looks like one of a stopped carry and also touches another project is left alone and not reported, since even a notice without a name would show it.
  */
 export async function takeBack(kb: Host, person: Actor, carrier: Actor, scope: string) {
   const undone: string[] = [], skipped: { id: string; why: string }[] = [], { own, refused } = await standing(kb, person, scope, carrier.id);
