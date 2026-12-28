@@ -18,7 +18,7 @@ Needs Node 22.18 or later.
 
 ```bash
 npm init -y && npm pkg set type=module   # only in an empty folder
-npm install --save-exact @cleocode/akb-core@0.14.0
+npm install --save-exact @cleocode/akb-core@0.15.0
 ```
 
 Save this as `app.ts` and run `node app.ts`. There is no build step.
@@ -70,22 +70,22 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ## What was measured
 
-### SQLite engine in 0.14.0
+### SQLite engine in 0.15.0
 
-The [Linux CI run at `b493318`](https://github.com/kryptobaseddev/akb-core/actions/runs/52279858749/job/161677191318) compared the standalone file with the package root on Node 24.24.0. With 20,000 active SQLite entries and a warm filesystem cache, each operation ran in three fresh processes.
+[Linux CI at `98765da`](https://github.com/kryptobaseddev/akb-core/actions/runs/52384168522/job/162032043017) measured the 0.15.0 engine on Node 24.24.0 while the package still carried the 0.14.0 version number. With 20,000 active SQLite entries and a warm filesystem cache, each operation ran in three fresh processes.
 
-| Entry point | Deployment size | Median import | Median time to first `get` |
-| --- | ---: | ---: | ---: |
-| `dist/engine-file.js` | 1.18 MiB | 72.197 ms | 109.034 ms |
-| `dist/index.js` | 22.41 MiB | 133.182 ms | 171.412 ms |
+| Entry point | Deployment size | Median import | Median first `get` | Median first search | Median first search with saved index |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `dist/engine-file.js` | 1.18 MiB | 53.866 ms | 84.823 ms | 409.405 ms | 99.693 ms |
+| `dist/index.js` | 22.42 MiB | 94.916 ms | 129.247 ms | 459.543 ms | 138.565 ms |
 
-Size compares one file with the whole installed `node_modules` tree. The first answer includes Node startup, import and opening the store. These samples describe startup on one runner. They say nothing about sustained read or write throughput.
+Size compares one file with the whole installed `node_modules` tree. Times to first answer include Node startup, import and opening the store. Indexed search includes loading the saved index and excludes building it. These samples describe startup on one runner. They say nothing about sustained read or write throughput.
 
 After `npm run build`, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. The installed size comes from `npm pack && npm run try`.
 
-In a separate synthetic run, `node --no-warnings bench/host-memory.ts 1000` reported 47 seconds left when it built a saved index for the workload with ties. AKB used the index, and the database returned 145 rows during the search. The [expiry test](test/search-index.test.ts) checks the time boundary directly.
+In a separate synthetic run, `node --no-warnings bench/host-memory.ts 1000` reported 53 seconds left when it built a saved index for the workload with ties. AKB used the index, and the database returned 145 rows during the search. The [expiry test](test/search-index.test.ts) checks the time boundary directly.
 
-### Read-only references in 0.14.0
+### Read-only references in 0.15.0
 
 A fresh verified lookup took longer than reading the source directly. Repeated exact lookups were faster once the host had verified the source digest.
 
@@ -93,13 +93,13 @@ The same CI job used 10 fresh Node 24.24.0 processes per mode and 15 synthetic s
 
 | Mode | Median ms | p95 ms | Median peak MiB |
 | --- | ---: | ---: | ---: |
-| Bare Node | 18.8766 | 20.9800 | 40.7109 |
-| Read and scan text | 20.3999 | 32.7420 | 40.8398 |
-| Verified lookup | 26.5441 | 36.8586 | 46.6289 |
+| Bare Node | 15.7711 | 18.4961 | 41.7734 |
+| Read and scan text | 15.7867 | 17.9602 | 41.9141 |
+| Verified lookup | 21.5634 | 24.1946 | 47.8438 |
 
-In a running process, a text scan took 3.6269 µs, an exact `get` with a verified digest took 0.0358 µs, offline search took 7.5831 µs and an in-memory build via the package root took 153.7133 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
+In a running process, a text scan took 2.8468 µs, an exact `get` with a verified digest took 0.0252 µs, offline search took 5.7983 µs and an in-memory build via the package root took 105.2239 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
 
-After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [upgrade notes](docs/UPGRADE.md#measurements-for-0130) for older workloads. The agent and database measurements below cover earlier releases.
+After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [upgrade notes](docs/UPGRADE.md#measurements-for-0140) for older workloads. The agent and database measurements below cover earlier releases.
 
 ### What it costs an agent
 
@@ -231,7 +231,7 @@ The third change was written for revision 1, but touched another part than the s
 
 ### Protect the period you read
 
-Ending an entry can shorten its period without changing its revision. In 0.14.0, a host calling `kb.submit` can set `base: entry.rev, read: entry.valid` on an `update`. The optional `read` records both ends of the period you saw. Use `valid` for the dates you want. If the original period no longer matches, AKB returns `STALE_BASE`. Read the entry again before revising the change. The agent tool `akb_submit` does not accept `read`.
+Ending an entry can shorten its period without changing its revision. Since 0.14.0, a host calling `kb.submit` can set `base: entry.rev, read: entry.valid` on an `update`. The optional `read` records both ends of the period you saw. Use `valid` for the dates you want. If the original period no longer matches, AKB returns `STALE_BASE`. Read the entry again before revising the change. The agent tool `akb_submit` does not accept `read`.
 
 Omitting `read` keeps the previous behavior for immediate updates, which can reopen an ended entry. A change awaiting review can now go stale if it would restore time removed while it waited. Recheck dated edits spanning several versions if the start has already passed. `learn` or `write` can decline an edit that overlaps a temporary version outside the caller's access.
 
@@ -393,7 +393,7 @@ Questions and entries of every audience are sent to the service you name. If it 
 
 Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
 
-Pin the package with `npm install --save-exact @cleocode/akb-core@0.14.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.15.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
 
 ```js
 import { writeReference } from "@cleocode/akb-core";
@@ -509,7 +509,7 @@ A search miss never lifts a stop or approval requirement. See [upgrade and recov
 
 Use `@cleocode/akb-core/engine-file` when your host needs to write SQLite and its dependencies conflict with AKB's. It exports `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError`, bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API.
 
-For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.14.0` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
+For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.0` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
 
 ```js
 import { Akb, sqlite } from "./engine-file.mjs";
@@ -527,7 +527,7 @@ export async function lookup(path, actor) {
 
 Keep an open store with the copy that opened it. Check errors by `code`. Use plain JSON Schema for custom kinds because the bundle omits `defineKind`. Strict TypeScript needs the [package declarations](docs/SPEC.md#the-engine-as-one-file). The install check compiled with host Zod 4.3.6 and a separate Zod 4.6.7 for AKB.
 
-Before rolling back to 0.13.0, resolve pending changes, stop sending `read` and review access to history. The older release can reveal more metadata and lacks the new review checks. Close the store before switching versions and rebuild private search indexes afterward. See [upgrade and rollback](docs/UPGRADE.md#from-013-to-014).
+Before [rolling back to 0.14.0](docs/UPGRADE.md#from-014-to-015), remove the optional search callback. Close the store before switching versions and rebuild private search indexes afterward. For [0.13.0](docs/UPGRADE.md#from-013-to-014), also resolve pending changes, stop sending `read` and review access to history. That release can reveal more metadata and lacks the newer review checks.
 
 ### Short-lived SQLite readers
 
@@ -551,6 +551,8 @@ When an ordinary edit ends the previous version's period, an index saved during 
 Keep the index and its timing private. AKB falls back to ordinary search if the index expires, its content is damaged or the reader, schema, event hash or library version changes. Results always come from live, permission-checked rows.
 
 To measure that fallback, a trusted host can call `await kb.search(support, query, { index }, onIndex)`. After a successful search the callback receives just one word. `used` includes an empty result, `bypassed` means no index was supplied or the search was ineligible, and `rejected` means validation failed and ordinary search ran. A denied or failed search sends nothing. AKB waits for the callback and ignores failures, so keep it quick. Keep this signal private. Agent tools and standalone readers never receive it.
+
+If the index file is missing, record that in your loader and pass `index: null` for `bypassed`. A placeholder like `{ digest: "", content: "" }` counts as a supplied index and gives `rejected` for an eligible search.
 
 ### Bound a prompt and refresh a reader
 
