@@ -37,7 +37,7 @@ function compare(before: Json, after: Json, name = (field: string) => field.repl
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((f) => !alike(unnumbered(before[f]), unnumbered(after[f]))).map((f) => beside(name(f), before[f], after[f]));
 }
 /** Parts of a change that `explain` puts in words of its own. Any other part, also one added later, is shown by its name. */
-const WORDED = new Set(["op", "space", "key", "base", "kind", "title", "data", "set", "replaces", "distinct_from", "valid", "from", "correct", "override"]);
+const WORDED = new Set(["op", "space", "key", "base", "kind", "title", "data", "set", "replaces", "distinct_from", "valid", "from", "correct", "override", "read"]);
 const said = (r: { title: string; data: Json }): Json => ({ title: r.title, ...r.data });
 
 /** Published changes this caller may see, newest first, as far back as a page waits for. */
@@ -122,6 +122,8 @@ async function explain<K extends object>(kb: Akb<K>, actor: Actor, ops: readonly
     if ("distinct_from" in o && o.distinct_from?.length) notes.push(`The author says this is a different topic from ${o.distinct_from.join(", ")}.`);
     const valid = "valid" in o ? o.valid : undefined;
     if (valid?.from || valid?.to) notes.push(`Applies${valid.from ? ` from ${day(valid.from)}` : ""}${valid.to ? ` until ${day(valid.to)}` : ""}.`);
+    // Only as told: whoever may not read the version it is about gets the change without it.
+    if (o.op === "update" && o.read) notes.push(`When the author read this, it applied${o.read.from ? ` from ${day(o.read.from)}` : ""}${o.read.to ? ` until ${day(o.read.to)}` : " without an end"}.${was ? "" : " Approving it will be refused if that has changed."}`);
     const found = was || made ? null : await kb.trace(actor, o.key, { spaces: [space] }), t = found && named(found.citation)?.key === o.key ? found : null;
     return { op: o.op, space, key: o.key, title: now?.title || o.key, kind, audience: now?.audience ?? DEFAULT_AUDIENCE, fields, notes, affects: [...new Set([...t?.shown_in ?? [], ...t?.used_by ?? []])] };
   }));

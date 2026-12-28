@@ -61,7 +61,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`the review screen 
     const { kb, get, post } = await setup(), read = { from: null, to: null }, id: string[] = [];
     for (const key of ["points.rule", "returns.window"]) id.push((await kb.submit(who.bot!, { reason: "Memo", evidence, ops: [{ op: "update", key, base: 1, read, set: { audience: "public" } }] })).id);
     await kb.submit(who.olivia!, { reason: "x", ops: [{ op: "retire", key: "points.rule", base: 1, from: "2099-01-01" }] });
-    for (const c of (await get("olivia", "/api/pending")).body.changes) assert.deepEqual(c.entries[0].fields.find((f: any) => f.field === "read"), { field: "read", before: null, after: JSON.stringify(read, null, 2) });
+    for (const c of (await get("olivia", "/api/pending")).body.changes) assert.ok(c.entries[0].notes.includes("When the author read this, it applied without an end. Approving it will be refused if that has changed.") && !c.entries[0].fields.some((f: any) => f.field === "read"), JSON.stringify(c.entries[0]));
     assert.deepEqual([(await post("olivia", "/review", { id: id[0], decision: "approve" })).body.status, (await post("olivia", "/review", { id: id[1], decision: "approve" })).body.status], ["stale", "published"]);
     await kb.close();
   });
@@ -73,7 +73,7 @@ for (const [name, open] of Object.entries(DRIVERS)) describe(`the review screen 
     const { id } = await say({ op: "update", key: "office.address", base: 1, read: old.valid, set: { audience: "internal", data: { value: "2 High Street" } } });
     const own = (await kb.published(who.nina!)).find((c) => c.id === id)!, op = own.ops[0]!; assert.deepEqual([op.op, op.op === "update" && op.base, "read" in op], ["update", 1, false]);
     const seen = [await kb.published(who.nina!), await kb.pending(who.nina!), await kb.history(who.nina!, "office.address"), await kb.trace(who.nina!, "office.address"), await kb.get(who.nina!, "office.address"), await kb.worklist(who.nina!), (await get("nina", "/api/published")).body, (await get("nina", "/api/entry?key=office.address")).body];
-    for (const [i, x] of seen.entries()) assert.doesNotMatch(JSON.stringify(x), /2026-02-03|Mill Lane/, String(i));
+    for (const [i, x] of seen.entries()) assert.doesNotMatch(JSON.stringify(x), /2026-02-03|Mill Lane|the author read this/, String(i));
     // It is stored as it was sent, and whoever may read the version sees it.
     const full = (await kb.published(who.omar!)).find((c) => c.id === id)!.ops[0]!; assert.deepEqual(full.op === "update" && full.read, old.valid);
     assert.match(JSON.stringify((await get("omar", "/api/published")).body), /2026-02-03/); assert.deepEqual(await kb.verifyIntegrity(), []);
@@ -437,11 +437,13 @@ describe("the screen in a page", () => {
       kind: ["policy", "fact", /fact/], title: ["Points", "Other title", /Other title/], data: [{ statement: "2 points." }, { statement: "9 points." }, /9/], audience: [undefined, "public", /Public: anyone can read this/],
       tags: [undefined, ["loyalty"], /tags.*loyalty/], pinned: [undefined, true, /Pinned: everyone who may read this gets it with every question/], override: [undefined, true, /Overrides the standing version/], correct: [undefined, true, /Corrects the past too/],
       valid: [undefined, { from: "2030-01-01", to: "2031-01-01" }, /Applies from 2030-01-01 until 2031-01-01/], from: [undefined, "2030-01-01", /Stops applying on 2030-01-01/],
+      read: [undefined, { from: "2030-01-01", to: "2031-01-01" }, /When the author read this, it applied from 2030-01-01 until 2031-01-01\. Approving it will be refused if that has changed\./],
       distinct_from: [undefined, ["points.other"], /different topic from points\.other/], replaces: [[{ key: "a.a", base: 1 }], [{ key: "returns.rule", base: 1 }], /Replaces returns\.rule/],
     };
     /** The same for the parts inside a part, and for what stands beside the changes. */
     const inner: Record<string, [other: object, shows: RegExp]> = {
       "valid.from": [{ valid: { from: "2030-01-01" } }, /Applies from 2030-01-01\./], "valid.to": [{ valid: { to: "2031-01-01" } }, /Applies until 2031-01-01\./],
+      "read.from": [{ read: { from: "2030-01-01", to: null } }, /it applied from 2030-01-01 without an end\./], "read.to": [{ read: { from: null, to: "2031-01-01" } }, /it applied until 2031-01-01\./],
       "replaces.space": [{ space: "project:x", replaces: [{ space: "project:x", key: "a.a", base: 1 }] }, /Replaces project:x\/a\.a/], "replaces.key": [{ replaces: [{ key: "returns.rule", base: 1 }] }, /Replaces returns\.rule/], "replaces.base": [{ replaces: [{ key: "points.rule", base: 1 }] }, /written for version 1 of points\.rule, and what it would change now is version 2/],
     };
     const beside: Record<string, [other: object, shows: RegExp | null]> = {
