@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -31,7 +32,7 @@ const PLAN: Plan = {
   brain_observations: { as: "entry", kind: "memory_observation", key: ["id"], says: ["title", "subtitle", "narrative"], from: "created_at", to: "invalid_at", utc: UTC, successor: "superseded_by", level: "personal", closed },
   brain_sticky_notes: { as: "entry", kind: "memory_note", key: ["id"], says: ["content"], from: "created_at", utc: UTC, level: "personal" },
   brain_attention: { as: "entry", kind: "memory_note", key: ["id"], says: ["content"], from: "created_at", to: "expires_at", level: "personal" },
-  docs_attachments: { as: "entry", kind: "memory_document", key: ["id"], says: ["slug", "summary", "keywords"], from: "created_at", utc: UTC, successor: "superseded_by", level: "internal" },
+  docs_attachments: { as: "entry", kind: "memory_document", key: ["id"], says: ["slug", "summary", "keywords"], from: "created_at", utc: UTC, successor: "superseded_by", bytes: { body: "body", digest: "sha256" }, level: "internal" },
   brain_page_nodes: { as: "entry", kind: "memory_node", key: ["id"], says: ["label"], from: "created_at", utc: UTC, level: "personal", about: (r) => node(r.id) },
   brain_page_edges: { as: "edge", key: ["from_id", "to_id", "edge_type"], from: (r) => node(r.from_id), to: (r) => node(r.to_id), edge: (r) => plain(r.edge_type), at: "created_at", utc: UTC, level: "personal", live: (r) => Number(plain(r.weight)) > 0 },
   brain_memory_links: { as: "edge", key: ["memory_type", "memory_id", "task_id", "link_type"], from: (r) => node("t" + plain(r.memory_type) + ":" + plain(r.memory_id)), to: (r) => task(r.task_id), edge: (r) => plain(r.link_type), at: "created_at", utc: UTC, level: "personal" },
@@ -39,6 +40,10 @@ const PLAN: Plan = {
   brain_retrieval_log: { as: "held", key: ["id"], why: "what was looked up is telemetry, which ranks but does not say anything" },
 };
 const MINE = /^(brain|docs)_/;
+/** Bodies of documents: a text with both kinds of line end, and bytes with a NUL that are no UTF-8. The digests were worked out by another program and written down. */
+const TEXT = { bytes: Buffer.from("First text\r\nin two lines\n"), sha256: "61f1e2dc768f98271c9c03416485032134c796bcc2470297e5410fd29789aafc" };
+const BINARY = { bytes: Buffer.from([0x00, 0xff, 0xfe, 0x80, 0xc3, 0x28, 0x00, 0x65, 0x6e, 0x64]), sha256: "f8c4ccd98b22437825d6d3122f26295756abb3996b7d0f955715574cbe3912a2" };
+const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 function source(path: string, scope: string, extra = 0) {
   const db = new DatabaseSync(path);
@@ -49,7 +54,7 @@ function source(path: string, scope: string, extra = 0) {
     CREATE TABLE brain_observations (id TEXT PRIMARY KEY, title TEXT NOT NULL, subtitle TEXT, narrative TEXT, facts_json TEXT, source_ids TEXT, times_derived INTEGER, quality_score REAL, created_at TEXT, invalid_at TEXT, superseded_by TEXT, peer_id TEXT DEFAULT 'global', peer_scope TEXT DEFAULT 'project', raw BLOB);
     CREATE TABLE brain_sticky_notes (id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at TEXT);
     CREATE TABLE brain_attention (id TEXT PRIMARY KEY, content TEXT NOT NULL, tags BLOB, created_at INTEGER, expires_at INTEGER);
-    CREATE TABLE docs_attachments (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, slug TEXT, summary TEXT, keywords TEXT, doc_version INTEGER, created_at TEXT, supersedes TEXT, superseded_by TEXT);
+    CREATE TABLE docs_attachments (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, slug TEXT, summary TEXT, keywords TEXT, doc_version INTEGER, created_at TEXT, supersedes TEXT, superseded_by TEXT, body BLOB);
     CREATE TABLE docs_attachment_refs (attachment_id TEXT, owner_type TEXT, owner_id TEXT, attached_at TEXT, attached_by TEXT, PRIMARY KEY (attachment_id, owner_type, owner_id));
     CREATE TABLE brain_page_nodes (id TEXT PRIMARY KEY, label TEXT, created_at TEXT);
     CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL, created_at TEXT, reinforcement_count INTEGER, PRIMARY KEY (from_id, to_id, edge_type));
@@ -73,8 +78,8 @@ function source(path: string, scope: string, extra = 0) {
   add("brain_learnings", { id: "L-1", insight: "Lessons may lack a condition", confidence: 0.30000000000000004, created_at: "2026-01-01 00:00:00" });
   add("brain_sticky_notes", { id: "SN-001", content: "Water the plants", created_at: "2026-01-01 00:00:00" });
   add("brain_attention", { id: "A-1", content: "Look here", tags: new Uint8Array([11]), created_at: 1767225600000, expires_at: 1767312000000 });
-  add("docs_attachments", { id: "doc-a", sha256: "0".repeat(64), slug: "guide", summary: "First text", doc_version: 1, created_at: "2026-01-01 00:00:00", superseded_by: "doc-b" });
-  add("docs_attachments", { id: "doc-b", sha256: "1".repeat(64), slug: "guide", summary: "Second text", doc_version: 2, created_at: "2026-01-02 00:00:00", supersedes: "doc-a" });
+  add("docs_attachments", { id: "doc-a", sha256: TEXT.sha256, body: TEXT.bytes, slug: "guide", summary: "First text", doc_version: 1, created_at: "2026-01-01 00:00:00", superseded_by: "doc-b" });
+  add("docs_attachments", { id: "doc-b", sha256: BINARY.sha256, body: BINARY.bytes, slug: "guide", summary: "Second text", doc_version: 2, created_at: "2026-01-02 00:00:00", supersedes: "doc-a" });
   add("docs_attachment_refs", { attachment_id: "doc-b", owner_type: "task", owner_id: "T1", attached_at: "2026-01-02 00:00:00" });
   const tie = (a: string, b: string, type = "supports") => add("brain_page_edges", { from_id: a, to_id: b, edge_type: type, weight: 0.7, created_at: "2026-01-06 00:00:00", reinforcement_count: 2 });
   add("brain_observations", { id: "O-8", title: "Closed by its scope", narrative: "secret walnut too", created_at: "2026-01-05 00:00:00", peer_scope: "personal" });
@@ -267,6 +272,41 @@ if (process.argv[2] === "--carry") {
     }
     assert.equal(written, rows);
     db.close();
+  });
+
+  for (const [driver, make] of Object.entries(DRIVERS)) test(driver + " carries the bytes of documents and gives them back, and holds one whose body is missing, another or too large", async (t) => {
+    const kb = await open(t, make), s = store("project-a"), private_ = Buffer.from("walnut\0bytes"), doc = (d: string) => id("project-a", "docs_attachments", d), attachments = PLAN.docs_attachments!;
+    assert.ok(attachments.as === "entry");
+    const read = () => readStore(s.path, "project-a", { ...PLAN, docs_attachments: { ...attachments, closed: (r) => plain(r.id) === "doc-private" } }, MINE);
+    const put = (d: string, sum: string, body: string) => change(s.path, "INSERT INTO docs_attachments (id, sha256, slug, created_at, body) VALUES ('" + d + "', '" + sum + "', '" + d + "', '2026-01-03 00:00:00', " + body + ")");
+    put("doc-empty", EMPTY, "x''"); put("doc-private", hash("sha256", private_), "x'" + private_.toString("hex") + "'");
+    put("doc-gone", BINARY.sha256, "NULL"); put("doc-other", TEXT.sha256, "x'00'"); put("doc-large", hash("sha256", Buffer.alloc(400_000)), "zeroblob(400000)");
+    const done = await carry(kb, loader, read()), proof = await prove(kb, loader, read());
+    whole(proof, 36);
+    for (const [d, why] of [["doc-gone", "has no body"], ["doc-other", "has a body that does not match its digest"], ["doc-large", "is too large for one entry"]] as const) {
+      assert.equal(proof.held.find((h) => h.row === identityText(doc(d)))?.what, why);
+      assert.equal(found(done, doc(d)), why + ", so it stays with the host");
+      assert.equal(await kb.get(loader, keyOf(doc(d), "memory_document"), { spaces: [A.space] }), null);
+    }
+    assert.deepEqual([proof.tables.docs_attachments!.proven, proof.tables.docs_attachments!.held], [4, 3]);
+    // Whoever may read a document may read its bytes, and nobody else is told of them by any call.
+    const get = async (who: Actor, d: string, at?: string) => (await kb.get(who, keyOf(doc(d), "memory_document"), { spaces: [A.space], kind: "memory_document", ...(at ? { at } : {}) }))?.data.bytes, me: Actor = { ...reader("project-a"), audience: "internal" };
+    assert.deepEqual([await get(me, "doc-a", "2026-01-01T12:00:00Z"), await get(me, "doc-b"), await get(me, "doc-empty"), await get(me, "doc-private"), await get(loader, "doc-private")], [TEXT.bytes.toString("base64"), BINARY.bytes.toString("base64"), "", undefined, private_.toString("base64")]);
+    const heard = await told(kb, me);
+    assert.ok(heard.includes(BINARY.bytes.toString("base64")) && !heard.includes(private_.toString("base64")));
+    const bodies = (db: DatabaseSync) => db.prepare("SELECT id, typeof(body) AS type, body FROM docs_attachments ORDER BY id").all().map((r) => [r.id, r.type, [...r.body as Uint8Array]]);
+    const all = [["doc-a", "blob", [...TEXT.bytes]], ["doc-b", "blob", [...BINARY.bytes]], ["doc-empty", "blob", []], ["doc-private", "blob", [...private_]]], back = blank(s.path);
+    assert.deepEqual(await writeBack(kb, loader, "project-a", back.db), { written: 36, left: [], edited: [] });
+    assert.deepEqual(bodies(back.db), all);
+    // A body the source lost since is not proven by the bytes that are still here, and not written from them.
+    change(s.path, "UPDATE docs_attachments SET body=NULL WHERE id='doc-empty'");
+    const lost = await prove(kb, loader, read());
+    assert.deepEqual([lost.ok, lost.proven, lost.held.find((h) => h.row === identityText(doc("doc-empty")))?.what], [false, 35, "has no body"]);
+    await carry(kb, loader, read());
+    whole(await prove(kb, loader, read()), 35);
+    assert.equal(await get(me, "doc-empty"), undefined);
+    const again = blank(s.path), { written, left } = await writeBack(kb, loader, "project-a", again.db);
+    assert.deepEqual([written, left.map((x) => x.row), bodies(again.db)], [35, [identityText(doc("doc-empty"))], all.filter(([d]) => d !== "doc-empty")]);
   });
 
   test("a table nobody planned for stops everything, and damage to a carried row is found", async (t) => {
@@ -754,7 +794,7 @@ if (process.argv[2] === "--carry") {
   });
 
   test("two rows that share what they are named by are held with what names them, in whatever order they stand", async (t) => {
-    const sum = "1".repeat(64), attachments = PLAN.docs_attachments!, refs = PLAN.docs_attachment_refs!, doc = (d: string) => id("project-a", "docs_attachments", d);
+    const sum = BINARY.sha256, attachments = PLAN.docs_attachments!, refs = PLAN.docs_attachment_refs!, doc = (d: string) => id("project-a", "docs_attachments", d);
     assert.ok(attachments.as === "entry" && refs.as === "edge");
     const plan: Plan = { ...PLAN, docs_attachments: { ...attachments, successorBy: "sha256" }, docs_attachment_refs: { ...refs, from: (r) => ({ table: "docs_attachments", id: r.attachment_id!, by: "sha256" }) } };
     for (const twin of ["doc-0", "doc-c"]) {
@@ -763,7 +803,7 @@ if (process.argv[2] === "--carry") {
       whole(await prove(kb, loader, (await carry(kb, loader, read()), read())));
       assert.ok(await kb.get(loader, keyOf(doc("doc-b"), "memory_document"), { spaces: [A.space] }));
       const fresh = await open(t);
-      change(path, "INSERT INTO docs_attachments (id, sha256, slug, created_at) VALUES ('" + twin + "', '" + sum + "', 'twin', '2026-01-03 00:00:00')");
+      change(path, "INSERT INTO docs_attachments (id, sha256, slug, created_at, body) SELECT '" + twin + "', sha256, 'twin', '2026-01-03 00:00:00', body FROM docs_attachments WHERE id='doc-b'");
       const done = await carry(fresh, loader, read());
       assert.deepEqual(done.held.filter((h) => h.row.identity.table.startsWith("docs_")).map((h) => identityText(h.row.identity)).sort(), [doc("doc-a"), doc("doc-b"), doc(twin), id("project-a", "docs_attachment_refs", sum, "task", "T1")].map(identityText).sort());
       for (const d of ["doc-b", twin]) assert.match(found(done, doc(d)), /shares its sha256/);
@@ -861,7 +901,7 @@ if (process.argv[2] === "--carry") {
   });
 
   test("dates of rows and ties count, what is wrong with one is said, and an end is found by the column the plan names", async (t) => {
-    const kb = await open(t), path = store("project-a").path, sum = "1".repeat(64), doc = (d: string) => keyOf(id("project-a", "docs_attachments", d), "memory_document");
+    const kb = await open(t), path = store("project-a").path, sum = BINARY.sha256, doc = (d: string) => keyOf(id("project-a", "docs_attachments", d), "memory_document");
     change(path, `UPDATE brain_patterns SET invalid_at='whenever'; UPDATE brain_decisions SET invalid_at='2026-02-30 00:00:00' WHERE id='D003'; UPDATE brain_page_edges SET created_at='someday' WHERE edge_type='co_retrieved';
       UPDATE docs_attachments SET superseded_by='${sum}' WHERE id='doc-a'; UPDATE docs_attachment_refs SET attachment_id='${sum}';`);
     const attachments = PLAN.docs_attachments!, refs = PLAN.docs_attachment_refs!;

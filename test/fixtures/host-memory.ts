@@ -1,6 +1,6 @@
 // A host's memory and documents, carried from its own SQLite store into an AKB row by row and proved equal afterwards.
 // The host owns this schema and plan. The library knows nothing of them, and the source is only ever read.
-import { randomBytes } from "node:crypto";
+import { hash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { AkbError, defineSchema, importRecords, type Actor, type Akb, type MigrationRecord, type Op, type Submission } from "../../src/index.ts";
 import { MOST } from "../../src/limits.ts";
@@ -27,6 +27,7 @@ const row = (description: string) => ({
   description, spaces: ["project", "shared"], required: ["text", "standing", "origin"],
   fields: { text, standing: { enum: [...STANDINGS] }, origin, replaced_by: { ...link, description: "What replaced this, where the library itself could not tie the two" }, about: { ...link, description: "The entry this repeats something of" } },
 });
+const paper = row("One version of a document, with its body");
 export const HOST_SCHEMA = defineSchema({
   name: "host-memory", version: "1.0.0", extends: "akb-core",
   // Collaborators read internal. What one owner's agents noted for themselves needs one step more, and source rows two.
@@ -38,7 +39,8 @@ export const HOST_SCHEMA = defineSchema({
     memory_learning: row("A learning as the host recorded it"),
     memory_observation: row("An observation that does not expire"),
     memory_note: row("Any other authored text of the host"),
-    memory_document: row("One version of a document. Its bytes stay in the host's blob store under the digest in the source row"),
+    // The library keeps entries and no files, so a body is text in one. Its field has no audience of its own: whoever may read the document may read its bytes.
+    memory_document: { ...paper, fields: { ...paper.fields, bytes: { type: "string", description: "The body, byte for byte, as base64. Empty for an empty body" } } },
     memory_node: row("A point of the host's graph that has no other row"),
     memory_edge: {
       description: "A directed, typed tie. Each end is an entry here, or the name of something the host keeps elsewhere",
@@ -66,11 +68,12 @@ export type End = { table: string; id: string; /** The column the id stands in, 
 type Kind = "memory_node" | "memory_decision" | "memory_pattern" | "memory_learning" | "memory_observation" | "memory_note" | "memory_document";
 /** The kinds above, as types. */
 export type HostKinds = Record<Kind, { text: string; standing: typeof STANDINGS[number]; origin: string; replaced_by?: string[]; about?: string[] }> &
-  { memory_secret: { text: string }; memory_record: { text: string }; memory_edge: { edge: string; live: boolean; level: Level; from?: string[]; to?: string[]; from_outside?: string; to_outside?: string; origin: string } };
+  { memory_document: { bytes?: string }; memory_secret: { text: string }; memory_record: { text: string }; memory_edge: { edge: string; live: boolean; level: Level; from?: string[]; to?: string[]; from_outside?: string; to_outside?: string; origin: string } };
 /** Columns the host knows to be UTC where their text does not say so. Without that, a row with such a date stays with the host. */
 type Utc = { utc?: string[] };
 export type TablePlan =
   | Utc & { as: "entry"; kind: Kind; key: string[]; says: string[]; from: string; to?: string; successor?: string; /** The column a successor is named by, when it is not the key. */ successorBy?: string; standing?: (r: Row) => string | undefined;
+      /** The column that holds the body of a document, and the one with its SHA-256 in hex. A row whose body is missing or is another stays with the host. */ bytes?: { body: string; digest: string };
       level: Level; /** Rows that need more than their table does. */ closed?: (r: Row) => boolean; /** Another row this one repeats something of. It is never more open than that one. */ about?: (r: Row) => End | undefined }
   | Utc & { as: "edge"; key: string[]; from: (r: Row) => End; to: (r: Row) => End; edge: (r: Row) => string; at?: string; level: Level; /** False for a tie the host has ended but keeps. */ live?: (r: Row) => boolean }
   | { as: "held"; key: string[]; why: string };
@@ -107,6 +110,8 @@ function cell(type: string, value: unknown, bytes: unknown): Cell {
 }
 /** What a cell says, for people and search. The exact cell is in the origin. */
 export const plain = (c: Cell | undefined) => c == null ? "" : c[0] === "x" ? Buffer.from(c.slice(1), "base64").toString("utf8") : c.slice(1);
+/** The very bytes of a cell that holds text or bytes. A number has none. */
+const bytesOf = (c: Cell | undefined) => c == null || c[0] === "i" || c[0] === "r" ? undefined : Buffer.from(c.slice(1), c[0] === "t" ? "utf8" : "base64");
 
 /** Everything the store holds in tables of these names, from one read transaction. A table the plan does not know is reported, never skipped. */
 export function readStore(path: string, scope: string, plan: Plan, mine: RegExp): Snapshot {
@@ -306,10 +311,14 @@ export function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Stand
   const heirEnd = (r: Carried): End | undefined => { const p = r.plan, to = p.as === "entry" && p.successor ? r.row[p.successor] : undefined; return p.as !== "entry" || !plain(to) ? undefined : { table: r.identity.table, id: to!, ...(p.successorBy ? { by: p.successorBy } : {}) }; };
   const told = (e: End) => readable("outside" in e ? e.outside : identityText({ scope: snap.scope, table: e.table, id: [...e.by ? [e.by] : [], e.id] }));
   const said = (r: Carried) => r.plan.as === "entry" ? r.plan.says.map((c) => plain(r.row[c])).filter(Boolean).map(readable).join("\n\n") : "";
-  const fits = (r: Carried) => nameOf(r).length <= MOST.evidenceRef && ROOM + JSON.stringify(r.plan.as === "edge" ? [readable(r.plan.edge(r.row)), told(r.plan.from(r.row)), told(r.plan.to(r.row)), r.origin] : [said(r), r.origin]).length <= MOST.data;
+  const bodyOf = (r: Carried) => r.plan.as === "entry" && r.plan.bytes ? bytesOf(r.row[r.plan.bytes.body]) : undefined;
+  /** What is wrong with the body of a document. Its digest is worked out from the bytes again each time, and nothing is ever made from the digest. */
+  const spoiled = (r: Carried) => { const b = r.plan.as === "entry" ? r.plan.bytes : undefined, body = bodyOf(r); return !b ? undefined : !body ? "has no body" : hash("sha256", body) !== plain(r.row[b.digest]) ? "has a body that does not match its digest" : undefined; };
+  const fits = (r: Carried) => nameOf(r).length <= MOST.evidenceRef && ROOM + JSON.stringify(r.plan.as === "edge" ? [readable(r.plan.edge(r.row)), told(r.plan.from(r.row)), told(r.plan.to(r.row)), r.origin] : [said(r), r.origin, bodyOf(r)?.toString("base64")]).length <= MOST.data;
   for (const r of snap.rows) {
-    const p = r.plan, vague = p.as === "held" ? undefined : (p.as === "edge" ? [p.at] : [p.from, p.to]).find((c) => c !== undefined && !p.utc?.includes(c) && zoneless(r.row[c]));
+    const p = r.plan, vague = p.as === "held" ? undefined : (p.as === "edge" ? [p.at] : [p.from, p.to]).find((c) => c !== undefined && !p.utc?.includes(c) && zoneless(r.row[c])), bad = spoiled(r);
     if (p.as === "held") stays.set(r, p.why);
+    else if (bad) stays.set(r, bad);
     else if (!fits(r)) stays.set(r, "is too large for one entry");
     else if (vague !== undefined) stays.set(r, "has a date without a zone in " + vague + ", and the plan does not call that column UTC");
   }
@@ -402,7 +411,7 @@ export function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Stand
         data: { edge: readable(p.edge(r.row)), live: p.live?.(r.row) ?? true, level: strictest(p.level, ...[from, to].flatMap((e) => "outside" in e ? [e.level] : [])), ...(a ? { from: [keyFor(a)] } : { from_outside: told(from) }), ...(b ? { to: [keyFor(b)] } : { to_outside: told(to) }), origin: r.origin } });
       continue;
     }
-    const from = begins(r), ended = over(r), heir = next.get(r), tied = heirOf(key), audience = level(r), about = p.about?.(r.row), source = about && where(about);
+    const from = begins(r), ended = over(r), heir = next.get(r), tied = heirOf(key), audience = level(r), about = p.about?.(r.row), source = about && where(about), body = bodyOf(r);
     if (!began(r)) note(r, "has no readable start date");
     const unclear = p.to !== undefined && r.row[p.to] != null && !ended;
     if (unclear) note(r, "has an end date that is no date, so nobody can tell whether it still holds, and it counts as unverified");
@@ -412,7 +421,7 @@ export function prepare(snap: Snapshot, { secret, all, now, person }: Pick<Stand
     const copied = source && source !== r && source.plan.as === "entry" && !stays.has(source) && linkable(keyFor(source)) ? source : undefined;
     wants.set(me, { row: r, me, key, kind: p.kind, title: p.kind.replace("memory_", "Host "), audience, told: audience, from, to: heir && tied === keyFor(heir) && begins(heir) < until ? begins(heir) : until,
       ...(heir && heirs.has(r) ? { heir: keyFor(heir) } : tied && heir && tied === keyFor(heir) ? { heir: tied } : {}), over: [], after: [named, copied].flatMap((x) => x ? line(x) : []),
-      data: { text: said(r) || "(empty)", standing: replaced.has(r) ? "superseded" : ended ? "invalidated" : unclear ? "unverified" : known_ ?? "unverified", origin: r.origin, ...(named ? { replaced_by: [keyFor(named)] } : {}), ...(copied ? { about: [keyFor(copied)] } : {}) } });
+      data: { text: said(r) || "(empty)", standing: replaced.has(r) ? "superseded" : ended ? "invalidated" : unclear ? "unverified" : known_ ?? "unverified", origin: r.origin, ...(body ? { bytes: body.toString("base64") } : {}), ...(named ? { replaced_by: [keyFor(named)] } : {}), ...(copied ? { about: [keyFor(copied)] } : {}) } });
   }
   for (const [r] of heirs) { const heir = wants.get(nameOf(next.get(r)!)); heir?.over.push(keyFor(r)); heir?.after.push(nameOf(r)); }
   const held = [...stays].map(([row, why]): Held => ({ row, why, ...(row.plan.as === "held" ? {} : { key: keyFor(row) }), standing: replaced.has(row) ? "superseded" : "unverified" }));
@@ -697,8 +706,8 @@ export function reach(g: Graph, start: Name, way: "from" | "to", most = 1000): {
   return out;
 }
 
-/** The value a cell stands for, as the database driver takes it. */
-const value = (c: Cell) => { const s = c?.slice(1) ?? ""; return c === null ? null : c[0] === "i" ? BigInt(s) : c[0] === "r" ? Number(s) : c[0] === "t" ? s : Buffer.from(s, "base64"); };
+/** The value a cell stands for, as the database driver takes it. Bytes that are none go in as empty text and are cast, since a driver may take an empty buffer for no value. */
+const value = (c: Cell) => { const s = c?.slice(1) ?? ""; return c === null ? null : c[0] === "i" ? BigInt(s) : c[0] === "r" ? Number(s) : c[0] === "t" || !s ? s : Buffer.from(s, "base64"); };
 /**
  * The way back, as old as the last carry: writes the rows that stand in one scope into empty tables, from what the AKB holds and nothing else.
  * All of them or none: whatever goes wrong, the tables stay as they were. Each row must be, to the byte, what the source held at the last carry. If one
@@ -723,7 +732,7 @@ export async function writeBack(kb: Host, actor: Actor, scope: string, db: Datab
   try {
     for (const { table, cells } of rows) {
       const columns = Object.keys(cells);
-      db.prepare("INSERT INTO " + name(table) + " (" + columns.map(name).join(",") + ") VALUES (" + columns.map((c) => cells[c]?.[0] === "x" ? "CAST(? AS TEXT)" : "?").join(",") + ")").run(...columns.map((c) => value(cells[c] ?? null)));
+      db.prepare("INSERT INTO " + name(table) + " (" + columns.map(name).join(",") + ") VALUES (" + columns.map((c) => cells[c]?.[0] === "x" ? "CAST(? AS TEXT)" : cells[c] === "b" ? "CAST(? AS BLOB)" : "?").join(",") + ")").run(...columns.map((c) => value(cells[c] ?? null)));
     }
     db.exec("COMMIT");
   } catch (e) {
