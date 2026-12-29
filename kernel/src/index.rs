@@ -9,6 +9,7 @@ const HEAD_WEIGHT: f32 = 4.0;
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
 const QUESTION_WEIGHT: f32 = 0.3;
+const ALTERNATIVES: usize = 8;
 const PREFIX_WEIGHT: f32 = 0.25;
 /// Bump when the format or the meaning of the indexed words changes.
 const SEARCH_HEADER: &[u8] = b"AKBS1";
@@ -461,11 +462,12 @@ impl Index {
         }
     }
 
-    /// Known words within a slip or two of `w`.
-    fn respell(&self, w: &[char], scope: &Scope) -> Vec<(usize, u32)> {
+    /// Known words within a slip or two of `w`, closest first.
+    fn respell(&mut self, w: &[char], scope: &Scope) -> Vec<(u32, f32)> {
         if w.len() < 4 {
             return Vec::new();
         }
+        self.spell();
         let limit = if w.len() < 6 { 1 } else { 2 };
         let mut shared: Map<u32, u32> = Map::default();
         for g in grams(w) {
@@ -473,35 +475,42 @@ impl Index {
                 *shared.entry(t).or_default() += 1;
             }
         }
-        shared
+        let mut near: Vec<(usize, u32)> = shared
             .into_keys()
             .filter_map(|t| distance(w, &self.terms[t as usize].chars, limit).map(|d| (d, t)))
             .filter(|&(_, t)| self.visible(t, scope))
-            .collect()
-    }
-    fn alternatives(&mut self, w: &[char], scope: &Scope) -> Vec<(u32, f32)> {
-        if w.len() < 3 {
-            return Vec::new();
-        }
-        self.spell();
-        let mut near = self.respell(w, scope);
-        let prefix = near.is_empty();
-        // The first spelling trigram marks a word boundary. Filter before limiting.
-        if prefix && w.iter().all(|c| c.is_alphabetic()) && let Some(ids) = self.grams.get(&[' ', w[0], w[1]]) {
-            for &t in ids {
-                if self.terms[t as usize].chars.starts_with(w) && self.visible(t, scope) {
-                    near.push((0, t));
-                }
-            }
-        }
-        // Term ids depend on insertion order. Choose the same eight terms on every copy.
+            .collect();
+        // Term ids depend on insertion order. Choose the same eight spellings on every copy.
         near.sort_unstable_by(|&(a, i), &(b, j)| a.cmp(&b).then_with(|| self.terms[i as usize].chars.cmp(&self.terms[j as usize].chars)));
         let Some(&(closest, _)) = near.first() else { return Vec::new() };
         near.into_iter()
             .take_while(|&(d, _)| d == closest)
-            .take(8)
-            .map(|(d, t)| (t, if prefix { PREFIX_WEIGHT } else { 1.0 - d as f32 / w.len() as f32 }))
+            .take(ALTERNATIVES)
+            .map(|(d, t)| (t, 1.0 - d as f32 / w.len() as f32))
             .collect()
+    }
+    fn frequency(&self, term: u32, scope: &Scope) -> usize {
+        self.terms[term as usize].postings.iter().filter(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d))).count()
+    }
+    fn prefixes(&mut self, w: &[char], scope: &Scope, wanted: &mut Vec<(u32, f32)>) {
+        if w.len() < 3 || !w.iter().all(|c| c.is_alphabetic()) {
+            return;
+        }
+        self.spell();
+        // The first spelling trigram marks a word boundary. Count only visible postings before limiting.
+        let Some(ids) = self.grams.get(&[' ', w[0], w[1]]) else { return };
+        let mut terms = Vec::new();
+        for &t in ids {
+            let chars = &self.terms[t as usize].chars;
+            if chars.starts_with(w) {
+                let count = self.frequency(t, scope);
+                if count > 0 {
+                    terms.push((std::cmp::Reverse(count), chars, t));
+                }
+            }
+        }
+        terms.sort_unstable();
+        wanted.extend(terms.into_iter().take(ALTERNATIVES).map(|(_, _, t)| (t, PREFIX_WEIGHT)));
     }
     fn visible(&self, term: u32, scope: &Scope) -> bool {
         self.terms[term as usize].postings.iter().any(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d)))
@@ -524,7 +533,13 @@ impl Index {
         for w in &asked {
             match self.ids.get(w.as_str()) {
                 Some(&t) if self.visible(t, scope) => wanted.push((t, 1.0)),
-                _ => wanted.extend(self.alternatives(&w.chars().collect::<Vec<_>>(), scope)),
+                _ => wanted.extend(self.respell(&w.chars().collect::<Vec<_>>(), scope)),
+            }
+        }
+        // A rare completion must never displace a whole word or a spelling match.
+        if wanted.is_empty() {
+            for w in &asked {
+                self.prefixes(&w.chars().collect::<Vec<_>>(), scope, &mut wanted);
             }
         }
         self.scores.resize(self.docs.len(), 0.0);
@@ -546,7 +561,7 @@ impl Index {
         let mut touched = std::mem::take(&mut self.touched);
         for (i, (t, boost)) in wanted.into_iter().enumerate() {
             let list = &self.terms[t as usize].postings;
-            let found_in = list.iter().filter(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d))).count();
+            let found_in = self.frequency(t, scope);
             let idf = idf(held, found_in) * boost;
             for p in list {
                 let Some(d) = &self.docs[p.doc as usize] else { continue };
@@ -898,6 +913,33 @@ mod tests {
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].doc, 3);
         }
+    }
+    #[test]
+    fn rare_beginnings_cannot_displace_a_common_word_or_its_spelling() {
+        let mut x = Index::default();
+        for _ in 0..20 {
+            x.add(0, 0, "parcel", "", None);
+        }
+        x.add(0, 0, "lighthouse lightning ligament", "", None);
+        for q in ["parcel", "parcl"] {
+            let full = x.search(q, &all(), 30);
+            assert_eq!(full.len(), 20);
+            assert_eq!(x.search(&format!("{q} lig"), &all(), 30), full);
+        }
+    }
+    #[test]
+    fn prefix_limit_uses_visible_frequency_then_spelling() {
+        let mut x = Index::default();
+        for i in (0..10).rev() {
+            x.add(0, 0, &format!("parcel{i}"), "", None);
+        }
+        x.add(0, 0, "parcel9", "", None);
+        let public = Scope { audiences: vec![0], spaces: vec![0] };
+        let hits = x.search("par", &public, 20);
+        assert_eq!(hits.len(), ALTERNATIVES + 1);
+        assert!(hits.iter().all(|h| h.doc != 1 && h.doc != 2));
+        x.add(1, 0, "parcel8 parcel7", "", None);
+        assert_eq!(x.search("par", &public, 20), hits);
     }
     #[test]
     fn hidden_documents_never_match() {
