@@ -18,7 +18,7 @@ Needs Node 22.18 or later.
 
 ```bash
 npm init -y && npm pkg set type=module   # only in an empty folder
-npm install --save-exact @cleocode/akb-core@0.15.0
+npm install --save-exact @cleocode/akb-core@0.15.1
 ```
 
 Save this as `app.ts` and run `node app.ts`. There is no build step.
@@ -70,14 +70,20 @@ A change that needs a person waits on the review screen, field by field, with it
 
 ## What was measured
 
-### SQLite engine in 0.15.0
+### SQLite integrity checks in 0.15.1
 
-[Linux CI at `98765da`](https://github.com/kryptobaseddev/akb-core/actions/runs/52384168522/job/162032043017) measured the 0.15.0 engine on Node 24.24.0 while the package still carried the 0.14.0 version number. With 20,000 active SQLite entries and a warm filesystem cache, each operation ran in three fresh processes.
+On the same read-only SQLite file with 29,999 synthetic articles, median `verifyIntegrity()` time fell from 9,562.789 ms to 1,909.477 ms (a 5.01× speedup). Median peak resident memory through verification fell from 477.43 MiB to 399.19 MiB (16.4%).
+
+The [paired Linux run](https://github.com/kryptobaseddev/akb-core/actions/runs/52407038269/job/162109496952) compared 0.15.0 (`59e6120`) with the 0.15.1 candidate (`3fc48a6`, before a type annotation) in four pairs of fresh Node 24.24.0 processes, alternating which went first. All eight checks passed. Timing excludes opening the store. Memory includes startup and opening it. This measures one flat workload. [Workload details and limits](docs/UPGRADE.md#measurements-for-0151) explain what still grows with history.
+
+### SQLite engine in 0.15.1
+
+[Linux CI at `9d72561`](https://github.com/kryptobaseddev/akb-core/actions/runs/52409770713/job/162118845271) measured the 0.15.1 engine on Node 24.24.0 while the package still carried the 0.15.0 version number. With 20,000 active SQLite entries and a warm filesystem cache, each operation ran in three fresh processes.
 
 | Entry point | Deployment size | Median import | Median first `get` | Median first search | Median first search with saved index |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dist/engine-file.js` | 1.18 MiB | 53.866 ms | 84.823 ms | 409.405 ms | 99.693 ms |
-| `dist/index.js` | 22.42 MiB | 94.916 ms | 129.247 ms | 459.543 ms | 138.565 ms |
+| `dist/engine-file.js` | 1.18 MiB | 63.062 ms | 95.992 ms | 413.315 ms | 112.779 ms |
+| `dist/index.js` | 22.43 MiB | 107.059 ms | 138.914 ms | 482.949 ms | 159.553 ms |
 
 Size compares one file with the whole installed `node_modules` tree. Times to first answer include Node startup, import and opening the store. Indexed search includes loading the saved index and excludes building it. These samples describe startup on one runner. They say nothing about sustained read or write throughput.
 
@@ -85,7 +91,7 @@ After `npm run build`, run `node --no-warnings bench/cold.ts dist/engine-file.js
 
 In a separate synthetic run, `node --no-warnings bench/host-memory.ts 1000` reported 53 seconds left when it built a saved index for the workload with ties. AKB used the index, and the database returned 145 rows during the search. The [expiry test](test/search-index.test.ts) checks the time boundary directly.
 
-### Read-only references in 0.15.0
+### Read-only references in 0.15.1
 
 A fresh verified lookup took longer than reading the source directly. Repeated exact lookups were faster once the host had verified the source digest.
 
@@ -93,13 +99,13 @@ The same CI job used 10 fresh Node 24.24.0 processes per mode and 15 synthetic s
 
 | Mode | Median ms | p95 ms | Median peak MiB |
 | --- | ---: | ---: | ---: |
-| Bare Node | 15.7711 | 18.4961 | 41.7734 |
-| Read and scan text | 15.7867 | 17.9602 | 41.9141 |
-| Verified lookup | 21.5634 | 24.1946 | 47.8438 |
+| Bare Node | 15.3519 | 17.4882 | 41.6563 |
+| Read and scan text | 16.0968 | 19.0277 | 41.7695 |
+| Verified lookup | 21.8571 | 23.9583 | 47.7266 |
 
-In a running process, a text scan took 2.8468 µs, an exact `get` with a verified digest took 0.0252 µs, offline search took 5.7983 µs and an in-memory build via the package root took 105.2239 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
+In a running process, a text scan took 3.6645 µs, an exact `get` with a verified digest took 0.0512 µs, offline search took 6.5949 µs and an in-memory build via the package root took 139.5694 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
 
-After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [upgrade notes](docs/UPGRADE.md#measurements-for-0140) for older workloads. The agent and database measurements below cover earlier releases.
+After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [upgrade notes](docs/UPGRADE.md#measurements-for-0150) for older workloads. The agent and database measurements below cover earlier releases.
 
 ### What it costs an agent
 
@@ -393,7 +399,7 @@ Questions and entries of every audience are sent to the service you name. If it 
 
 Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
 
-Pin the package with `npm install --save-exact @cleocode/akb-core@0.15.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.15.1`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
 
 ```js
 import { writeReference } from "@cleocode/akb-core";
@@ -509,7 +515,7 @@ A search miss never lifts a stop or approval requirement. See [upgrade and recov
 
 Use `@cleocode/akb-core/engine-file` when your host needs to write SQLite and its dependencies conflict with AKB's. It exports `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError`, bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API.
 
-For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.0` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
+For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.1` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
 
 ```js
 import { Akb, sqlite } from "./engine-file.mjs";
@@ -527,7 +533,7 @@ export async function lookup(path, actor) {
 
 Keep an open store with the copy that opened it. Check errors by `code`. Use plain JSON Schema for custom kinds because the bundle omits `defineKind`. Strict TypeScript needs the [package declarations](docs/SPEC.md#the-engine-as-one-file). The install check compiled with host Zod 4.3.6 and a separate Zod 4.6.7 for AKB.
 
-Before [rolling back to 0.14.0](docs/UPGRADE.md#from-014-to-015), remove the optional search callback. Close the store before switching versions and rebuild private search indexes afterward. For [0.13.0](docs/UPGRADE.md#from-013-to-014), also resolve pending changes, stop sending `read` and review access to history. That release can reveal more metadata and lacks the newer review checks.
+To [roll back to 0.15.0](docs/UPGRADE.md#from-0150-to-0151), close the store before switching versions and rebuild private search indexes afterward. For [0.14.0](docs/UPGRADE.md#from-014-to-015), also remove the optional search callback. For [0.13.0](docs/UPGRADE.md#from-013-to-014), also resolve pending changes, stop sending `read` and review access to history. That release can reveal more metadata and lacks the newer review checks.
 
 ### Short-lived SQLite readers
 
@@ -636,13 +642,15 @@ Sets install once and update when their content changes. Entries your project ed
 
 `npx akb verify` recomputes every hash and says what does not fit. In code, `kb.checkIntegrity()` does the same, and `kb.verifyChanges()` looks only at what changed since the last check that found nothing wrong. It rechecks everything whenever another connection has written, and always on Postgres. Damage on disk that SQLite has not read again shows only in a new process.
 
+During verification AKB reads up to 64 events or revisions at a time in the same transaction. It skips a scan of the log for older erasures when the change set is intact. Large rows, change sets with their submitted operations and the metadata needed to check the full history can still require substantial memory.
+
 ## Security
 
 The library enforces identity, audience, spaces and policy. The database does not: anyone who can open the SQLite file or holds the Postgres password can read everything. Give agents the library, the tools or the MCP server, never the database. Whoever runs the `akb` command is trusted to say who they are.
 
 ## More
 
-- [Upgrading from 0.8, 0.9 or 0.10 and rolling back](docs/UPGRADE.md)
+- [Upgrading and rolling back](docs/UPGRADE.md)
 - [docs/SPEC.md](docs/SPEC.md): the design, the reasons for it and the known limits
 - [AGENTS.md](AGENTS.md): how to work on this code
 - [schema/core.yaml](schema/core.yaml): every core kind, audience, space and rule
