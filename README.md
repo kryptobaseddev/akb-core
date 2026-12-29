@@ -18,7 +18,7 @@ Needs Node 22.18 or later.
 
 ```bash
 npm init -y && npm pkg set type=module   # only in an empty folder
-npm install --save-exact @cleocode/akb-core@0.15.2
+npm install --save-exact @cleocode/akb-core@0.16.0
 ```
 
 Save this as `app.ts` and run `node app.ts`. There is no build step.
@@ -76,22 +76,24 @@ On the same read-only SQLite file with 29,999 synthetic articles, median `verify
 
 The [paired Linux run](https://github.com/kryptobaseddev/akb-core/actions/runs/52407038269/job/162109496952) compared 0.15.0 (`59e6120`) with the 0.15.1 candidate (`3fc48a6`, before a type annotation) in four pairs of fresh Node 24.24.0 processes, alternating which went first. All eight checks passed. Timing excludes opening the store. Memory includes startup and opening it. This measures one flat workload. [Workload details and limits](docs/UPGRADE.md#measurements-for-0151) explain what still grows with history.
 
-### SQLite engine in 0.15.2
+### SQLite engine in 0.16.0
 
-[Linux CI at `e67b453`](https://github.com/kryptobaseddev/akb-core/actions/runs/52484613202/job/162367496886) measured the 0.15.2 candidate before the package version changed from 0.15.1. On Node 24.24.0, each operation ran in three fresh processes with 20,000 active SQLite entries and a warm filesystem cache.
+[Linux CI at `f102028`](https://github.com/kryptobaseddev/akb-core/actions/runs/52528993153/job/162517465619) measured the combined search changes before the package version changed from 0.15.2 to 0.16.0. On Node 24.24.0, each operation ran in three fresh processes with 20,000 active SQLite entries and a warm filesystem cache.
 
 | Entry point | Deployment size | Median import | Median first `get` | Median first search | Median first search with saved index |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dist/engine-file.js` | 1.18 MiB | 69.134 ms | 104.391 ms | 524.686 ms | 126.155 ms |
-| `dist/index.js` | 22.43 MiB | 128.215 ms | 165.931 ms | 600.861 ms | 190.031 ms |
+| `dist/engine-file.js` | 1.19 MiB | 71.287 ms | 108.302 ms | 533.095 ms | 132.22 ms |
+| `dist/index.js` | 22.50 MiB | 131.878 ms | 172.307 ms | 604.389 ms | 193.93 ms |
 
 Size compares one file with the whole installed `node_modules` tree. Times to first answer include Node startup, import and opening the store. Indexed search includes loading the saved index and excludes building it. These samples describe startup on one runner. They say nothing about sustained read or write throughput.
 
+After warming the store, a second saved-index search took 0.974 ms through the standalone file and 0.982 ms through the package root. The [0.15.2 run](https://github.com/kryptobaseddev/akb-core/actions/runs/52492856019/job/162395104364) measured 10.494 and 9.419 ms respectively. These medians come from separate CI runs with three samples each. They include a warm in-memory view and do not estimate end-to-end agent speed.
+
 After `npm run build`, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. The installed size comes from `npm pack && npm run try`.
 
-In a separate synthetic run, `node --no-warnings bench/host-memory.ts 1000` reported 48 seconds left when it built a saved index for the workload with ties. AKB used the index, and the database returned 145 rows during the search. The [expiry test](test/search-index.test.ts) checks the time boundary directly.
+In a separate synthetic run, `node --no-warnings bench/host-memory.ts 1000` reported 47 seconds left when it built a saved index for the workload with ties. AKB used the index, and the database returned 145 rows during the search. The [expiry test](test/search-index.test.ts) checks the time boundary directly.
 
-### Read-only references in 0.15.2
+### Read-only references in 0.16.0
 
 A fresh verified lookup took longer than reading the source directly. Repeated exact lookups were faster once the host had verified the source digest.
 
@@ -99,11 +101,11 @@ The same CI job used 10 fresh Node 24.24.0 processes per mode and 15 synthetic s
 
 | Mode | Median ms | p95 ms | Median peak MiB |
 | --- | ---: | ---: | ---: |
-| Bare Node | 18.2276 | 19.6978 | 41.7695 |
-| Read and scan text | 18.0018 | 21.7877 | 41.8906 |
-| Verified lookup | 24.9488 | 32.8775 | 47.7852 |
+| Bare Node | 18.6041 | 22.9571 | 40.8398 |
+| Read and scan text | 18.9827 | 21.8256 | 40.8906 |
+| Verified lookup | 27 | 29.7873 | 46.3633 |
 
-In a running process, a text scan took 3.6129 µs, an exact `get` with a verified digest took 0.057 µs, offline search took 8.5704 µs and an in-memory build via the package root took 155.7161 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
+In a running process, a text scan took 3.6178 µs, an exact `get` with a verified digest took 0.0658 µs, offline search took 8.0041 µs and an in-memory build via the package root took 152.8759 µs. These are medians of batch averages. The comparison excludes a cached map, Git, network calls and database operations.
 
 After `npm run build`, run `node --no-warnings bench/reference.ts 10` to repeat the synthetic workload. See the [upgrade notes](docs/UPGRADE.md#measurements-for-0150) for older workloads. The agent and database measurements below cover earlier releases.
 
@@ -144,7 +146,7 @@ The default search goes by words. The one who asks is usually a language model, 
 | Nutrition questions (NFCorpus) | 0.33 | 0.37 | 0.40 |
 | Finance forum (FiQA) | 0.25 | not run | 0.34 |
 
-We reran the word and rephrasing columns for 0.10.0. The embedding scores are from the earlier benchmark. Claude Sonnet wrote the wordings seeing only the question. They are only as good as the model that writes them: wordings about something else make results worse. `npm run bench:recall` repeats the first and last columns.
+[The public comparison](https://github.com/kryptobaseddev/akb-core/actions/runs/52525023287/job/162503805143) checked 150 questions each from SciFact, NFCorpus and FiQA against 0.15.2, first as written and again with alternate wordings. All 900 ordered top-ten lists were identical. No relevant hit was lost or gained on these questions. The [short-prefix cases](test/wordings.test.ts) exercise the fallback separately. The embedding column is from an earlier benchmark. Claude Sonnet wrote the alternate wordings from questions alone. Run `npm run bench:recall` to repeat the lexical measurements.
 
 ### Fresh processes
 
@@ -399,7 +401,7 @@ Questions and entries of every audience are sent to the service you name. If it 
 
 Use a reference for a read-only handbook or release procedure. Each JSON file contains **all** its sections in plain text. Build a separate file for each project and audience. The host chooses the file after authorization. Keep drafts, credentials and private notes out of the input.
 
-Pin the package with `npm install --save-exact @cleocode/akb-core@0.15.2`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
+Pin the package with `npm install --save-exact @cleocode/akb-core@0.16.0`. In a trusted build, supply the reviewed commit's full object ID and an existing private output directory outside the checkout.
 
 ```js
 import { writeReference } from "@cleocode/akb-core";
@@ -515,7 +517,7 @@ A search miss never lifts a stop or approval requirement. See [upgrade and recov
 
 Use `@cleocode/akb-core/engine-file` when your host needs to write SQLite and its dependencies conflict with AKB's. It exports `Akb`, `sqlite`, `defineSchema`, `importRecords` and `AkbError`, bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API.
 
-For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.2` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
+For an isolated deployment, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.16.0` tarball to `engine-file.mjs`. Keep the license notices intact and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies.
 
 ```js
 import { Akb, sqlite } from "./engine-file.mjs";
@@ -547,6 +549,12 @@ const hits = await search(path, support, "return policy", index);
 ```
 
 The last argument is optional. A trusted writer can run `const index = await kb.searchIndex(support)` during a quiet period. For a non-null index, `await writeSearchIndex(directory, index)` from the main package flushes a private temporary file and atomically publishes it under a content-specific name. Use a private directory. Keep the returned path and `index.digest` in trusted storage and switch to that pair only after success. An interrupted build leaves the previous file intact. Load the file as UTF-8 and pass `{ content, digest }` to search. If it is missing, omit the index. Never take either value from an agent. Indexes contain terms and keys. Remove superseded files after readers finish.
+
+An open store retains one decoded search index and its serialized content. Repeated searches using the same authenticated strings avoid decoding the index and loading the WebAssembly search state again. The reader, roles, spaces, schema, release, event hash, content, trusted digest and validity window still have to match. AKB reranks every query and reads the visible rows from the database. A different caller can replace the slot. The store releases the slot on a failed validation or close. One-shot readers pay the initial load on every call. Keep the trusted digest separate from the file.
+
+Store search tries word beginnings only when the question, alternate wordings, situation and meaning search produced no matches. It compares alphabetic stems of at least three letters with indexed stems. Up to eight completions per stem count at quarter weight. More readable postings win, then spelling breaks ties. A spelling correction takes precedence. Scheduled or recently ended terms can suppress the fallback even when no current result survives. A match is a suggestion. Verify the cited source before acting. `ask` retains its missing-word warning for an unmatched word even when a completion suggests an entry. Direct `search` hits carry no flag for completions. Passage selection and standalone reference search keep their existing rules.
+
+When a reader loses access to a field, record or source, invalidate that reader’s derived search store immediately. Pruning can leave words in ranking statistics for 60 seconds to support reads already in progress. Successor links can retain them longer. A fresh index built from the same store can still reflect those words. Withhold search and context until a separate empty store has been populated from currently authorized fields and verified against the current permissions and source versions. Switch a trusted pointer to the new generation and recheck it before releasing buffered results. Never overwrite a live database. Resolve citations through the authoritative store.
 
 For project and shared knowledge, assign the caller only its own spaces, such as `["project:shop", "main"]`. Use `kb.search(support, query, { spaceFirst: true, index })` or `search(path, support, query, index, { spaceFirst: true })` to put project hits first, before applying the limit. Each result includes its space. Context accepts `spaceFirst` too.
 

@@ -1,3 +1,23 @@
+# From 0.15.2 to 0.16.0
+
+Close active stores, pin `npm install --save-exact @cleocode/akb-core@0.16.0` or replace the corresponding standalone files with verified copies, then reopen and rebuild saved private search indexes. Their digest includes the package version. The public API, agent tools, database format 2 and reference format 1 are unchanged. No data conversion is needed.
+
+An open store retains one decoded search index and its serialized content. Repeated searches using the same authenticated strings avoid decoding the index and loading the WebAssembly search state again. The reader, roles, spaces, schema, release, event hash, content, trusted digest and validity window still have to match. AKB reranks every query and reads the visible rows from the database. A different caller can replace the slot. The store releases the slot on a failed validation or close. One-shot readers pay the initial load on every call. Keep the trusted digest separate from the file.
+
+Store search tries word beginnings only when the question, alternate wordings, situation and meaning search produced no matches. It compares alphabetic stems of at least three letters with indexed stems. Up to eight completions per stem count at quarter weight. More readable postings win, then spelling breaks ties. A spelling correction takes precedence. Scheduled or recently ended terms can suppress the fallback even when no current result survives. A match is a suggestion. Verify the cited source before acting. `ask` retains its missing-word warning for an unmatched word even when a completion suggests an entry. Direct `search` hits carry no flag for completions. Passage selection and standalone reference search keep their existing rules.
+
+When a reader loses access to a field, record or source, invalidate that reader’s derived search store immediately. Pruning can leave words in ranking statistics for 60 seconds to support reads already in progress. Successor links can retain them longer. A fresh index built from the same store can still reflect those words. Withhold search and context until a separate empty store has been populated from currently authorized fields and verified against the current permissions and source versions. Switch a trusted pointer to the new generation and recheck it before releasing buffered results. Never overwrite a live database. Resolve citations through the authoritative store.
+
+## Roll back to 0.15.2
+
+Close the store, restore the previous verified package or standalone files, reopen and rebuild any saved indexes. Short queries that relied on the fallback can return no results again. Keep the database and its history.
+
+## Measurements for 0.16.0
+
+[Linux CI at `f102028`](https://github.com/kryptobaseddev/akb-core/actions/runs/52528993153/job/162517465619) passed 1,344 checks with zero skips on Node 24.24.0 before the version change. With 20,000 active SQLite entries, the median first search including startup and loading the index took 132.22 ms through the standalone file and 193.93 ms through the package root. After warming the store, a second saved-index search took 0.974 ms through the standalone file and 0.982 ms through the package root. The [0.15.2 run](https://github.com/kryptobaseddev/akb-core/actions/runs/52492856019/job/162395104364) measured 10.494 and 9.419 ms respectively. These medians come from separate CI runs with three samples each. They include a warm in-memory view and do not estimate end-to-end agent speed.
+
+[The public comparison](https://github.com/kryptobaseddev/akb-core/actions/runs/52525023287/job/162503805143) checked 150 questions each from SciFact, NFCorpus and FiQA against 0.15.2, first as written and again with alternate wordings. All 900 ordered top-ten lists were identical. No relevant hit was lost or gained on these questions. The [short-prefix cases](../test/wordings.test.ts) exercise the fallback separately.
+
 # From 0.15.1 to 0.15.2
 
 Close the store, pin `npm install --save-exact @cleocode/akb-core@0.15.2` and rebuild any saved private search indexes after reopening. Their digest includes the package version. The public API, agent tools, database format 2 and reference format 1 are unchanged.
