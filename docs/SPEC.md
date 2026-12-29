@@ -1,6 +1,6 @@
 # AKB Core: Agent Knowledge Base Spec
 
-Describes release 0.15.1 · December 28, 2026
+Describes release 0.15.2 · December 29, 2026
 
 ## 1. What AKB is
 
@@ -428,6 +428,8 @@ An import is an ordinary change set, so it passes the same policy and checks. `-
 | Changed in both | Stops and lists it, until you pick `ours` or `theirs` |
 | Gone from the package | Reports it, or retires it with `--prune` |
 
+With `importBundle(kb, actor, bundle, { prune: true })`, the importer checks spaces in the previous package record even if the replacement omits them all. It retires the current and scheduled versions of removed keys through the usual approval process. Import planning uses the store’s clock. `plan.dropped` lists differences between packages. [Check the stored history](UPGRADE.md#check-earlier-pruning-imports) to confirm an earlier retirement.
+
 - **Sealed.** JSON exports carry a digest, and an altered file is refused. The same content always gives the same digest.
 - **Kept installed.** `openAkb({ sets: [...] })` installs folders, files or npm packages at startup and updates them when they change. Kinds a set brings join the schema. Policy, approval and naming come only from the project.
 - **Nothing goes missing unsaid.** An import whose entries depend on or link to something that is neither in the package nor in the store is refused, in a dry run too. A package that means to rest on something from elsewhere lists those keys under `package.needs`: then it is let in, those entries read as `basis missing`, and the plan of every import lists under `missing` what is still absent. An export fills in `needs` itself. An embedded fact can never be missing.
@@ -485,7 +487,7 @@ Both databases use the same tables, stored as plain text, integers and JSON. A d
 
 `@cleocode/akb-core/engine-file` exports `Akb`, `sqlite`, `defineSchema`, `importRecords`, `AkbError` and their types. The SQLite engine bundles Zod and Ajv and imports only Node built-ins. The synthetic migration fixture is outside the shipped API. A successful synthetic import cannot establish that a live migration preserves every source record or permission.
 
-For runtime isolation, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.1` tarball to `engine-file.mjs`. Preserve its license notices and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies. Keep an open store with the copy that opened it, check errors by `code` and never pass the bundle's `Akb` to a function of the main package.
+For runtime isolation, copy `dist/engine-file.js` from the `@cleocode/akb-core@0.15.2` tarball to `engine-file.mjs`. Preserve its license notices and verify its SHA-256 against a trusted pin before loading it. Installing the package still installs its dependencies. Keep an open store with the copy that opened it, check errors by `code` and never pass the bundle's `Akb` to a function of the main package.
 
 The file alone has no declarations. Strict TypeScript reports TS7016. Install the matching package as a development dependency and put `export * from "@cleocode/akb-core/engine-file"` in `engine-file.d.mts` beside the file. The declarations refer to Zod and Ajv. In the [install check](https://github.com/kryptobaseddev/akb-core/actions/runs/52409770713/job/162118845271), the host used Zod 4.3.6, npm installed Zod 4.6.7 separately for AKB, and the host compiled with `skipLibCheck` off. Ajv compiles kinds with `new Function`. As with the main package, a host that forbids code generation from strings cannot open a store with custom kinds or create or change entries.
 
@@ -614,15 +616,15 @@ In a [paired Linux run](https://github.com/kryptobaseddev/akb-core/actions/runs/
 
 ### Measuring the SQLite engine
 
-After a build, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. In [Linux CI at `9d72561`](https://github.com/kryptobaseddev/akb-core/actions/runs/52409770713/job/162118845271), Node 24.24.0 used three fresh processes per operation, 20,000 active SQLite entries and a warm filesystem cache. CI measured the 0.15.1 engine while the package still carried the 0.15.0 version number. The standalone file took 63.062 ms to import and 95.992 ms from process launch through the first `get`. The package root took 107.059 ms and 138.914 ms respectively. From launch through the first search, the standalone file took 413.315 ms without a saved index and 112.779 ms with one. The package root took 482.949 ms and 159.553 ms respectively. These medians include loading any saved index and exclude building it. The install check measured 1.18 MiB for the JavaScript file and 22.43 MiB for the complete installed `node_modules` tree.
+After a build, run `node --no-warnings bench/cold.ts dist/engine-file.js 3` and `node --no-warnings bench/cold.ts dist/index.js 3`. [Linux CI at `e67b453`](https://github.com/kryptobaseddev/akb-core/actions/runs/52484613202/job/162367496886) measured the 0.15.2 candidate before the package version changed from 0.15.1. On Node 24.24.0, each operation ran in three fresh processes with 20,000 active SQLite entries and a warm filesystem cache. The standalone file took 69.134 ms to import and 104.391 ms from process launch through the first `get`. The package root took 128.215 ms and 165.931 ms respectively. From launch through the first search, the standalone file took 524.686 ms without a saved index and 126.155 ms with one. The package root took 600.861 ms and 190.031 ms respectively. These medians include loading any saved index and exclude building it. The install check measured 1.18 MiB for the JavaScript file and 22.43 MiB for the complete installed `node_modules` tree.
 
 ### Measuring a shipped reference
 
 After a build, `node --no-warnings bench/reference.ts 10` compares fresh Node startup, direct text extraction and verified lookup. Append a template path to use your own sections. The same Linux CI job ran this workload on Node 24.24.0. All 15 synthetic IDs and texts matched direct extraction. Reversing input order produced the same 67,356-byte JSON artifact from 66,914 bytes of source.
 
-With 10 fresh processes per mode, median and p95 times were 15.3519 and 17.4882 ms for bare Node, 16.0968 and 19.0277 ms for direct extraction and 21.8571 and 23.9583 ms for verified lookup including source hashing. Median peak memory was 41.6563, 41.7695 and 47.7266 MiB respectively.
+With 10 fresh processes per mode, median and p95 times were 18.2276 and 19.6978 ms for bare Node, 18.0018 and 21.7877 ms for direct extraction and 24.9488 and 32.8775 ms for verified lookup including source hashing. Median peak memory was 41.7695, 41.8906 and 47.7852 MiB respectively.
 
-Warm medians of batch averages were 3.6645 µs for a text scan, 0.0512 µs for exact lookup with a verified digest in memory, 6.5949 µs for offline search and 139.5694 µs for an in-memory build through the package root. The experiment excludes a cached map baseline, Git calls, network access and database operations. The [0.11.0 measurements](UPGRADE.md#measuring-the-upgrade) used a different source and runtime.
+Warm medians of batch averages were 3.6129 µs for a text scan, 0.057 µs for exact lookup with a verified digest in memory, 8.5704 µs for offline search and 155.7161 µs for an in-memory build through the package root. The experiment excludes a cached map baseline, Git calls, network access and database operations. The [0.11.0 measurements](UPGRADE.md#measuring-the-upgrade) used a different source and runtime.
 
 ### Known limits
 
