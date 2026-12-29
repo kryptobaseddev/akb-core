@@ -468,11 +468,11 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
   });
 
   test("pruning an empty package retires current and scheduled entries in the caller's project alone", async () => {
-    const { kb } = await setup(), space = "project:shop", who = { ...owner, spaces: [space] }, at = "2090-01-01";
-    const item = (key: string) => ({ space, key, kind: "fact", title: key, data: { value: 1 } });
+    const { kb } = await setup(), space = "project:shop", who = { ...owner, spaces: [space] }, at = "2026-12-02";
+    const item = (key: string, valid: { from?: string; to: string }) => ({ space, key, kind: "fact", title: key, valid, data: { value: 1 } });
     const empty = { akb: "1.0" as const, package: { name: "pack", version: "2", locked: true }, entries: [] };
     await kb.submit(who, { reason: "local", ops: [fact("local.only", 3, { space })] });
-    await importBundle(kb, who, { ...empty, package: { ...empty.package, version: "1" }, entries: [item("p.now"), { ...item("p.later"), valid: { from: at } }] });
+    await importBundle(kb, who, { ...empty, package: { ...empty.package, version: "1" }, entries: [item("p.now", { to: at }), item("p.later", { from: at, to: "2026-12-03" })] });
     assert.ok(await kb.get(who, "p.now"));
     assert.ok(await kb.get(who, "p.later", { at }));
     assert.equal((await importBundle(kb, who, empty, { prune: true })).result?.status, "published");

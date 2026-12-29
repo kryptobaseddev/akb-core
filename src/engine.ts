@@ -2392,7 +2392,7 @@ export class Akb<K extends object = CoreKinds> {
     return out;
   }
   /** @internal */
-  async _package(name: string) { return this.#read(async (c) => ({ row: (await c.db.all("SELECT * FROM akb_package WHERE name=?", [name]))[0], items: new Map((await c.db.all("SELECT item, hash FROM akb_package_item WHERE package=? AND item<>?", [name, SALT_ITEM])).map((r) => [r.item, r.hash])) })); }
+  async _package(name: string) { return this.#read(async (c) => ({ now: c.now, row: (await c.db.all("SELECT * FROM akb_package WHERE name=?", [name]))[0], items: new Map((await c.db.all("SELECT item, hash FROM akb_package_item WHERE package=? AND item<>?", [name, SALT_ITEM])).map((r) => [r.item, r.hash])) })); }
   /** @internal Those of a package's items this caller may not read, and whether each still counts. */
   async _hidden(actor: Actor, items: string[]): Promise<Map<string, boolean>> {
     return this.#read(async (c) => {
