@@ -112,7 +112,13 @@ export async function importBundle<K extends object>(kb: Akb<K>, actor: Actor, b
   for (const x of ids) { if (once.has(x)) problems.push(`${x} appears twice`); once.add(x); }
   if (problems.length) throw new AkbError("INVALID", `${problems.length} entries are not valid`, problems);
 
-  const spaces = [...new Set(items.map((e) => e.space ?? MAIN))], held = await kb._live(actor, spaces.length ? spaces : [MAIN], true), before = await kb._package(name);
+  const before = await kb._package(name), spaces = new Set(items.map((e) => e.space ?? MAIN));
+  // The last entry in a space can disappear. Leave inaccessible items to the hidden-item check below.
+  if (opts.prune) for (const id of before.items.keys()) {
+    const [space = MAIN] = id.split("/", 1);
+    if (kb._may(actor, space)) spaces.add(space);
+  }
+  const held = await kb._live(actor, spaces.size || opts.prune ? [...spaces] : [MAIN], true);
   type Local = (typeof held)[number];
   const plan: ImportPlan = { create: [], update: [], unchanged: [], kept_local: [], conflicts: [], dropped: [], missing: [] };
   const ops: ContentOp[] = [], record = new Map<string, string>(), now = new Date().toISOString();
