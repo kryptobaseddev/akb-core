@@ -90,7 +90,7 @@ export function lookup({ keys, order, kernel, heirs }: Loaded, query: string, li
     const next = heirs.get(doc);
     return next !== undefined ? { doc: next, by: RANK.heir } : keys[doc] ? { doc, by: 1 } : null;
   };
-  const look = (n: number) => kernel.search(query, { audiences: [0], spaces: [0] }, n);
+  const look = (n: number) => kernel.search(query, { audiences: [0], spaces: [0] }, n, true);
   for (let take = spaceFirst && order ? keys.length + 1 : limit * RANK.spare + RANK.extra; ; take *= RANK.wider) {
     const { hits, more } = rankMatches(look, shown, take, true), seen = new Set<string>();
     const rows = hits.map(h => ({ key: must(keys[h.doc], "an indexed key"), score: h.score, space: order?.[h.doc] ?? 0 }))

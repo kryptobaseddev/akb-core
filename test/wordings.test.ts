@@ -18,6 +18,31 @@ const shelf = [
 ];
 
 for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
+  test("live and saved search use visible word beginnings only after stronger matches miss", async t => {
+    const kb = await Akb.open(await make()), reader = { ...bot, spaces: ["main"] };
+    t.after(() => kb.close());
+    await kb.submit(olivia, { reason: "setup", ops: [...shelf, article("private.note", "Lap", "Laptop", { audience: "restricted" })] });
+    const index = await kb.searchIndex(reader);
+    assert.ok(index);
+    for (const [query, expected] of [["lap", ["laptop.setup"]], ["la", []], ["apt", []], ["tom", ["sync.tombstones"]]] as const) {
+      const live = await kb.search(reader, query);
+      assert.deepEqual(live.map(h => h.key), expected);
+      const reports: string[] = [];
+      assert.deepEqual(await kb.search(reader, query, { index }, s => reports.push(s)), live);
+      assert.deepEqual(reports, ["used"]);
+    }
+    for (const [query, also] of [["lap", "replica"], ["replica", "lap"]] as const) {
+      assert.deepEqual((await kb.search(reader, query, { also: [also] })).map(h => h.key), ["sync.tombstones"]);
+    }
+    assert.equal((await kb.search(reader, "zzzz", { also: ["lap"] }))[0]?.key, "laptop.setup");
+    const agent = kb.as(reader);
+    for (const query of ["lap", "replica lap"]) {
+      const answer = await agent.ask(query);
+      assert.match(answer.text, /Nothing in force mentions: lap\./);
+      assert.deepEqual(answer.citations, [query === "lap" ? "laptop.setup@1" : "sync.tombstones@1"]);
+    }
+  });
+
   test("another wording finds what the question misses, and shows nothing the caller may not see", async () => {
     const kb = await Akb.open(await make());
     await kb.submit(olivia, { reason: "r", ops: shelf });
@@ -59,6 +84,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.submit(olivia, { reason: "r", ops: shelf });
     await kb.embedPending();
     assert.equal((await kb.search(bot, "removal"))[0]!.key, "sync.tombstones", "found by meaning");
+    assert.deepEqual(await kb.search(bot, "tom"), await kb.search(bot, "zzzz"), "identical meaning hits take precedence over a prefix");
     broken = true;
     const warned: string[] = [], hear = (w: Error) => { if (w.name === "AkbWarning") warned.push(w.message); };
     process.on("warning", hear);

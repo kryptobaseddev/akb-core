@@ -9,6 +9,8 @@ const HEAD_WEIGHT: f32 = 4.0;
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
 const QUESTION_WEIGHT: f32 = 0.3;
+const ALTERNATIVES: usize = 8;
+const PREFIX_WEIGHT: f32 = 0.25;
 /// Bump when the format or the meaning of the indexed words changes.
 const SEARCH_HEADER: &[u8] = b"AKBS1";
 
@@ -483,15 +485,38 @@ impl Index {
         let Some(&(closest, _)) = near.first() else { return Vec::new() };
         near.into_iter()
             .take_while(|&(d, _)| d == closest)
-            .take(8)
+            .take(ALTERNATIVES)
             .map(|(d, t)| (t, 1.0 - d as f32 / w.len() as f32))
             .collect()
+    }
+    fn frequency(&self, term: u32, scope: &Scope) -> usize {
+        self.terms[term as usize].postings.iter().filter(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d))).count()
+    }
+    fn prefixes(&mut self, w: &[char], scope: &Scope, wanted: &mut Vec<(u32, f32)>) {
+        if w.len() < 3 || !w.iter().all(|c| c.is_alphabetic()) {
+            return;
+        }
+        self.spell();
+        // The first spelling trigram marks a word boundary. Count only visible postings before limiting.
+        let Some(ids) = self.grams.get(&[' ', w[0], w[1]]) else { return };
+        let mut terms = Vec::new();
+        for &t in ids {
+            let chars = &self.terms[t as usize].chars;
+            if chars.starts_with(w) {
+                let count = self.frequency(t, scope);
+                if count > 0 {
+                    terms.push((std::cmp::Reverse(count), chars, t));
+                }
+            }
+        }
+        terms.sort_unstable();
+        wanted.extend(terms.into_iter().take(ALTERNATIVES).map(|(_, _, t)| (t, PREFIX_WEIGHT)));
     }
     fn visible(&self, term: u32, scope: &Scope) -> bool {
         self.terms[term as usize].postings.iter().any(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d)))
     }
 
-    pub fn search(&mut self, query: &str, scope: &Scope, limit: usize) -> Vec<Hit> {
+    pub fn search(&mut self, query: &str, scope: &Scope, limit: usize, prefixes: bool) -> Vec<Hit> {
         let (mut asked, mut hints) = (Vec::<String>::new(), Vec::<String>::new());
         words(query, |w| {
             if !is_stop(w) {
@@ -508,8 +533,13 @@ impl Index {
         for w in &asked {
             match self.ids.get(w.as_str()) {
                 Some(&t) if self.visible(t, scope) => wanted.push((t, 1.0)),
-                // Only a word that leads nowhere is treated as a misspelling.
                 _ => wanted.extend(self.respell(&w.chars().collect::<Vec<_>>(), scope)),
+            }
+        }
+        // A rare completion must never displace a whole word or a spelling match.
+        if prefixes && wanted.is_empty() {
+            for w in &asked {
+                self.prefixes(&w.chars().collect::<Vec<_>>(), scope, &mut wanted);
             }
         }
         self.scores.resize(self.docs.len(), 0.0);
@@ -531,7 +561,7 @@ impl Index {
         let mut touched = std::mem::take(&mut self.touched);
         for (i, (t, boost)) in wanted.into_iter().enumerate() {
             let list = &self.terms[t as usize].postings;
-            let found_in = list.iter().filter(|p| self.docs[p.doc as usize].as_ref().is_some_and(|d| scope.sees(d))).count();
+            let found_in = self.frequency(t, scope);
             let idf = idf(held, found_in) * boost;
             for p in list {
                 let Some(d) = &self.docs[p.doc as usize] else { continue };
@@ -797,14 +827,14 @@ mod tests {
         for i in (0..10).rev() {
             x.add(0, 0, &format!("parcel{i}"), "", None);
         }
-        assert_eq!(x.search("parcelx", &all(), 20).len(), 8);
+        assert_eq!(x.search("parcelx", &all(), 20, true).len(), 8);
         let mut bytes = Vec::new();
         x.save_search(&mut bytes);
         let mut y = Index::load_search(&bytes).unwrap();
         for scope in [all(), Scope { audiences: vec![1], spaces: vec![0] }, Scope { audiences: vec![0], spaces: vec![1] }] {
-            for q in ["how to return", "retrun windw", "returning 30", "返送", "parcelx", "unknown"] {
+            for q in ["how to return", "retrun windw", "returning 30", "返送", "parcelx", "par", "unknown"] {
                 for limit in [1, 20] {
-                    assert_eq!(x.search(q, &scope, limit), y.search(q, &scope, limit), "{q}");
+                    assert_eq!(x.search(q, &scope, limit, true), y.search(q, &scope, limit, true), "{q}");
                 }
             }
         }
@@ -855,20 +885,69 @@ mod tests {
     #[test]
     fn finds_words_stems_and_misspellings() {
         let mut x = sample();
-        assert_eq!(x.search("returning", &all(), 10).len(), 2);
-        assert_eq!(x.search("retrun windw", &all(), 10)[0].doc, 0);
-        assert!(x.search("submarine telescope", &all(), 10).is_empty());
-        assert!(x.search("the", &all(), 10).is_empty());
-        assert!(x.search("how", &all(), 10).is_empty());
-        assert_eq!(x.search("how do I return something", &all(), 10)[0].doc, 1);
+        assert_eq!(x.search("returning", &all(), 10, true).len(), 2);
+        assert_eq!(x.search("retrun windw", &all(), 10, true)[0].doc, 0);
+        assert!(x.search("submarine telescope", &all(), 10, true).is_empty());
+        assert!(x.search("the", &all(), 10, true).is_empty());
+        assert!(x.search("how", &all(), 10, true).is_empty());
+        assert_eq!(x.search("how do I return something", &all(), 10, true)[0].doc, 1);
+    }
+    #[test]
+    fn word_beginnings_are_a_last_resort_in_the_readers_scope() {
+        let mut x = Index::default();
+        let public = Scope { audiences: vec![0], spaces: vec![0] };
+        x.add(0, 0, "lighthouse 12345", "", None);
+        let hits = x.search("lig", &public, 10, true);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score < x.search("lighthouse", &public, 10, true)[0].score);
+        for q in ["li", "igh", "123"] {
+            assert!(x.search(q, &public, 10, true).is_empty());
+        }
+        x.add(1, 0, "lig ligament", "", None);
+        x.add(0, 1, "lig lighter", "", None);
+        assert_eq!(x.search("lig", &public, 10, true), hits);
+        assert_eq!(x.search("lig", &all(), 10, true)[0].doc, 1);
+        x.add(0, 0, "light", "", None);
+        for q in ["light", "ligh", "lights"] {
+            let found = x.search(q, &public, 10, true);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].doc, 3);
+        }
+    }
+    #[test]
+    fn rare_beginnings_cannot_displace_a_common_word_or_its_spelling() {
+        let mut x = Index::default();
+        for _ in 0..20 {
+            x.add(0, 0, "parcel", "", None);
+        }
+        x.add(0, 0, "lighthouse lightning ligament", "", None);
+        for q in ["parcel", "parcl"] {
+            let full = x.search(q, &all(), 30, true);
+            assert_eq!(full.len(), 20);
+            assert_eq!(x.search(&format!("{q} lig"), &all(), 30, true), full);
+        }
+    }
+    #[test]
+    fn prefix_limit_uses_visible_frequency_then_spelling() {
+        let mut x = Index::default();
+        for i in (0..10).rev() {
+            x.add(0, 0, &format!("parcel{i}"), "", None);
+        }
+        x.add(0, 0, "parcel9", "", None);
+        let public = Scope { audiences: vec![0], spaces: vec![0] };
+        let hits = x.search("par", &public, 20, true);
+        assert_eq!(hits.len(), ALTERNATIVES + 1);
+        assert!(hits.iter().all(|h| h.doc != 1 && h.doc != 2));
+        x.add(1, 0, "parcel8 parcel7", "", None);
+        assert_eq!(x.search("par", &public, 20, true), hits);
     }
     #[test]
     fn hidden_documents_never_match() {
         let mut x = sample();
         let public = Scope { audiences: vec![0], spaces: vec![0] };
-        assert!(x.search("margin", &public, 10).is_empty());
-        assert!(x.search("margn", &public, 10).is_empty());
-        assert!(x.search("days", &Scope { audiences: vec![0], spaces: vec![9] }, 10).is_empty());
+        assert!(x.search("margin", &public, 10, true).is_empty());
+        assert!(x.search("margn", &public, 10, true).is_empty());
+        assert!(x.search("days", &Scope { audiences: vec![0], spaces: vec![9] }, 10, true).is_empty());
     }
     #[test]
     fn removing_leaves_the_index_as_if_never_added() {
@@ -878,7 +957,7 @@ mod tests {
         b.remove(n);
         b.remove(n);
         for q in ["return window", "days", "parcel", "windw"] {
-            assert_eq!(a.search(q, &all(), 10), b.search(q, &all(), 10), "{q}");
+            assert_eq!(a.search(q, &all(), 10, true), b.search(q, &all(), 10, true), "{q}");
         }
         assert!(b.nearest(vec![1.0, 0.0], &all(), 5, 0.0).is_empty());
         assert!(b.lookalikes(&all(), 0, 0, "return parcel", 0.75).is_empty());
@@ -889,9 +968,9 @@ mod tests {
         for i in 0..500 {
             x.add(0, 0, &format!("item {i}"), &"parcel ".repeat(i % 7 + 1), None);
         }
-        let full = x.search("parcel item", &all(), 0xffff);
+        let full = x.search("parcel item", &all(), 0xffff, true);
         assert_eq!(full.len(), 500);
-        assert_eq!(x.search("parcel item", &all(), 9), full[..9]);
+        assert_eq!(x.search("parcel item", &all(), 9, true), full[..9]);
     }
     #[test]
     fn lookalikes_are_rewordings_not_siblings() {

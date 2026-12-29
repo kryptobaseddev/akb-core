@@ -16,6 +16,7 @@ async function rows(set: string, name: string): Promise<any[]> {
 const owner: Actor = { id: "o", kind: "human", roles: ["owner"], audience: "internal", spaces: ["main"] };
 const keyOf = (id: string) => "doc." + id.replace(/\d/g, (d) => "bcdfghjklm"[+d]!).toLowerCase().replace(/[^a-z]+/g, "-");
 const out: Record<string, object> = {};
+const rankings: string[] = [];
 for (const set of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(SETS)) {
   if (!SETS[set]) throw new Error(`no such set: ${set}`);
   const [docs, asked, judged] = await Promise.all(["corpus.jsonl", "queries.jsonl", "qrels/test.jsonl"].map((f) => rows(set, f)));
@@ -27,6 +28,7 @@ for (const set of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(
     let found = 0, order = 0;
     for (const id of ids) {
       const want = right.get(id)!, got = (await kb.search(owner, text.get(id)!, { limit: 10, also: also(id) })).map((h) => h.key);
+      if (process.env.AKB_RANKINGS) rankings.push(JSON.stringify([set, id, !!also(id), got]));
       const gain = (list: number[]) => list.slice(0, 10).reduce((a, g, i) => a + (2 ** g - 1) / Math.log2(i + 2), 0);
       found += got.filter((k) => want.has(k)).length / want.size;
       order += gain(got.map((k) => want.get(k) ?? 0)) / gain([...want.values()].sort((a, b) => b - a));
@@ -38,3 +40,4 @@ for (const set of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(
   await kb.close();
 }
 console.table(out);
+if (process.env.AKB_RANKINGS) writeFileSync(process.env.AKB_RANKINGS, rankings.join("\n") + "\n");

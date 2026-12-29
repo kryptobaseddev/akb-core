@@ -77,7 +77,7 @@ export class Kernel {
   loadSearch(data: Uint8Array): boolean {
     return this.#call(OP.loadSearch, { buf: data, at: data.byteLength }).getUint32(0, true) === 1;
   }
-  search(query: string, scope: Scope, limit: number) { return this.#hits(this.#call(OP.search, new Request().num(limit).scope(scope).text(fold(query)))); }
+  search(query: string, scope: Scope, limit: number, prefixes = false) { return this.#hits(this.#call(OP.search, new Request().num(limit).num(+prefixes).scope(scope).text(fold(query)))); }
   nearest(v: Float32Array, scope: Scope, limit: number, floor: number) { return this.#hits(this.#call(OP.nearest, new Request().num(limit).float(floor).scope(scope).floats(v))); }
   /** Existing entries whose name says the same thing as `claim`, closest first: all that `scope` may read, so leave out what does not count before stopping at a few. How rare a word is counts the names in `scope` alone. */
   lookalikes(scope: Scope, space: number, kind: number, claim: string, threshold: number) { return this.#hits(this.#call(OP.lookalikes, new Request().num(space).num(kind).float(threshold).scope(scope).text(fold(claim)))); }
