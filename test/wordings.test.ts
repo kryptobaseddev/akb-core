@@ -31,6 +31,10 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
       assert.deepEqual(await kb.search(reader, query, { index }, s => reports.push(s)), live);
       assert.deepEqual(reports, ["used"]);
     }
+    for (const [query, also] of [["lap", "replica"], ["replica", "lap"]] as const) {
+      assert.deepEqual((await kb.search(reader, query, { also: [also] })).map(h => h.key), ["sync.tombstones"]);
+    }
+    assert.equal((await kb.search(reader, "zzzz", { also: ["lap"] }))[0]?.key, "laptop.setup");
   });
 
   test("another wording finds what the question misses, and shows nothing the caller may not see", async () => {
@@ -74,6 +78,7 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     await kb.submit(olivia, { reason: "r", ops: shelf });
     await kb.embedPending();
     assert.equal((await kb.search(bot, "removal"))[0]!.key, "sync.tombstones", "found by meaning");
+    assert.deepEqual(await kb.search(bot, "tom"), await kb.search(bot, "zzzz"), "identical meaning hits take precedence over a prefix");
     broken = true;
     const warned: string[] = [], hear = (w: Error) => { if (w.name === "AkbWarning") warned.push(w.message); };
     process.on("warning", hear);

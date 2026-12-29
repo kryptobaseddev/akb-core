@@ -710,9 +710,13 @@ export class Snapshot extends View {
         more ||= ranked.more;
         return ranked.hits;
       };
-      const words = (q: string) => deep((ask) => this.kernel.search(q, scope, ask)), near = (o.vectors ?? []).map((v) => deep((ask) => this.kernel.nearest(v, scope, ask, RANK.nearest)));
-      const asked = added([query, ...o.also ?? []].map(words)), around = doing ? words(doing) : [];
-      const lists = [doing || fitting.size ? this.#weigh(asked, around, fitting) : asked, ...(near.length ? [added(near)] : [])];
+      const words = (q: string, prefixes: boolean) => deep(ask => this.kernel.search(q, scope, ask, prefixes));
+      const near = (o.vectors ?? []).map(v => deep(ask => this.kernel.nearest(v, scope, ask, RANK.nearest)));
+      const asked = (prefixes: boolean) => added([query, ...o.also ?? []].map(q => words(q, prefixes)));
+      const text = doing || fitting.size ? this.#weigh(asked(false), doing ? words(doing, false) : [], fitting) : asked(alone);
+      const lists = [text, ...(near.length ? [added(near)] : [])];
+      // A guessed word in any phrasing must not displace an answer from another source.
+      if (!alone && lists.every(l => !l.length)) lists[0] = asked(true);
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       const [list] = lists;

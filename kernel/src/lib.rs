@@ -101,8 +101,9 @@ pub extern "C" fn call(op: u32) -> *const u8 {
             }
             4 => {
                 let limit = r.num() as usize;
+                let prefixes = r.num() != 0;
                 let scope = r.scope();
-                put_hits(out, &index.search(r.text(), &scope, limit));
+                put_hits(out, &index.search(r.text(), &scope, limit, prefixes));
             }
             5 => {
                 let limit = r.num() as usize;
