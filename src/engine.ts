@@ -1,4 +1,4 @@
-import { lookup, saveIndex, type SearchIndex } from "./search-index.ts";
+import { loadIndex, lookup, saveIndex, type SearchIndex } from "./search-index.ts";
 export type { SearchIndex } from "./search-index.ts";
 import { sqlite } from "./driver.ts";
 import type { Driver, Sql, SqlValue } from "./driver.ts";
@@ -323,7 +323,7 @@ export class Akb<K extends object = CoreKinds> {
     if (typeof x.id !== "string" || !x.id || x.id.includes("\0") || !x.id.isWellFormed() || !CALLERS.some((c) => c === x.kind) || typeof x.audience !== "string" || !this.schema.audiences().includes(x.audience) || !strings(x.roles) || !strings(x.spaces))
       throw new AkbError("DENIED", `the host did not say who is calling; an actor needs an id, a kind and an audience of ${this.schema.audiences().join(", ")}`);
   }
-  close() { return this.#driver.close(); }
+  close() { this.#saved = null; return this.#driver.close(); }
 
   // ---------------------------------------------------------------- plumbing
   #now() { return this.#clock().toISOString(); }
@@ -574,13 +574,16 @@ export class Akb<K extends object = CoreKinds> {
     });
   }
 
+  #saved: ReturnType<typeof loadIndex> = null;
   async #indexed(actor: Actor, query: string, index: SearchIndex, limit: number, spaceFirst: boolean) {
     return this.#read(async c => {
       const spaces = this.#indexSpaces(c, actor);
       if (!spaces) return undefined;
       const [head] = await c.db.all("SELECT seq, hash FROM akb_event ORDER BY seq DESC LIMIT 1");
-      const hits = lookup(index, actor, c.schema.digest, head?.hash ?? "", c.now, query, limit, spaceFirst);
-      if (!hits?.length) return hits ? [] : null;
+      this.#saved = loadIndex(index, actor, c.schema.digest, head?.hash ?? "", c.now, this.#saved);
+      if (!this.#saved) return null;
+      const hits = lookup(this.#saved, query, limit, spaceFirst);
+      if (!hits.length) return [];
       const v = await this.#slice(c, spaces, hits.map(h => h.key), LATEST, c.now), out: SearchHit[] = [];
       for (const h of hits) {
         const found = v.seen(actor, spaces, h.key, c.now);
