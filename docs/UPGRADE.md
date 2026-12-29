@@ -1,3 +1,28 @@
+# From 0.15.1 to 0.15.2
+
+Close the store, pin `npm install --save-exact @cleocode/akb-core@0.15.2` and rebuild any saved private search indexes after reopening. Their digest includes the package version. The public API, agent tools, database format 2 and reference format 1 are unchanged.
+
+A pruning import now retires current and scheduled entries removed from the package even when the replacement omits an entire space. An empty replacement no longer requires access to `main` just to prune a project. Import planning uses the store’s configured clock. An import without `prune` still leaves removed entries in place.
+
+## Check earlier pruning imports
+
+An earlier import could list an entry in `plan.dropped` and leave it readable or scheduled. The next package record may already omit the key, so upgrading and repeating the latest import can miss it.
+
+1. Compare the trusted package before the change with the approved replacement. Check each removed space and key under its installed name, including any prefix or space mapping. Use a caller authorized to inspect every affected space and audience. If that coverage is incomplete, leave the check open.
+2. Call `kb.history(actor, key, { space })` for each removed key. A revision with `live: true` is still in force or scheduled. Check the source, later edits and intended removals before changing anything. Keep an independent backup and withhold any unconfirmed entry from use.
+3. For an ordinary entry, submit a reviewed `retire` change against the newest live revision. For a locked entry, a person or the host must correct it through the managing package. Rehearse the correction in an isolated copy first. Never reinstall a stale package over later writes. If the store is a disposable copy, rebuild it separately from trusted sources and retain the history needed to resolve existing citations.
+4. Complete any required approvals. If an import waited for approval, repeat that same import after approval to record it as installed. Recheck the exact keys and their schedules, confirm that unrelated entries remain available and verify that prior revisions are still in history.
+
+## Roll back to 0.15.1
+
+Close the store, pin `npm install --save-exact @cleocode/akb-core@0.15.1` or restore the matching standalone files from a verified package, then reopen and rebuild saved private search indexes. Switching versions leaves committed retirements in place. Earlier pruning behavior returns.
+
+## Measurements for 0.15.2
+
+[Linux CI at `e67b453`](https://github.com/kryptobaseddev/akb-core/actions/runs/52484613202/job/162367496886) passed all 1,340 checks on Node 24.24.0 before the package version changed from 0.15.1. The [pruning checks](../test/relations.test.ts) ran on SQLite, better-sqlite3, embedded Postgres and a PostgreSQL 17 server. They confirmed the results of reads after pruning, including a scheduled entry, and checked that the revisions remained in history.
+
+On the same runner, with 20,000 active SQLite entries and three fresh processes per operation, median time from process launch through the first `get` was 104.391 ms for the standalone file and 165.931 ms for the package root. The first search took 524.686 ms and 600.861 ms respectively, or 126.155 ms and 190.031 ms with a saved index. The [workloads and commands](../README.md#sqlite-engine-in-0152) describe startup and exclude index construction.
+
 # From 0.15.0 to 0.15.1
 
 Pin `npm install --save-exact @cleocode/akb-core@0.15.1`. The public API, agent tools, database format 2 and reference format 1 are unchanged. Close the store before switching versions and rebuild saved private search indexes afterward. Their digest includes the package version.
@@ -26,7 +51,7 @@ Both engines matched all 29,999 synthetic articles and passed the access checks.
 
 For the standalone file, median time from launch through the first search was 413.315 ms without a saved index and 112.779 ms with one. The package root took 482.949 ms and 159.553 ms respectively. Indexed search includes loading an existing index and excludes building it.
 
-For 15 synthetic reference sections and 10 fresh processes per mode, median time to first answer was 16.0968 ms for direct extraction and 21.8571 ms for verified lookup. See the [workloads and commands](../README.md#sqlite-engine-in-0151). The agent token comparison is historical and covers 0.8.0 and a 0.10.0 candidate.
+For 15 synthetic reference sections and 10 fresh processes per mode, median time to first answer was 16.0968 ms for direct extraction and 21.8571 ms for verified lookup. See the [workloads and commands](https://github.com/kryptobaseddev/akb-core/blob/v0.15.1/README.md#sqlite-engine-in-0151). The agent token comparison is historical and covers 0.8.0 and a 0.10.0 candidate.
 
 # From 0.14 to 0.15
 
