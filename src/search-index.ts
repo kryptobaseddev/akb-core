@@ -9,8 +9,8 @@ import { cutoff, docsOf, rankMatches, type View } from "./view.ts";
 /** Private host data. Keep the digest in trusted storage, separate from the index contents. */
 export type SearchIndex = { digest: string; content: string };
 
-function digest(actor: Actor, schema: string, head: string, content: string) {
-  return sha256(JSON.stringify([VERSION, schema, head, actor.id, actor.kind, actor.audience, actor.roles, actor.spaces]) + content);
+function binding(actor: Actor, schema: string, head: string) {
+  return JSON.stringify([VERSION, schema, head, actor.id, actor.kind, actor.audience, actor.roles, actor.spaces]);
 }
 
 const Image = z.object({
@@ -64,17 +64,28 @@ export function saveIndex(v: View, actor: Actor, spaces: string[], now: string, 
   const data = Buffer.from(kernel.saveSearch()).toString("base64");
   if (!data) return null;
   const content = JSON.stringify({ at: now, until, keys, order: order.length ? order : undefined, successors, data });
-  return { digest: digest(actor, v.schema.digest, head, content), content };
+  return { digest: sha256(binding(actor, v.schema.digest, head) + content), content };
 }
 
-/** A miss here asks the normal reader to rebuild. Only the database supplies the results' text. */
-export function lookup(index: SearchIndex, actor: Actor, schema: string, head: string, now: string, query: string, limit: number, spaceFirst: boolean) {
-  const { content } = index;
-  if (typeof content !== "string" || digest(actor, schema, head, content) !== index.digest) return null;
+type Loaded = SearchIndex & Omit<z.infer<typeof Image>, "data" | "successors"> & {
+  binding: string; kernel: Kernel; heirs: Map<number, number>;
+};
+
+/** Compare the exact strings we verified. Both the host's index and the actor can change in place. */
+export function loadIndex(index: SearchIndex, actor: Actor, schema: string, head: string, now: string, last: Loaded | null): Loaded | null {
+  const { content, digest } = index, bound = binding(actor, schema, head);
+  if (last && last.binding === bound && last.digest === digest && last.content === content)
+    return last.at <= now && now < last.until ? last : null;
+  if (typeof content !== "string" || sha256(bound + content) !== digest) return null;
   const image = Image.safeParse(readJson(content));
   if (!image.success || image.data.at > now || image.data.until <= now) return null;
-  const { keys, data, order, successors } = image.data, kernel = new Kernel(), heirs = new Map(successors);
+  const { data, successors, ...meta } = image.data, kernel = new Kernel();
   if (!kernel.loadSearch(Buffer.from(data, "base64"))) return null;
+  return { ...meta, content, digest, binding: bound, kernel, heirs: new Map(successors) };
+}
+
+/** Only the database supplies the results' text. */
+export function lookup({ keys, order, kernel, heirs }: Loaded, query: string, limit: number, spaceFirst: boolean) {
   const shown = (doc: number) => {
     const next = heirs.get(doc);
     return next !== undefined ? { doc: next, by: RANK.heir } : keys[doc] ? { doc, by: 1 } : null;
