@@ -18,6 +18,21 @@ const shelf = [
 ];
 
 for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
+  test("live and saved search use visible word beginnings only after stronger matches miss", async t => {
+    const kb = await Akb.open(await make()), reader = { ...bot, spaces: ["main"] };
+    t.after(() => kb.close());
+    await kb.submit(olivia, { reason: "setup", ops: [...shelf, article("private.note", "Lap", "Laptop", { audience: "restricted" })] });
+    const index = await kb.searchIndex(reader);
+    assert.ok(index);
+    for (const [query, expected] of [["lap", ["laptop.setup"]], ["la", []], ["apt", []], ["tom", ["sync.tombstones"]]] as const) {
+      const live = await kb.search(reader, query);
+      assert.deepEqual(live.map(h => h.key), expected);
+      const reports: string[] = [];
+      assert.deepEqual(await kb.search(reader, query, { index }, s => reports.push(s)), live);
+      assert.deepEqual(reports, ["used"]);
+    }
+  });
+
   test("another wording finds what the question misses, and shows nothing the caller may not see", async () => {
     const kb = await Akb.open(await make());
     await kb.submit(olivia, { reason: "r", ops: shelf });
