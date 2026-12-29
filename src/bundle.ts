@@ -112,10 +112,16 @@ export async function importBundle<K extends object>(kb: Akb<K>, actor: Actor, b
   for (const x of ids) { if (once.has(x)) problems.push(`${x} appears twice`); once.add(x); }
   if (problems.length) throw new AkbError("INVALID", `${problems.length} entries are not valid`, problems);
 
-  const spaces = [...new Set(items.map((e) => e.space ?? MAIN))], held = await kb._live(actor, spaces.length ? spaces : [MAIN], true), before = await kb._package(name);
+  const before = await kb._package(name), spaces = new Set(items.map((e) => e.space ?? MAIN));
+  // The last entry in a space can disappear. Leave inaccessible items to the hidden-item check below.
+  if (opts.prune) for (const id of before.items.keys()) {
+    const [space = MAIN] = id.split("/", 1);
+    if (kb._may(actor, space)) spaces.add(space);
+  }
+  const held = await kb._live(actor, spaces.size || opts.prune ? [...spaces] : [MAIN], true);
   type Local = (typeof held)[number];
   const plan: ImportPlan = { create: [], update: [], unchanged: [], kept_local: [], conflicts: [], dropped: [], missing: [] };
-  const ops: ContentOp[] = [], record = new Map<string, string>(), now = new Date().toISOString();
+  const ops: ContentOp[] = [], record = new Map<string, string>(), now = before.now;
   const lane = (e: { space?: string; key: string; override?: boolean }) => `${e.space ?? MAIN}/${e.key}${e.override ? "#override" : ""}`;
   const group = <T>(list: T[], by: (x: T) => string) => { const m = new Map<string, T[]>(); for (const x of list) { const l = m.get(by(x)); if (l) l.push(x); else m.set(by(x), [x]); } return m; };
   // What an entry says is compared apart from when it applies, because an export dates a version from its last edit.

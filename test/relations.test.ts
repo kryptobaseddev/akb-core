@@ -458,10 +458,28 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
     const next = pack("2.0.0", item("p.open", { data: { value: 2 } })); for (const o of [{}, { prune: true }, { conflicts: "theirs" as const }]) assert.deepEqual((await importBundle(kb, ed, next, { dryRun: true, ...o })).plan.dropped, ["main/p.gone"]);
     assert.equal((await fails("DENIED", importBundle(kb, ed, next, { prune: true }))).detail, undefined); assert.equal((await live()).length, 5);
     assert.deepEqual((await importBundle(kb, ed, next)).plan.dropped, ["main/p.gone"]);
+    assert.equal((await live()).length, 5);
     // They are still the package's, for someone who may read them.
     const by = await importBundle(kb, own, next, { prune: true }); assert.deepEqual(by.plan.dropped.sort(), ["main/p.later", "main/p.shut", "market:eu/p.eu"]);
+    assert.deepEqual(await live(), ["p.gone", "p.open"]);
     // A trial run refuses what the import would.
     const marked = pack("3.0.0", item("p.open", { title: "See [unavailable p.x@1 #1]" })); for (const dryRun of [true, false]) await fails("INVALID", importBundle(kb, own, marked, { dryRun }));
+    await kb.close();
+  });
+
+  test("pruning an empty package retires current and scheduled entries in the caller's project alone", async () => {
+    const { kb } = await setup(), space = "project:shop", who = { ...owner, spaces: [space] }, at = "2026-12-02";
+    const item = (key: string, valid: { from?: string; to: string }) => ({ space, key, kind: "fact", title: key, valid, data: { value: 1 } });
+    const empty = { akb: "1.0" as const, package: { name: "pack", version: "2", locked: true }, entries: [] };
+    await kb.submit(who, { reason: "local", ops: [fact("local.only", 3, { space })] });
+    await importBundle(kb, who, { ...empty, package: { ...empty.package, version: "1" }, entries: [item("p.now", { to: at }), item("p.later", { from: at, to: "2026-12-03" })] });
+    assert.ok(await kb.get(who, "p.now"));
+    assert.ok(await kb.get(who, "p.later", { at }));
+    assert.equal((await importBundle(kb, who, empty, { prune: true })).result?.status, "published");
+    assert.equal(await kb.get(who, "p.now"), null);
+    assert.equal(await kb.get(who, "p.later", { at }), null);
+    assert.ok(await kb.get(who, "local.only"));
+    for (const key of ["p.now", "p.later"]) assert.deepEqual((await kb.history(who, key, { space })).map((r) => r.live), [false]);
     await kb.close();
   });
 
