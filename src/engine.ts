@@ -604,7 +604,7 @@ export class Akb<K extends object = CoreKinds> {
     let hits = indexed;
     if (!hits) {
       const { v, at, now } = await this.#moment(opts.at);
-      hits = v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation, spaceFirst: opts.spaceFirst });
+      hits = v.search(actor, this.#lookIn(actor, v.schema, opts.spaces), query, { now, at, kind: opts.kind, limit: opts.limit, also, vectors, situation, spaceFirst: opts.spaceFirst, prefixes: true });
     }
     if (onIndex) {
       try { await onIndex(indexed ? "used" : indexed === null ? "rejected" : "bypassed"); }

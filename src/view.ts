@@ -696,7 +696,7 @@ export class Snapshot extends View {
    * that without drowning the question: their words count for less, and an entry whose trigger fits is lifted.
    * `vectors` holds the question first, then its other wordings.
    */
-  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation; spaceFirst?: boolean }): SearchHit[] {
+  search(actor: Actor, spaces: string[], query: string, o: { at: string; now: string; kind?: string; limit?: number; also?: string[]; vectors?: Float32Array[]; situation?: Situation; spaceFirst?: boolean; prefixes?: boolean }): SearchHit[] {
     const can = this.schema.readable(actor.audience), limit = count(o.limit, PAGE.search);
     const scope = this.#scope(can, spaces), grouped = o.spaceFirst && spaces.length > 1;
     const doing = o.situation ? wordsOf(o.situation) : "", fitting = o.situation ? this.#fitting(can, spaces, o.situation, o.at, o.kind) : new Map<string, { weight: number; matched: string[] }>();
@@ -713,10 +713,11 @@ export class Snapshot extends View {
       const words = (q: string, prefixes: boolean) => deep(ask => this.kernel.search(q, scope, ask, prefixes));
       const near = (o.vectors ?? []).map(v => deep(ask => this.kernel.nearest(v, scope, ask, RANK.nearest)));
       const asked = (prefixes: boolean) => added([query, ...o.also ?? []].map(q => words(q, prefixes)));
-      const text = doing || fitting.size ? this.#weigh(asked(false), doing ? words(doing, false) : [], fitting) : asked(alone);
+      // A prefix can suggest an entry without establishing that a missing word is known.
+      const text = doing || fitting.size ? this.#weigh(asked(false), doing ? words(doing, false) : [], fitting) : asked(alone && !!o.prefixes);
       const lists = [text, ...(near.length ? [added(near)] : [])];
       // A guessed word in any phrasing must not displace an answer from another source.
-      if (!alone && lists.every(l => !l.length)) lists[0] = asked(true);
+      if (o.prefixes && !alone && lists.every(l => !l.length)) lists[0] = asked(true);
       const score = new Map<number, number>();
       // Two methods are merged by rank: agreement beats a high score in one.
       const [list] = lists;

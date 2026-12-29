@@ -35,6 +35,12 @@ for (const [name, make] of Object.entries(DRIVERS)) describe(name, () => {
       assert.deepEqual((await kb.search(reader, query, { also: [also] })).map(h => h.key), ["sync.tombstones"]);
     }
     assert.equal((await kb.search(reader, "zzzz", { also: ["lap"] }))[0]?.key, "laptop.setup");
+    const agent = kb.as(reader);
+    for (const query of ["lap", "replica lap"]) {
+      const answer = await agent.ask(query);
+      assert.match(answer.text, /Nothing in force mentions: lap\./);
+      assert.deepEqual(answer.citations, [query === "lap" ? "laptop.setup@1" : "sync.tombstones@1"]);
+    }
   });
 
   test("another wording finds what the question misses, and shows nothing the caller may not see", async () => {
